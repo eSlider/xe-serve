@@ -20,9 +20,10 @@ the upstream project does not support. Work in progress.
   `ZE_DEVICE_PROPERTY_FLAG_INTEGRATED`, and `main` refuses a device with an
   empty arch tag unless `--force-spirv` is passed. An Alder Lake iGPU sitting at
   index 0 can no longer be selected by a default `--device 0`.
-- 8 of 27 kernel modules compile for `acm_g10` without changes
-  (`qwen3_gdn`, `qwen4_loop`, `qwen4_kv_int4`, `qwen4_kv_manifold`,
-  `inkling2_dspark`, `qwen3_verify_shared_kv`, and the `_decode128` twins).
+- **27 of 27 kernel modules now build for `acm_g10`** (and the two Xe2 targets
+  are unchanged). Spills remain in a few big-tile kernels: `xe2_ops` 8/64
+  (worst 4192 B), `qwen3_verify_shared_kv` 1/1 (8192 B), `qwen4_dflash2` 2/29,
+  `xebit3_kernels` 2/11 (3168 B); everything else is 0-spill.
 
 ## The blocker: Xe2 LSC 2-D block I/O
 
@@ -30,7 +31,9 @@ DG2 has no `intel_sub_group_2d_block_read_*` (LSC 2-D block loads). The tree has
 213 read sites and 195 prefetch sites in 18 modules; `ocloc` fails with
 `use of undeclared identifier 'intel_sub_group_2d_block_read_...'`.
 
-`kernels/dg2_block_io.h` emulates the API for `XE_TARGET_DG2` following the
+`kernels/dg2_block_io.h` emulates the API for `XE_TARGET_DG2` (and the flat
+variants `__builtin_IB_subgroup_block_read_flat_*` that the big prefill kernels
+call directly) following the
 mapping rules of `SPV_INTEL_2d_block_io` (padded width vs subgroup size,
 out-of-bounds reads zero) using per-lane loads:
 
@@ -43,24 +46,26 @@ out-of-bounds reads zero) using per-lane loads:
 | `transpose_32b_16r8x1c` | lane = row, register = column of the transposed block |
 | `*_prefetch_*` | no-op (cache hint only) |
 
-Each helper compiles for `dg2_g10` in isolation. Compiling a full module with
-the helpers inlined (`xebit3_kernels.cl` first) currently kills `ocloc`:
+What it took to get past IGC's `malloc(): invalid size (unsorted)` crash:
 
-```
-malloc(): invalid size (unsorted)
-free(): corrupted unsorted chunks
-```
+1. the helpers are `noinline` - inlining them into a whole module reproduces
+   the crash,
+2. kernels written directly against the Xe2 flat block-read builtins crash
+   codegen on DG2 even when unused, so they are excluded for `acm_g10`
+   (`xebit3`'s 256M prefill kernel and the flat-only prefill kernels in
+   `hf_int4`, `qwen4_i8_tiers`, `qwen4_moe_kernels`); the remaining kernels
+   cover decode and the smaller prefill tiles,
+3. `#if !defined(XE_TARGET_DG2)` guards must include the kernel's
+   `intel_reqd_sub_group_size` attribute line, or the attribute lands on the
+   next declaration.
 
-That is an IGC crash, not a source error - same file compiles for `bmg_g21`.
-Next steps, in order:
+Next steps:
 
-1. bisect the crashing kernel inside `xebit3_kernels.cl` (compile the module
-   with one entry point at a time; the helper-only test kernels are clean),
-2. if it is a size/inlining limit, split the module or mark helpers `noinline`,
-3. then repeat for `qwen4_ops` (39 reads), `qwen4_moe_kernels` (69),
-   `qwen4_i8_tiers` (41), `hf_int4_kernels` (20), `xebit3_kernels` (11),
-4. numeric validation per module against the `tests/` reference, then a
-   first-token run with a XeBit3 tier (3.255 bpw ≈ 12.3 GiB, fits 16 GB).
+1. first-token run with a XeBit tier (4.3 = 16.24 GiB, streams cold experts;
+   3.255 bpw ≈ 12.3 GiB fits fully),
+2. numeric validation per module against `tests/`,
+3. remove the remaining spills (xe2_ops 8/64, kv_verify 1/1) - they matter for
+   decode throughput, not correctness.
 
 ## Prior art worth knowing
 
