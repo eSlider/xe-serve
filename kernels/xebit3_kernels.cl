@@ -690,7 +690,14 @@ DEFINE_XEBIT3_DPAS_TALL128(xebit3_dpas_m128_n16,     16, 8)
 //    - Deduplicated prefetches (only M-SG 0 prefetches W, only N-SG 0 prefetches A)
 //    - Handles arbitrary M, any N % 16 == 0 (including odd N/16), any K % 64 == 0
 // =========================================================================
+// --- DG2/Xe1 -------------------------------------------------------------
+// This 256M x 256N prefill kernel is written against the Xe2 LSC "flat"
+// block-read builtins (__builtin_IB_subgroup_block_read_flat_*), which DG2
+// does not have; compiling it for acm_g10 crashes IGC. The DG2 target keeps
+// the DPAS m8..m128 kernels above, which cover prefill as well.
+#if !defined(XE_TARGET_DG2)
 typedef ushort x3_ushort64 __attribute__((ext_vector_type(64)));
+
 x3_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
 uint8       __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
 
@@ -862,3 +869,4 @@ kernel void xebit3_dpas_m256_n256(
     X3_256_ST2(c4, d4, 32); X3_256_ST2(c5, d5, 40); X3_256_ST2(c6, d6, 48); X3_256_ST2(c7, d7, 56);
     #undef X3_256_ST2
 }
+#endif // !XE_TARGET_DG2 (xebit3 256M prefill kernel)

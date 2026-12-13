@@ -27,12 +27,18 @@
 
 #if defined(XE_TARGET_DG2)
 
+// The IGC crash on DG2 (malloc corruption while compiling a whole module)
+// disappears when the emulation is kept out of line; loads dominate these
+// kernels, so the call overhead is irrelevant.
+#define DG2_FN __attribute__((noinline))
+
+
 // One uint per invocation per row (32-bit data, block width 16).
-inline void dg2_2d_read_u32_x1c(const __global void *base, int width, int height,
+DG2_FN void dg2_2d_read_u32_x1c(const __global void *base, int width, int height,
                                 int pitch, int2 coord, __private uint *dst, int rows) {
     const __global uchar *b = (const __global uchar *)base;
     const int lid  = (int)get_sub_group_local_id();
-    const int sg   = (int)get_sub_group_size();
+    const int sg   = 16 /* sg16 kernels */;
     const int we   = width >> 2;                  // elements per row
     if (sg > 16) {                                // unsupported mapping, zero-fill
         for (int i = 0; i < rows; ++i) dst[i] = 0u;
@@ -50,11 +56,11 @@ inline void dg2_2d_read_u32_x1c(const __global void *base, int width, int height
 }
 
 // Two ushorts (one uint) per invocation per row (16-bit data, block width 32).
-inline void dg2_2d_read_u16_x2c(const __global void *base, int width, int height,
+DG2_FN void dg2_2d_read_u16_x2c(const __global void *base, int width, int height,
                                 int pitch, int2 coord, __private ushort *dst, int rows) {
     const __global uchar *b = (const __global uchar *)base;
     const int lid = (int)get_sub_group_local_id();
-    const int sg  = (int)get_sub_group_size();
+    const int sg  = 16 /* sg16 kernels */;
     const int we  = width >> 1;                   // 16-bit elements per row
     if (sg > 16) {
         for (int i = 0; i < rows * 2; ++i) dst[i] = (ushort)0;
@@ -74,7 +80,7 @@ inline void dg2_2d_read_u16_x2c(const __global void *base, int width, int height
 
 
 // One ushort per invocation per row (16-bit data, block width 16).
-inline void dg2_2d_read_u16_x1c(const __global void *base, int width, int height,
+DG2_FN void dg2_2d_read_u16_x1c(const __global void *base, int width, int height,
                                 int pitch, int2 coord, __private ushort *dst, int rows) {
     const __global uchar *b = (const __global uchar *)base;
     const int lid = (int)get_sub_group_local_id();
@@ -92,7 +98,7 @@ inline void dg2_2d_read_u16_x1c(const __global void *base, int width, int height
 
 // Transform (VNNI) variant: 16 rows x 16 columns of 16-bit data, two rows packed
 // into each uint, lower-numbered row in the low half.
-inline void dg2_2d_read_u16_transform_16r16x1c(const __global void *base, int width, int height,
+DG2_FN void dg2_2d_read_u16_transform_16r16x1c(const __global void *base, int width, int height,
                                                int pitch, int2 coord, __private uint *dst, int rows) {
     const __global uchar *b = (const __global uchar *)base;
     const int lid = (int)get_sub_group_local_id();
@@ -110,7 +116,7 @@ inline void dg2_2d_read_u16_transform_16r16x1c(const __global void *base, int wi
 
 // Transpose variant: 16 rows x 8 columns of 32-bit data, transposed before
 // assignment, so invocation l holds column l of the transposed block.
-inline void dg2_2d_read_u32_transpose_16r8x1c(const __global void *base, int width, int height,
+DG2_FN void dg2_2d_read_u32_transpose_16r8x1c(const __global void *base, int width, int height,
                                               int pitch, int2 coord, __private uint *dst, int rows) {
     const __global uchar *b = (const __global uchar *)base;
     const int lid = (int)get_sub_group_local_id();
@@ -128,7 +134,7 @@ inline void dg2_2d_read_u32_transpose_16r8x1c(const __global void *base, int wid
 
 
 // One ushort per invocation per row, store direction (16-bit data, block width 16).
-inline void dg2_2d_write_u16_x1c(__global void *base, int width, int height,
+DG2_FN void dg2_2d_write_u16_x1c(__global void *base, int width, int height,
                                  int pitch, int2 coord, const __private ushort *src, int rows) {
     __global uchar *b = (__global uchar *)base;
     const int lid = (int)get_sub_group_local_id();
@@ -141,6 +147,75 @@ inline void dg2_2d_write_u16_x1c(__global void *base, int width, int height,
             *(__global ushort *)(b + (size_t)y * (size_t)pitch + ((size_t)x << 1)) = src[i];
         }
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// "Flat" LSC block-read builtins, which a few prefill kernels call directly
+// (__builtin_IB_subgroup_block_read_flat_*). They use a flat base address and
+// pass width/height/pitch as (max index) instead of (size). Same lane mapping
+// as the typed forms above.
+// ---------------------------------------------------------------------------
+DG2_FN void dg2_flat_read_u16_rows(__global const void *base, int w_m1, int h_m1, int p_m1,
+                                   int2 coord, int lanes_per_elem, int rows, __private ushort *dst) {
+    const __global uchar *b = (const __global uchar *)base;
+    const int lid = (int)get_sub_group_local_id();
+    const size_t pitch = (size_t)p_m1 + 1;
+    for (int r = 0; r < rows; ++r) {
+        const size_t y = (size_t)coord.y + (size_t)r;
+        const size_t byte_off = (size_t)coord.x * 2 + (size_t)lid * 2 * lanes_per_elem;
+        ushort v = (ushort)0;
+        if (y * pitch <= (size_t)h_m1 * pitch && byte_off + (size_t)(2 * lanes_per_elem) - 1 <= (size_t)w_m1) {
+            v = *(__global const ushort *)(b + y * pitch + byte_off);
+        }
+        dst[r] = v;
+    }
+}
+
+typedef ushort dg2_ushort64 __attribute__((ext_vector_type(64)));
+typedef ushort dg2_ushort32 __attribute__((ext_vector_type(32)));
+
+DG2_FN dg2_ushort64 dg2_flat_u16_m32k16v2(long base, int w_m1, int h_m1, int p_m1, int2 coord) {
+    dg2_ushort64 out;
+    const __global uchar *b = (const __global uchar *)base;
+    const int lid = (int)get_sub_group_local_id();
+    const size_t pitch = (size_t)p_m1 + 1;
+    for (int r = 0; r < 32; ++r) {
+        const size_t y = (size_t)coord.y + (size_t)r;
+        const size_t byte_off = (size_t)coord.x * 2 + (size_t)lid * 4;
+        uint v = 0u;
+        if (y <= (size_t)h_m1 && byte_off + 3 <= (size_t)w_m1) {
+            v = *(__global const uint *)(b + y * pitch + byte_off);
+        }
+        out[2 * r]     = (ushort)(v & 0xFFFFu);
+        out[2 * r + 1] = (ushort)(v >> 16);
+    }
+    return out;
+}
+
+DG2_FN dg2_ushort32 dg2_flat_u16_m32k16v1(long base, int w_m1, int h_m1, int p_m1, int2 coord) {
+    __private ushort tmp[32];
+    dg2_ushort32 out;
+    dg2_flat_read_u16_rows((const __global void *)base, w_m1, h_m1, p_m1, coord, 1, 32, tmp);
+    for (int i = 0; i < 32; ++i) out[i] = tmp[i];
+    return out;
+}
+
+DG2_FN uint8 dg2_flat_u32_m8k16v1(long base, int w_m1, int h_m1, int p_m1, int2 coord) {
+    __private uint tmp[8];
+    const __global uchar *b = (const __global uchar *)base;
+    const int lid = (int)get_sub_group_local_id();
+    const size_t pitch = (size_t)p_m1 + 1;
+    for (int r = 0; r < 8; ++r) {
+        const size_t y = (size_t)coord.y + (size_t)r;
+        const size_t byte_off = (size_t)coord.x * 4 + (size_t)lid * 4;
+        uint v = 0u;
+        if (y <= (size_t)h_m1 && byte_off + 3 <= (size_t)w_m1) {
+            v = *(__global const uint *)(b + y * pitch + byte_off);
+        }
+        tmp[r] = v;
+    }
+    return vload8(0, tmp);
 }
 
 // Macro shims so the kernel sources keep writing the builtin names.
@@ -173,6 +248,10 @@ inline void dg2_2d_write_u16_x1c(__global void *base, int width, int height,
 #define intel_sub_group_2d_block_prefetch_32b_16r16x1c(p, w, h, pitch, c) ((void)0)
 
 #define intel_sub_group_2d_block_write_16b_8r16x1c(p, w, h, pitch, c, v) dg2_2d_write_u16_x1c((p), (w), (h), (pitch), (c), (v), 8)
+
+#define __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(b, w, h, p, c) dg2_flat_u16_m32k16v2((b), (w), (h), (p), (c))
+#define __builtin_IB_subgroup_block_read_flat_u16_m32k16v1(b, w, h, p, c) dg2_flat_u16_m32k16v1((b), (w), (h), (p), (c))
+#define __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(b, w, h, p, c)  dg2_flat_u32_m8k16v1((b), (w), (h), (p), (c))
 
 #endif // XE_TARGET_DG2
 

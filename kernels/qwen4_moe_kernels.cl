@@ -6,6 +6,9 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 
+// DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
+#include "dg2_block_io.h"
+
 // Upper bound on routed experts per token for the one-subgroup-per-expert decode reducers
 // (local size = 16 * top_k <= 256 threads). Qwen4-35B-A3B runs top_k = 8, Flash-Next top_k = 10.
 #define Q4_TOPK_MAX 16
@@ -3298,9 +3301,15 @@ kernel void qwen4_moe_x4_down_bf16_xmx_grp_m16(
 // (the private-array intel_sub_group_2d_block_read_* forms get copied into a staging GRF before every DPAS).
 typedef ushort q4_ushort32 __attribute__((ext_vector_type(32)));
 typedef ushort q4_ushort64 __attribute__((ext_vector_type(64)));
+#if !defined(XE_TARGET_DG2)
 q4_ushort32 __builtin_IB_subgroup_block_read_flat_u16_m32k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
+#if !defined(XE_TARGET_DG2)
 q4_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
+#if !defined(XE_TARGET_DG2)
 uint8       __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
 
 // (nib - 8) * u per byte for u in [1, 16]: nib * u + (128 - 8u) lies in [0, 240], so the 32-bit add never
 // carries across bytes, and ^0x80 turns the excess-128 byte into the signed value. Same bytes as q4_swar_u4.
@@ -3325,6 +3334,7 @@ inline ushort2 q4_load_u4x2_safe(global const ushort* row, const int N, const in
     return (ushort2)((c0 < N) ? row[c0] : (ushort)0, (c1 < N) ? row[c1] : (ushort)0);
 }
 
+#if !defined(XE_TARGET_DG2) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_w4a8_dpas_tile128_bf16(
     global const char*   Xi8,   // [P, K] int8
@@ -3496,6 +3506,7 @@ kernel void qwen4_moe_w4a8_dpas_tile128_bf16(
     #undef T128_LDX
     #undef T128_LDW
 }
+#endif // !XE_TARGET_DG2
 
 // =========================================================================
 // Track A3 Win F v2 + Track 2: Fused W4A8 MoE gate_up + SiLU*up + FWHT-128 + INT8 actq8
@@ -4093,6 +4104,7 @@ Q4_FGU_V3_KERNEL(qwen4_moe_w4a8_gu_silu_had128_actq8_v3_i128, 128)
 //   D/B/Sx loads in epilogue. Bit-exact with qwen4_moe_w4a8_dpas_tile128_bf16.
 //   Grid: (max_tiles * ceil(N/256), 1, 1), Local: (256, 1, 1)
 // =========================================================================
+#if !defined(XE_TARGET_DG2) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_w4a8_dpas_tile256_bf16(
     global const char*   Xi8,   // [P, K] int8
@@ -4289,6 +4301,7 @@ kernel void qwen4_moe_w4a8_dpas_tile256_bf16(
     #undef T256_LDW
     #undef T256_U
 }
+#endif // !XE_TARGET_DG2
 
 // =========================================================================
 // Wave 5A: Expert-Stationary 128-Token Tile W3A8 XMX DPAS MoE Prefill (256-GRF, 0-spill)

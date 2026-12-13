@@ -7,6 +7,9 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
 
+// DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
+#include "dg2_block_io.h"
+
 // Upper bound on routed experts per token for qwen4_i8_moe_decode mode 1 (one subgroup per expert,
 // Local = 16 * top_k <= 256 threads). Qwen4-35B-A3B top_k = 8, Flash-Next top_k = 10.
 #define Q4_TOPK_MAX 16
@@ -734,8 +737,11 @@ DEFINE_Q4T_I8_PREFILL(qwen4_i8_row_prefill, 0)
 //     Grid: (ceil(N / 256), ceil(M / 128), 1), Local: (256, 1, 1). K % 64 == 0, N % 16 == 0.
 // -------------------------------------------------------------------------
 typedef ushort q4t_ushort64 __attribute__((ext_vector_type(64)));
+#if !defined(XE_TARGET_DG2)
 q4t_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
+#endif
 
+#if !defined(XE_TARGET_DG2) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_row_w8a8_prefill(
     global const char*   restrict Xi8,    // [M, K] INT8 (FWHT-128 rotated & actq8'd)
@@ -869,6 +875,7 @@ kernel void qwen4_i8_row_w8a8_prefill(
     Q4T_W8_ST2(c4, d4, 32); Q4T_W8_ST2(c5, d5, 40); Q4T_W8_ST2(c6, d6, 48); Q4T_W8_ST2(c7, d7, 56);
     #undef Q4T_W8_ST2
 }
+#endif // !XE_TARGET_DG2
 #undef DEFINE_Q4T_I8_PREFILL
 
 // -------------------------------------------------------------------------
@@ -1725,6 +1732,7 @@ kernel void qwen4_hc_down_w8a16_pre(
 //       - Adds deduplicated initial X_bf16 prefetches (kb0, kb0+1, gated by sn == 0) alongside W prefetches.
 //       - Fits 2 WGs/Xe-core (32/32 threads, 2 x 64 KiB = 128 KiB SLM).
 //       Grid: (ceil(N/128), ceil(M/32), 1), Local: (256, 1, 1).
+#if !defined(XE_TARGET_DG2) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8a16_pre_v2(
     global const ushort* restrict X_bf16,      // [M, 8192] BF16
@@ -1880,6 +1888,7 @@ kernel void qwen4_hc_down_w8a16_pre_v2(
     #undef Q4T_DN2_OUT
     #undef Q4T_DN2_GET
 }
+#endif // !XE_TARGET_DG2
 
 // 8c1c. W8A16 VNNI HC Down Proj + SiLU N64 (32M x 64N, Local=256 = 16 SGs = 4 K-splits x 4 N-blocks, 128-GRF, 0-spill)
 //       Bit-exact with qwen4_hc_down_w8a16_pre / _v2 (exact same 4 K-splits, ascending kb DPAS, (s0+s1+s2+s3)*W_sc*0.25f):
@@ -1888,6 +1897,7 @@ kernel void qwen4_hc_down_w8a16_pre_v2(
 //         4 concurrent WGs/Xe-core = 64/64 HW threads (2x thread occupancy vs 256-GRF v2) and 100% active epilogue SGs.
 //       - Uses value-returning flat 2D block reads (__builtin_IB_subgroup_block_read_flat_u16_m32k16v2) + dedup X prefetch.
 //       Grid: (ceil(N/64), ceil(M/32), 1), Local: (256, 1, 1).
+#if !defined(XE_TARGET_DG2) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8a16_pre_n64(
     global const ushort* restrict X_bf16,      // [M, 4*H] BF16
@@ -2005,6 +2015,7 @@ kernel void qwen4_hc_down_w8a16_pre_n64(
         }
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 8c2. Wave 7E: Small-M (9..64) W8A16 VNNI HC Down Proj + SiLU (8M x 16N, SLM Split-K=4, 128-GRF, 0-spill)
 //      Bit-exact with qwen4_hc_down_w8a16_pre (same 4 K-splits, same ascending kb loop, same native_exp SiLU & inj_out).
@@ -2367,6 +2378,7 @@ kernel void qwen4_hc_up_w8a16_pre_v2(
 //        (__builtin_IB_subgroup_block_read_flat_u16_m32k16v2) -> zero staging copies before DPAS.
 //      - Deduplicates Y_lr prefetches to sg == 0 (16x fewer redundant L1 prefetch messages per WG).
 //      Grid: (ceil(H/64), ceil(M/32), 1), Local: (256, 1, 1).
+#if !defined(XE_TARGET_DG2) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8a16_pre_v3(
     global const ushort* restrict Y_lr,      // [M, K_lr] BF16
@@ -2491,6 +2503,7 @@ kernel void qwen4_hc_up_w8a16_pre_v3(
         }
     }
 }
+#endif // !XE_TARGET_DG2
 
 // 8d2. Opt-in W8A8 prefill HC (XE_HC_W8A8=1): INT8 DPAS for both HC projections, no weight unpack.
 //      hn is quantized per (row, stream): one FP32 scale per H-wide stream, the 1/4 of K that the down
@@ -2550,6 +2563,7 @@ kernel void qwen4_hc_norm_actq8_pre(
 // Sub-group (s, sn) runs the int32 chain of stream s (K range [s*H, (s+1)*H)) over 64-byte Xi8 rows, scales it
 // by hn_sx[row, s] and the SLM sum over the 4 streams (order 0..3) is scaled by W_sc / 4 before SiLU.
 // Grid: (ceil(N/64), ceil(M/32), 1), Local: (256, 1, 1). K = 4H, H % 64 == 0.
+#if !defined(XE_TARGET_DG2) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8a8_pre(
     global const char*   restrict Xi8,         // [M, K] INT8
@@ -2655,11 +2669,13 @@ kernel void qwen4_hc_down_w8a8_pre(
         }
     }
 }
+#endif // !XE_TARGET_DG2
 
 // W8A8 HC up + fused sigmoid-gate 4-stream mix (64M x 64N, 4 SGs of 64M x 16N, 0-SLM, 256-GRF).
 // Same tile, hn epilogue and store as qwen4_hc_up_w8a16_pre; the gate pre-activation is
 // (float)acc * Y_sx[row] * W_up_sc[col].
 // Grid: (ceil(H/64), ceil(M/64), 1), Local: (64, 1, 1). K_lr % 64 == 0.
+#if !defined(XE_TARGET_DG2) // flat LSC block read: Xe2 only
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8a8_pre(
     global const char*   restrict Y_i8,      // [M, K_lr] INT8
@@ -2775,6 +2791,7 @@ kernel void qwen4_hc_up_w8a8_pre(
         #undef Q4T_UP8_SC
     }
 }
+#endif // !XE_TARGET_DG2
 #undef Q4T_HC_MM
 #undef Q4T_BCAST8
 

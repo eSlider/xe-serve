@@ -6,6 +6,9 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
+// DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
+#include "dg2_block_io.h"
+
 // ============================================================================
 // Inkling-2-Mini Native Xe2 (bmg_g31) OpenCL Kernels — Phase I-0
 // Zero LUTs, exact NVFP4 E2M1 + E4M3 & MXFP8 bit-rebias codecs, 0-spill gate
