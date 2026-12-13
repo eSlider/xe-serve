@@ -7602,6 +7602,13 @@ static int run_main(int argc, char** original_argv) {
     }
 
     xe2::L0Runtime l0(device_idx);
+    // Only discrete Arc parts are supported: an empty arch tag means the device
+    // is either an integrated GPU or an unknown stepping, and both must not run
+    // kernels here (the fork's kernels are AOT per arch). --force-spirv is the
+    // explicit opt-in for portable testing.
+    if (l0.arch_tag_.empty() && !force_spirv) {
+        throw std::runtime_error("device " + std::to_string(device_idx) + " is not a supported discrete Intel Arc target (no AOT arch); integrated GPUs are refused - pick the Arc card with --device, or pass --force-spirv");
+    }
     l0.force_spirv_ = force_spirv;
 
     auto make_http_cfg = [&]() -> HttpServerConfig {

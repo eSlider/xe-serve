@@ -45,6 +45,7 @@ void L0Runtime::list_devices() {
             uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
             const char* arch = "spirv-jit";
             if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
+            else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) arch = "acm_g10";
             else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
             uint64_t vram = 0;
             uint32_t mc = 0;
@@ -90,6 +91,7 @@ std::vector<L0Runtime::GpuDeviceInfo> L0Runtime::probe_devices() {
             uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
             std::string arch = "spirv-jit";
             if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
+            else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) arch = "acm_g10";
             else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
             uint64_t vram = 0;
             uint32_t mc = 0;
@@ -194,6 +196,19 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     }
     ts_mask_ = (props.kernelTimestampValidBits >= 64) ? UINT64_MAX : ((1ULL << props.kernelTimestampValidBits) - 1ULL);
 
+    // This engine never drives integrated GPUs: the kernels are written for
+    // discrete Arc parts (Xe2 BMG or, in the DG2 fork, Xe1 ACM). Refusing here
+    // keeps an iGPU (for example an Alder Lake Iris Xe sitting at index 0 next
+    // to the Arc card) from being selected by a default `--device 0`.
+#if defined(ZE_DEVICE_PROPERTY_FLAG_INTEGRATED)
+    if (props.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) {
+        throw std::runtime_error(
+            "device " + std::to_string(device_idx) + " (" + std::string(props.name) +
+            ") is an integrated GPU; xe-serve only runs on discrete Intel Arc cards "
+            "(use --list-devices and pass --device <index of the Arc card>)");
+    }
+#endif
+
     ip_version_ = ip_ext.ipVersion;
     uint32_t ip_major = (ip_version_ >> 22) & 0x3FFu;
     uint32_t ip_minor = (ip_version_ >> 14) & 0xFFu;
@@ -205,6 +220,8 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
         arch_tag_ = "bmg_g21";
     } else if ((device_id_ & 0xFFF0u) == 0xE220u) {
         arch_tag_ = "bmg_g31";
+    } else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) {
+        arch_tag_ = "acm_g10"; // DG2 / Xe1: A770, A770M, A750, A580 (DG2 fork target)
     } else {
         arch_tag_.clear(); // Unknown Intel Xe stepping -> portable SPIR-V JIT fallback
     }

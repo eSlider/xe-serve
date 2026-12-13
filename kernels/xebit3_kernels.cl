@@ -5,6 +5,9 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
+// DG2/Xe1: no LSC 2-D block reads. The header shims the builtins used below.
+#include "dg2_block_io.h"
+
 // =========================================================================
 // Native XeBit3 (xebit3_g16_v1, 3.255 bpw) OpenCL Kernels for Intel Xe2
 // Optimized 128-K 8r+4r 2D Block Read Architecture (ADR-007 §D3)
