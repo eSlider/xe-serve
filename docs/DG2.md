@@ -553,3 +553,89 @@ decode **18.87 t/s** (was 16.44 t/s); output unchanged
 **169.9-178.4 ms to 34.4-34.9 ms** (`tot` 367 -> 229 ms); isolated
 immediate-list GPU times (80 mixes) are ~0.10 ms down + ~0.07 ms up +
 ~0.05 ms combine (~18 ms total). A 1631-token prompt prefills at 148 t/s.
+
+## T5 (#68): native SG8 QSA/GDN and XeBit4 W4A8 prefill
+
+`kernels/dg2_qsa_gdn_sg8.h` holds five DG2 SG8 native-DPAS replacements
+(`dpas.8x8 (8|M0)`, no 2D block-I/O / flat-LSC builtins, 256 GRF, 0 spill):
+
+- `qwen4_qsa_xmx_prefill_v2_i8`: INT8-KV QSA prompt attention, grid
+  `(ceil(M/8), Hkv)`, local 256 = 32 SG8 (8 GQA heads x 4 D-quarters),
+  49344 B SLM; dense and indexer-union sparse, including the non-contiguous
+  sparse-tail row fix.
+- `qwen4_qsa_indexer_score_xmx_bf16_nb4`: prefill indexer scores, grid
+  `(ceil(score_stride/256), ceil(M/8))`, local 64 = 8 SG8, 0 B SLM; host
+  geometry on `acm_g10` uses 8 queries / 64 threads (Xe2 keeps 16 / 128).
+- `qwen4_gdn_wy_prep_c64`: block-8 exact-FP32 WY prep, local 64 = 8 SG8,
+  51744 B SLM; host launches local 64 on `acm_g10` (both paths).
+- `qwen4_gdn_wy_recur_c64` and `_bf16s`: WY recurrence for FP32/BF16 state,
+  local 128 = 16 SG8, 12288 B SLM; host disables fused `conv_wy_prep` and
+  the old flat-LSC v2 recurrence on DG2.
+
+`kernels/dg2_hf_dpas_sg8.h` holds `hf_dpas_m32_sk4`: the XeBit4 dense W4A8
+prompt GEMM (32M x 32N, K_SPLIT=4, 16 SG8 = local 128, 16 KiB SLM) with the
+same signature/grid/local as the SG16 shim kernel and native SG8 int8 DPAS
+(k32), 0 spill. It was the largest hidden cost inside the GDN/QSA prompt
+phases (160 launches per M=29 prefill, ~105 ms before the port).
+
+Both headers are compiled in a dedicated `kernels/qwen4_dg2_sg8.cl` module
+(6 kernels, `qwen4_dg2_sg8_acm_g10.bin`, built only for `acm_g10` and loaded
+only when `Qwen4Engine` detects `acm_g10`). IGC marks every kernel in a
+module containing native DPAS `require_disable_eufusion: true`; putting the
+new kernels in `qwen4_ops` slowed the untouched SG16 decode kernel
+`qwen4_x4_bf16_dpas_m1_sk4_n2` from 10.3 to 14.7 ms and cut decode ~7%.
+Keeping `qwen4_ops` and `hf_int4_kernels` at their pre-T5 binaries preserves
+EU fusion for decode; the old SG16/v2 kernels remain in `qwen4_ops` for Xe2
+and are not dispatched on DG2. `install.sh` lists the new module as optional
+so Xe2 installs keep the 30-module pack; Xe2 kernel builds and 0-spill gates
+are unchanged.
+
+Oracle: `tests/dg2_qsa_gdn_oracle.sh` (`tests/dg2_qsa_gdn_oracle_host.cpp`,
+`tests/Dockerfile.qsa_gdn`) compiles `qwen4_dg2_sg8.cl` for `acm_g10` and
+compares all six kernels with CPU models: QSA dense M=29, sparse tail-only
+M=8 non-contiguous, sparse union+tail M=16; indexer nb4 M=29 stride 512; GDN
+WY prep M=96 partial chunk; WY recur FP32/BF16 state M=96; W4A8
+`hf_dpas_m32_sk4` M=29 N=37 K=128. Result: PASS (0 failures), all six
+kernels `spill=0 private=0`, maxSG=8 reqSG=8, SLM 49344 / 0 / 51744 / 12288 /
+12288 / 16384 B; `dpas.8x8` native and no 2D block-IO.
+
+Build with `KERNEL_DEVS=bmg_g21,bmg_g31,acm_g10
+KERNEL_GATE_FREE_DEVS=acm_g10 ALLOW_MISSING_KERNELS=1 bash
+kernels/build_all.sh`: 31 modules built (30 existing + DG2-only
+`qwen4_dg2_sg8`), Xe2 `bmg_g21`/`bmg_g31` strict 0-spill gates unchanged.
+`qwen4_dg2_sg8` on `acm_g10` is 6/6 kernels with 0 spills; restored
+`qwen4_ops` is 150/150 (18 legacy spill warnings under the relaxed DG2 gate)
+and `hf_int4_kernels` 74/74 checked (14 legacy spills, same relaxed gate).
+
+A770M XeBit3, flags `--kv-quant int8 --max-seq 8192 --moe-cache-slots auto
+--moe-host-gb 14 --no-vision`, 29-token prompt "Say hello in one short
+sentence.", `max_tokens=32`, hot profile. Baseline is T4 commit `5db9ee9`
+rebuilt, same flags and prompt.
+
+| run | baseline prompt_ms / t/s | T5 prompt_ms / t/s | baseline decode t/s | T5 decode t/s |
+|---|---|---|---|---|
+| 1 (cold) | 559.3 / 51.85 | 491.4 / 59.01 | 16.36 | 16.87 |
+| 2 (warm) | 210.6 / 137.69 | 172.4 / 168.23 | 18.83 | 18.86 |
+| 3 (warm) | 218.3 / 132.82 | 163.1 / 177.76 | 18.85 | 18.78 |
+
+A fourth warm run measured 160.8 ms / 180.38 t/s prefill and 18.81 t/s
+decode. Output unchanged `"Hello! It's great to meet you."`. Warm prefill
+rises from 133-138 to 168-180 t/s; decode is at parity (18.78-18.86 vs
+18.83-18.85 t/s, cold 16.87 vs 16.36 t/s). The untouched M=1 decode kernel
+breakdown is identical; the EU-fusion isolation restores
+`qwen4_x4_bf16_dpas_m1_sk4_n2` from 14.7 to 10.6 ms in TS profile.
+
+Warm `[PROFILE M=29]` baseline: `tot=228.02ms | PLE=9.53 HC=34.96 GDN=71.34
+QSA=23.28 MoE=84.68 LMH=4.22`. T5: `tot=184.50ms | PLE=9.32 HC=36.06
+GDN=42.71 QSA=14.78 MoE=77.41 LMH=4.22` (GDN -40%, QSA -37%). TS kernel
+times: `hf_dpas_m32_sk4` x160 104.746 -> 53.955 ms;
+`qwen4_qsa_xmx_prefill_v2_i8` x10 1.015 ms; `qwen4_gdn_step_pipelined_f32`
+x30 2.310 ms. `python3 tests/test_kernel_manifest.py` passes (29 required +
+2 optional modules, 482 gated lookups).
+
+Long-prompt spot-check on the same server (promptclient token arrays):
+M=718 cold 4657.5 ms / 154.16 t/s, warm 4171.3 ms / 172.13 t/s, decode 8 tok
+18.49 t/s; M=1631 live-prefix (725 cached, 906 new tokens) 4726.7 ms /
+191.68 t/s, full miss 1631 tokens 8619.6 ms / 189.22 t/s, decode 18.23 t/s.
+No `DEVICE_LOST`/Level Zero errors; a post-check short chat completion still
+returns `"Hello! It's great to meet you."`.

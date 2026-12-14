@@ -427,6 +427,7 @@ public:
     ze_module_handle_t mod_gdn_ = nullptr;
     ze_module_handle_t mod_q4_  = nullptr;
     ze_module_handle_t mod_q4_128_  = nullptr;
+    ze_module_handle_t mod_dg2_sg8_ = nullptr;
     ze_module_handle_t mod_q4m_ = nullptr;
     ze_module_handle_t mod_q4m128_ = nullptr;
     ze_module_handle_t mod_dpas_ = nullptr;

@@ -114,6 +114,10 @@ TARGETS = [
          "hf_tq_decode", "hf_tq_dequant", "hf_tq_row_softmax", "hf_tq_lse_merge",
          "mlx_decode",
      )),
+    # DG2-only SG8 native-DPAS kernels (QSA/GDN/W4A8 prompt GEMM), isolated from qwen4_ops/hf_int4.
+    ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     6, True, None),
     # 150 = 148 + q4_lora_a_proj_m8_bf16_f32, q4_lora_b_add_bt_m8_f32_bf16.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -244,14 +248,17 @@ missing = []
 unknown = only - {t[0] for t in TARGETS}
 if unknown:
     raise SystemExit(f"Unknown ONLY_STEMS: {sorted(unknown)}")
+built_stems = set()
 for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
     if only and stem not in only: continue
+    if stem == "qwen4_dg2_sg8" and "acm_g10" not in DEVS: continue
     spv_saved = False
     # ocloc device string per target: the A770 family (PCI 0x5690-0x569x) is
     # DG2 G12, not the desktop G10; using the wrong stepping makes
     # zeModuleCreate reject the binary at load time.
     OCLOC_DEV = {"acm_g10": os.environ.get("XE_DG2_OCLOC_DEVICE", "0x5690")}
     for dev in DEVS:
+        if stem == "qwen4_dg2_sg8" and dev != "acm_g10": continue
         ocloc_dev = OCLOC_DEV.get(dev, dev)
         out_name = f"{stem}_{dev}"
         r = subprocess.run(
@@ -305,10 +312,11 @@ for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
                 spv_saved = True
         print(f"  [PASS] {stem:26s} | {dev} | {checked:2d}/{len(stats):2d} checked kernels | 0 spills | {bin_path.stat().st_size // 1024:4d} KiB")
     assert spv_saved, f"SPIR-V not emitted for {stem}"
+    built_stems.add(stem)
     spv_kb = (root / (stem + ".spv")).stat().st_size // 1024
     print(f"  [SPV ] {stem}.spv ({spv_kb} KiB)")
 
-print(f"\n{len(only) or len(TARGETS)} KERNEL MODULE(S) BUILT FOR {', '.join(DEVS)} + SPIR-V")
+print(f"\n{len(built_stems)} KERNEL MODULE(S) BUILT FOR {', '.join(DEVS)} + SPIR-V")
 if missing:
     print(f"UNPORTED: {len(missing)} module/target pairs failed to compile (see [SKIP] above)")
 INNER_PY

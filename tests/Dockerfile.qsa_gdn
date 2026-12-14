@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+# Image for the DG2 SG8 QSA/GDN DPAS numeric oracle: ocloc compiles
+# kernels/qwen4_ops.cl for acm_g10 / pci 0x5690 and the Level Zero host runs the
+# QSA prefill/indexer and GDN WY prep/recur kernels against CPU models.
+FROM ubuntu:26.04
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates intel-ocloc libigdfcl2 libze-dev libze1 \
+      libze-intel-gpu1 libigc2 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /oracle
+COPY kernels/dg2_qsa_gdn_sg8.h /oracle/kernels/
+COPY kernels/dg2_hf_dpas_sg8.h /oracle/kernels/
+COPY kernels/qwen4_dg2_sg8.cl /oracle/kernels/
+COPY dg2_qsa_gdn_oracle_host.cpp /oracle/
+RUN g++ -O2 -std=c++17 -o /oracle/host /oracle/dg2_qsa_gdn_oracle_host.cpp -lze_loader && \
+    ocloc compile -file /oracle/kernels/qwen4_dg2_sg8.cl -device 0x5690 -64 \
+      --format zebin -output dg2 -output_no_suffix -out_dir /oracle \
+      -options "-I /oracle/kernels -cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -DXE_TARGET_DG2"
+CMD set -eux; /oracle/host /oracle/dg2.bin
