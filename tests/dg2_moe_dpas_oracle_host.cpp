@@ -890,6 +890,23 @@ bool run_fast_down_case(Dev& D, int M, int N, int K, int E, bool verbose) {
 // ---------------------------------------------------------------------------
 // 4. Grouped M=2..8 XeBit3 SG8 verify oracle (PR #145 group-table layout)
 // ---------------------------------------------------------------------------
+std::vector<int> make_unique_ids(int M, int E, int top_k) {
+    // Router top-k selects distinct experts per token. The grouped [3*64] table stores one
+    // top-k slot nibble per token per unique expert, so duplicates inside a token are not
+    // representable (and cannot occur from top-k routing).
+    std::vector<int> ids((size_t)M * top_k);
+    std::vector<int> pool(E);
+    for (int i = 0; i < E; ++i) pool[i] = i;
+    for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < top_k; ++k) {
+            const int j = k + (int)(rnd() % (uint32_t)(E - k));
+            std::swap(pool[k], pool[j]);
+            ids[(size_t)m * top_k + k] = pool[k];
+        }
+    }
+    return ids;
+}
+
 std::vector<int> make_grp_cpu(const std::vector<int>& Ids, int M, int top_k, int E, int gs) {
     std::vector<int> Grp((size_t)3 * gs, 0);
     for (int i = 0; i < gs; ++i) { Grp[i] = -1; Grp[gs + i] = 0; Grp[2 * gs + i] = 0; }
@@ -965,8 +982,9 @@ bool run_grp_gu_case(Dev& D, int M, int I, int K, int E, bool verbose) {
     for (auto& v : U) v = (uint16_t)rnd();
     for (auto& v : Drow) v = 3e-4f * (0.5f + rnd_unit());
     for (auto& v : Bias) v = 0.05f * rnd_sym();
-    // repeated experts across tokens to exercise grouping (not just 64 unique)
-    for (int i = 0; i < P; ++i) Ids[i] = (int)(rnd() % (uint32_t)E);
+    // Repeated experts across tokens exercise grouping; each token has distinct top-k experts
+    // (as produced by the router), which the bitmask/nibble group table requires.
+    Ids = make_unique_ids(M, E, 8);
 
     std::vector<float> ref((size_t)P * I);
     for (int p = 0; p < P; ++p) {
@@ -1079,7 +1097,7 @@ bool run_grp_down_case(Dev& D, int M, int N, int K, int E, bool verbose) {
     for (auto& v : U) v = (uint16_t)rnd();
     for (auto& v : Drow) v = 3e-4f * (0.5f + rnd_unit());
     for (auto& v : Bias) v = 0.05f * rnd_sym();
-    for (int i = 0; i < P; ++i) Ids[i] = (int)(rnd() % (uint32_t)E);
+    Ids = make_unique_ids(M, E, 8);
     if (P > 5) Ids[5] = -1; // invalid pair: fast sets zero, grouped omits it
     for (auto& v : Weights) v = 0.15f * rnd_unit();
     for (auto& v : ShOut) v = bf16_from_f32(0.5f * rnd_sym());
