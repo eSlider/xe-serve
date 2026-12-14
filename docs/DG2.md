@@ -958,3 +958,42 @@ greedy, prompt "Say hello in one short sentence.", max_tokens 32):
   `--moe-cache-slots` (`req_decode_batch` stays 8; the server only raises it for
   >=20 GiB/no-MoE-cache), so that assertion exits 1 after the boundary checks
   pass.
+
+
+## T7 (#70) XeBit3 long-M row-set MoE (CPU-prepared, GPU A/B pending)
+
+The DG2-only module `qwen4_dg2_sg8` now also carries five SG8 kernels adapted
+from `marfrit/arcint` (Apache-2.0; see `NOTICE` and the modification notices in
+`kernels/dg2_moe_rowset_sg8.h`, `kernels/dg2_moe_xebit3_decode.h`):
+
+- `qwen4_moe_route_tiles_sg8`: sorts P = M*top_k pairs into 32-pair
+  (expert, first, count) route tiles; invalid ids go to sentinel bucket E.
+- `qwen4_moe_rowset_quant_had128_sg8`: BF16 -> signed FWHT-128 -> per-256
+  int8 quant layout `xq[k/32][tpc][32B]` + `xd[k/256][tpc]`.
+- `qwen4_moe_rowset_silu_quant_had128_sg8`: BF16-rounded
+  `SiLU(gate)*up` -> signed FWHT-128 -> per-256 quant, with optional pair map
+  (used by cached-wave/layer-major prefill).
+- `qwen4_moe_rowset_pack_sg8`: copies quantized token or pair activation
+  columns into route-tile order `oq/od/oo`.
+- `qwen4_moe_w3a8_rowset_sg8`: WG=8, TMM=32, NR=2 row-set int8 DPAS GEMM
+  (`dpas.8x8`, 256 GRF, 0 SLM, 0 spill; 8 static dpas in the rolled
+  8-subblock loop), BF16 pair-major output with optional bias and sentinel
+  zeroing.
+
+Host dispatch (`src/qwen4_model.cpp`): DG2/acm_g10, XeBit3 3b/3b, single GPU,
+`K % 256 == 0`, `N % 8 == 0`, `M >= 64` (env `XE_MOE_ROWSET_MIN_M` overrides,
+`XE_NO_MOE_ROWSET=1` disables/falls back to T3 tile64/128). The row-set path is
+wired into resident prefill (`launch_moe`), cached-wave prefill
+(`moe_cache_prefill`) and layer-major prefill (`forward_prefill_layer_major`),
+always with pair-major down output and the existing weighted reduce. Small-M
+(M=29) remains on T3 tile64/128. `L0Runtime::load_zebin` passes
+`-ze-opt-large-register-file` for `acm_g10` native modules so 256-GRF kernels
+do not fall back to 128 GRF at load (T2b measured ~20% loss without it).
+
+CPU checks: `python3 tests/audit_static.py` kernel ABI/self-shadow gates pass
+with the dual default/DG2 preprocessor view; `tests/test_moe_rowset_cpu.cpp`
+(passed) covers decoder, route/tails, quant+pack for M=64/128/512/2048 and
+row-set GEMM parity; 31 modules build for `bmg_g21,bmg_g31,acm_g10` (Xe2 strict
+gates pass; acm_g10 11/11 kernels in `qwen4_dg2_sg8`, 0 spill, 0 private).
+GPU oracle: `tests/dg2_moe_rowset_oracle.sh` (numeric parity + timing on
+A770M; not run in the CPU-only phase).

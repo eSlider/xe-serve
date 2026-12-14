@@ -701,6 +701,12 @@ public:
     // Wave 5B: fused XeBit3 gate_up + SiLU*up + FWHT-128 + INT8 actq8 for I in {512, 640}.
     ze_kernel_handle_t k_moe_w3a8_gu_silu_i512_  = nullptr;
     ze_kernel_handle_t k_moe_w3a8_gu_silu_i640_  = nullptr;
+    // T7 DG2 SG8 XeBit3 long-M row-set MoE kernels (module qwen4_dg2_sg8, acm_g10 only).
+    ze_kernel_handle_t k_moe_rs_route_          = nullptr;
+    ze_kernel_handle_t k_moe_rs_quant_          = nullptr;
+    ze_kernel_handle_t k_moe_rs_silu_quant_     = nullptr;
+    ze_kernel_handle_t k_moe_rs_pack_           = nullptr;
+    ze_kernel_handle_t k_moe_rs_gemm_           = nullptr;
     ze_kernel_handle_t k_moe_w4a8_tile256_    = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_       = nullptr;
     ze_kernel_handle_t k_moe_gather_i8_tok_   = nullptr;   // qwen4_moe_gather_i8_tok (token-major, via InvPerm)
@@ -1153,6 +1159,12 @@ public:
     void* d_moe_ntiles_ = nullptr;  // [16] I32
     void* d_moe_xi8_ = nullptr;     // [M*8, 2048] I8
     void* d_moe_sx_ = nullptr;      // [M*8] FP32
+    // T7 DG2 row-set scratch: quantized activation layout xq/xd and route-packed oq/od/oo.
+    void* d_moe_rs_xq_ = nullptr;   // [max(K, I) * max(tpc_tok, tpc_pair)] I8
+    void* d_moe_rs_xd_ = nullptr;   // [max(K/256, I/256) * tpc] FP32
+    void* d_moe_rs_oq_ = nullptr;   // [max_tiles][K/32][TMM=32][32B] I8
+    void* d_moe_rs_od_ = nullptr;   // [max_tiles][K/256][TMM=32] FP32
+    void* d_moe_rs_oo_ = nullptr;   // [max_tiles][TMM=32] U64
 
     // Dense DPAS scratch
     void* d_xi8_ = nullptr;         // [max(M, 16), 8192] I8 (2*M row digit-split only runs for M <= 8)
@@ -1777,6 +1789,25 @@ private:
     void launch_moe_w3a8_fused_gu(int I_exp, uint32_t max_tiles,
                                   void* xi8, void* sx, const Q4MoE& eg, void* ed_signs,
                                   void* tiles, void* ntiles, void* out_xi8, void* out_sx, int P);
+    // T7 DG2 SG8 XeBit3 row-set long-M path (kept as fallback-capable helpers for resident,
+    // cached-wave and layer-major prefill). Shape/gating is DG2-only; env XE_NO_MOE_ROWSET=1
+    // disables it, XE_MOE_ROWSET_MIN_M overrides the M threshold (default 64).
+    bool moe_rowset_layer_ok(const Q4MoE& eg, const Q4MoE& ed, int I) const;
+    bool moe_rowset_active(const Q4MoE& eg, const Q4MoE& ed, int M, int I) const;
+    void launch_moe_rowset_route(const void* ids, int M, int top_k, int E);
+    void launch_moe_rowset_quant(const void* x, const void* signs, int K, int tpc, int tok0,
+                                 uint32_t n_tok, void* xq, void* xd);
+    void launch_moe_rowset_silu_quant(const void* gu, const void* signs, int I, int tpc,
+                                      uint32_t n_rows, const void* pair_map, void* xq, void* xd);
+    void launch_moe_rowset_pack(const void* xq, const void* xd, int tpc, int n_used, int ne11,
+                                int n_cols, int K, uint32_t tile_bound, int out_row_stride,
+                                const void* pairs, const void* tiles, const void* ntiles,
+                                void* oq, void* od, void* oo);
+    void launch_moe_rowset_gemm(const Q4MoE& m, uint32_t tile_bound, const void* oq, const void* od,
+                                const void* oo, const void* tiles, const void* ntiles,
+                                void* dst, int K, int E);
+    void launch_moe_rowset_resident(const Q4LayerWeights& lw, void* x, int M, int I,
+                                    const Q4MoE& eg, const Q4MoE& ed);
     // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).
     bool linear_takes_prerot(const Q4Linear& lin, int M) const {
         if (q4_is_i8_tier(lin) && lin.had_block == 128) {

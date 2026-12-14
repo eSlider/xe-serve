@@ -191,6 +191,7 @@ SUITES = [
     cpp("test_agent_vision_residency_cpu", srcs=VIS, flags=GC + PTHREAD),
     cpp("test_thinking_close_mask_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_moe_route_order_cpu"),
+    cpp("test_moe_rowset_cpu", flags=["-ffp-contract=off"]),
     cpp("test_moe_route_dump_cpu"),
     cpp("test_cli_validation_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_frame_sse_cpu", flags=GC + PTHREAD),

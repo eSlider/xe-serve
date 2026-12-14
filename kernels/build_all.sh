@@ -117,10 +117,11 @@ TARGETS = [
          "hf_dpas_m8", "hf_dpas_m16", "hf_dpas_m32", "hf_dpas_m64",
          "hf_moe_i8_scatter",
      )),
-    # DG2-only SG8 native-DPAS kernels (QSA/GDN/W4A8 prompt GEMM), isolated from qwen4_ops/hf_int4.
+    # DG2-only SG8 native-DPAS kernels (QSA/GDN/W4A8 prompt GEMM + T7 XeBit3 row-set MoE),
+    # isolated from qwen4_ops/hf_int4. 11 = 6 + 5 T7 row-set kernels.
     ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     6, True, None),
+     11, True, None),
     # 142 = 150 - 8 dead pre-W8G32 HC/router/LM-head prototypes.
     # DG2 (acm_g10) adds 9 T6 SG8 kernels (bf16 pack/gemm t32/t64, bf16 lm_head,
     # W8A8 lm_head, actq pack, dense x4 t8/t16/t32) -> see DEV_EXPECTED_COUNTS.

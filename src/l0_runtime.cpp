@@ -421,6 +421,10 @@ ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
     mdesc.format = ZE_MODULE_FORMAT_NATIVE;
     mdesc.inputSize = bin.size();
     mdesc.pInputModule = bin.data();
+    // DG2/Xe-HPG 256-GRF native modules (row-set MoE and other SG8 kernels): ask the
+    // driver to keep the 256-GRF register file at native-module load time. Without it
+    // the AOT binary falls back to 128 GRF / spills (T2b: moe_id_nr2 0.6977 -> 0.8415 ms).
+    if (arch_tag_ == "acm_g10") mdesc.pBuildFlags = "-ze-opt-large-register-file";
     ze_module_handle_t mod = nullptr;
     ze_module_build_log_handle_t log = nullptr;
     ze_result_t r = zeModuleCreate(context_, device_, &mdesc, &mod, &log);
