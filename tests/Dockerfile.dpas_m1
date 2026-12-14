@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+# Image for the DG2 DPAS M=1 oracle: ocloc (dg2-g10 / pci 0x5690), a C++ host
+# compiler and the Level Zero runtime.
+#
+# Built by tests/dg2_dpas_m1_oracle.sh, which stages the build context (the
+# repository .dockerignore excludes tests/ from the engine image).
+FROM ubuntu:26.04
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates intel-ocloc libigdfcl2 libze-dev libze1 \
+      libze-intel-gpu1 libigc2 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /oracle
+COPY dg2_block_io.h /oracle/kernels/
+COPY dg2_dpas_m1_oracle.cl /oracle/
+COPY dg2_dpas_m1_oracle_host.cpp /oracle/
+COPY qwen4_ops.cl /oracle/
+RUN g++ -O2 -o /oracle/host /oracle/dg2_dpas_m1_oracle_host.cpp -lze_loader
+CMD set -eux; \
+    ocloc compile -file /oracle/dg2_dpas_m1_oracle.cl -device 0x5690 -64 \
+      --format zebin -output dpas_m1 -output_no_suffix -out_dir /tmp \
+      -options "-I /oracle/kernels -cl-std=CL3.0 -DXE_TARGET_DG2"; \
+    ocloc compile -file /oracle/qwen4_ops.cl -device 0x5690 -64 \
+      --format zebin -output qwen4_ops -output_no_suffix -out_dir /tmp \
+      -options "-I /oracle/kernels -cl-std=CL3.0 -DXE_TARGET_DG2 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread"; \
+    ocloc compile -file /oracle/qwen4_ops.cl -device 0x5690 -64 \
+      --format zebin -output qwen4_ops_d128 -output_no_suffix -out_dir /tmp \
+      -options "-I /oracle/kernels -cl-std=CL3.0 -DXE_TARGET_DG2 -cl-fp32-correctly-rounded-divide-sqrt"; \
+    /oracle/host /tmp/dpas_m1.spv /tmp/qwen4_ops_d128.spv /tmp/qwen4_ops.spv
