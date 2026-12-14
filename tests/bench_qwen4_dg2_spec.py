@@ -31,6 +31,7 @@ SPEC_RE = re.compile(
     r"(?: commit(?:\+ingest)?=(?P<commit_ms>[0-9.]+)ms)?")
 TOTAL_VRAM_RE = re.compile(r"\[Qwen4\] Total VRAM allocated.*?: ([0-9.]+) GiB")
 DRAFTER_VRAM_RE = re.compile(r"\[dflash2-q4\].*GPU alloc: ([0-9.]+) GiB")
+DRAFTER_MEM_RE = re.compile(r"\|\- drafter:\s+([0-9.]+) GiB")
 MOE_VRAM_RE = re.compile(r"\[moe-cache\].*?VRAM ([0-9.]+) GiB")
 
 WORDS = (
@@ -43,7 +44,9 @@ WORDS = (
 
 
 def make_prompt(approx_tokens: int) -> str:
-    # ~0.75 tokens per English word plus punctuation.
+    if approx_tokens <= 32:
+        return "Say hello in one short sentence."
+    # ~0.75 tokens per English word plus punctuation and the chat template.
     n = max(4, int(approx_tokens * 0.78))
     text = " ".join(WORDS[(i * 7 + 3) % len(WORDS)] for i in range(n))
     return f"Summarize the following notes in two sentences. {text}."
@@ -91,6 +94,11 @@ def parse_run(stdout: str, stderr: str) -> dict:
         out["qwen4_vram_gib"] = float(vrams[-1])
     dvrams = DRAFTER_VRAM_RE.findall(text)
     if dvrams:
+        out["dflash_total_vram_gib"] = float(dvrams[-1])
+    dmrams = DRAFTER_MEM_RE.findall(text)
+    if dmrams:
+        out["drafter_vram_gib"] = float(dmrams[-1])
+    elif dvrams:
         out["drafter_vram_gib"] = float(dvrams[-1])
     mvrams = MOE_VRAM_RE.findall(text)
     if mvrams:
@@ -105,7 +113,7 @@ def mode_label(mode: str, k: int) -> str:
 def build_cmd(args, prompt: str, mode: str, k: int) -> list[str]:
     cmd = [
         str(args.binary), "--model", str(args.model), "--kernels", str(args.kernels),
-        "--device", str(args.device), "--prompt", prompt,
+        "--device", str(args.device), "--chat", prompt,
         "--max-tokens", str(args.max_tokens), "--max-seq", str(args.max_seq),
         "--kv-quant", "int8", "--moe-cache-slots", str(args.moe_cache_slots),
         "--moe-host-gb", str(args.moe_host_gb), "--no-vision", "--greedy",
