@@ -829,3 +829,86 @@ best speculative arm on the default streaming-cache config (21.5-25.0 t/s vs
   1849 covered in the table above; no `DEVICE_LOST` or Level Zero errors in
   any of the 84 benchmark runs (72 grouped on/off + 12 fallback); throwaway
   containers removed and llama stack restored healthy.
+
+## T6 (#69): native SG8 LM head, PLE prefill and shared-dense XeBit4
+
+Two DG2-only headers (`kernels/dg2_lmh_sg8.h`, `kernels/dg2_sg8_ops.h`) replace
+the SG16 FMA-shimmed LM head / PLE / dense kernels on `acm_g10` with native
+Xe-HPG SG8 DPAS bodies. Both `#undef` the SG16 shim macros (`dg2_dpas.h`)
+before calling the SG8 overloads; Xe2 builds keep their original kernels and
+strict 0-spill/count gates unchanged.
+
+- **W8A16 LM head** (`qwen4_i8_lm_head_row_w8a16` in `qwen4_i8_tiers.cl`,
+  `qwen4_ms_lm_head_row_w8a16` in `qwen4_multislot.cl`): same names/ABI,
+  existing VNNI `[V/16][H/32][8][16]` layout (no reload, no extra VRAM, DFlash
+  compact-head compatible). `qwen4_i8_lm_head_row_w8a16` M=1 uses `dpas.8x1`
+  and M=2..8 `dpas.8x8` (DPAS A loaded directly from BF16 rows).
+  `qwen4_ms_lm_head_row_w8a16` consumes packed A from `qwen4_bf16_pack_sg8`
+  and covers 32 rows per y block (grid `ceil(V/128) x ceil(M/32)`, local 128);
+  weights are read once per 32 rows instead of per 8. Fused WG max/argmax
+  contract is unchanged. The host packs `h_final` only on DG2 (`M>8`); Xe2
+  keeps the SG16 kernel and grid.
+  - `--bf16-head` M>8: `lm_head_bf16_xmx_f32_sg8` (packed A, row-major BF16
+    W, FP32+softcap, 32-row tiles); M<=8 stays `lm_head_bf16_gemv_softcap`.
+  - Legacy `XE_LEGACY_W8A8_LMH=1`: `qwen4_lm_head_i8_vnni_dpas_sg8` replaces
+    the SG16 shim with one SG8 launch per <=32 rows (same row-major `actq8`
+    output, grid `ceil(V/128) x ceil(M/32)` local 128).
+- **PLE / BF16 prefill** (`launch_bf16_linear`, M>8, K%32==0):
+  `qwen4_bf16_pack_sg8` packs BF16 `[M,H]` to
+  `[ceil(M/64)*8][H/16][8 rows][8 lanes] u32` (64-row padded, zero-filled), then
+  `qwen4_bf16_gemm_sg8_t32` (M<=32) or `_t64` runs native SG8 `dpas.8x8` with
+  row-major W loaded as two 32B `vload8` per K32 and one `block_read8` A load
+  per row-block/k16. Grid `ceil(N/128) x ceil(M/{32,64})`, local 128. Long
+  chunks are sliced to 512 rows to bound the packed-A staging buffer
+  (`align64(min(M,512)) * max_lin_k * 2` bytes). PLE gate/norm and conv remain
+  the existing SIMT kernels (no DPAS/FMA shim, small traffic).
+- **XeBit4 dense prefill M>16** (`launch_linear` bits==4, K%256==0, N%8==0):
+  the existing `fused_fwht128_actq` still produces row-major `d_xi8_/d_sx_`
+  (kept valid for MoE pre-gather and shared-down consumers);
+  `qwen4_actq_i8_pack_sg8` repacks to `xq[K/32][tp][32B]`, then
+  `qwen4_dense_x4_i8_sg8_t8/_t16/_t32` runs SG8 int8 `dpas.8x8` in 64-column
+  WG tiles (grid `ceil(M/TMM) x ceil(N/64)`, local 64). TMM is chosen for at
+  least 64 work-groups (32/16/8 fallback), accumulating int32 over all K and
+  using the exact `hf_dpas` epilogue `fma(acc, Sx*d_row, bias)` -> BF16.
+  Non-multiple-of-256 K falls back to the existing path (on DG2 that is the T5 SG8
+`hf_dpas_m32_sk4` for M<=32 / the remaining hf_dpas paths).
+- **XeBit4 dense decode/verify M<=16** (`qwen4_ops.cl` same kernel names
+  `qwen4_x4_bf16_dpas_{m1,m4,m8,m16}_{sk16,sk4}_*`, Xe2 definitions guarded
+  out on DG2): all eight are SG8 native kernels, 128 threads = 16 SG8,
+  `dpas.8x1` for M=1 and `dpas.8x8` for M=2..16 (m4 shares the m8 body,
+  m16 holds two float8 row groups). Grid is `ceil(N/8)` for sk16 or
+  `ceil(N/32)` for sk4 (4 K-splits x 4 column groups), local 128. This also
+  accelerates the shadow XeBit4 `lm_head_draft` head (N=32768, K=2048 -> sk4).
+- **`--int8-lm-head`**: unchanged Qwen4 semantics (it clears `XE_BF16_LMH`
+  and selects the default W8A16 path above); `--bf16-head` selects the SG8
+  BF16 prefill kernel for M>8 and keeps the SIMT GEMV for M<=8.
+
+Build (`KERNEL_DEVS=bmg_g21,bmg_g31,acm_g10 KERNEL_GATE_FREE_DEVS=acm_g10
+ALLOW_MISSING_KERNELS=1 bash kernels/build_all.sh`): 31/31 modules, 0 `[SKIP]`,
+including the T5 DG2-only `qwen4_dg2_sg8` (6/6 kernels, 0 spills); T8c grouped
+MoE verify adds no extra module (qwen4_moe_kernels 89 kernels on DG2).
+all 60 `bmg_g21`/`bmg_g31` strict passes green with 0 spills. `qwen4_ops` and
+`qwen4_ops_decode128` have 159 kernels on `acm_g10` (150 + 9 T6 SG8 prefill /
+BF16 pack kernels; counted in `DEV_EXPECTED_COUNTS`). All new/overridden SG8
+kernels are `simd=8`, `spillMemSize=0`, native `dpas.8x1/8x8` at 128 and
+256 GRF; `qwen4_i8_tiers` / `qwen4_multislot` keep their existing DG2 relaxed
+count/spill warnings for unrelated kernels.
+
+CPU oracle (no GPU): `python3 tests/dg2_t6_sg8_layout_cpu.py` checks the VNNI /
+BF16-pack / W8A8 / XeBit4 dense layouts against CPU references (PASS).
+GPU oracle: `tests/dg2_t6_sg8_oracle.sh` (`tests/Dockerfile.t6_sg8`,
+`tests/dg2_t6_sg8_oracle_host.cpp`) builds the three 128-GRF `acm_g10` modules
+and checks W8A16 M=1/8 direct + M=29 packed, BF16 pack+GEMM t32, W8A8 SG8,
+XeBit4 dense prefill pack+t16 and dense decode m8_sk4 against CPU models on
+the discrete A770/A770M; it exposes only the `pci 0x5690` render node.
+
+GPU-window verification still to run (no GPU used in this static/integration
+phase): oracle PASS, then `XE_SERVE_PROFILE=1` prefill M=29/128/512 and
+decode M=1 with greedy `ndiff=0` vs the committed baseline, plus `--bf16-head`,
+`--int8-lm-head`, `--mtp-k`/shadow head and a connected completion. Expected
+static gains: LMH M=1 phase 2.37 ms -> ~1.0-1.3 ms (486 MiB weight roof
+0.95 ms); LMH verify M=17..32 ~3-4x less weight traffic; PLE M=29 9.93 ms
+phase mostly removed (40 MiB weights, native SG8 BF16); dense prefill M>16
+replaces FMA+2D shims and 1-5 KiB spills with 0-spill SG8 int8 DPAS.
+
+

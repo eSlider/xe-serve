@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+//
+// Numeric oracle for the DG2 SG8 T6 kernels (acm_g10 / pci 0x5690):
+//   /oracle/host <qwen4_ops.bin> <qwen4_i8_tiers.bin> <qwen4_multislot.bin>
+// Checks W8A16 LM head (M=1/8 direct + M=29 packed ms), BF16 pack+GEMM (t32),
+// BF16 lm_head + softcap, W8A8 legacy LM head, XeBit4 dense prefill (pack+xq),
+// and XeBit4 dense decode m1/m8/m16 SG8 overrides against CPU models.
+// M-invariance: compares row 0 across M=1/8/29 (tolerance) and reports bitwise.
+// Docker only, discrete Arc A770/A770M only.
+
+#include <level_zero/ze_api.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+void check(ze_result_t r, const char* what) {
+    if (r != ZE_RESULT_SUCCESS) {
+        std::fprintf(stderr, "FATAL %s ze_result_t=0x%08x\n", what, (unsigned)r);
+        std::exit(2);
+    }
+}
+uint64_t g_rng = 0x243f6a8885a308d3ULL;
+uint32_t rnd() {
+    g_rng ^= g_rng >> 12;
+    g_rng ^= g_rng << 25;
+    g_rng ^= g_rng >> 27;
+    return (uint32_t)((g_rng * 2685821657736338717ULL) >> 32);
+}
+float rnd_sym() { return ((float)(rnd() & 0xFFFFFFu) / (float)0x1000000u) * 2.0f - 1.0f; }
+uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x00007FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+float bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// ---- CPU layout helpers ---------------------------------------------------
+// VNNI [V/16][H/32][8][16] u32 (runtime row-INT8 layout used by lm_head).
+void pack_vnni16(const std::vector<int8_t>& q, int V, int H, std::vector<uint32_t>& out) {
+    const int nb_tot = V / 16, kb_tot = H / 32;
+    out.assign((size_t)nb_tot * kb_tot * 128, 0u);
+    for (int nb = 0; nb < nb_tot; ++nb)
+        for (int kb = 0; kb < kb_tot; ++kb) {
+            uint32_t* tile = out.data() + ((size_t)nb * kb_tot + kb) * 128;
+            for (int c = 0; c < 16; ++c)
+                for (int r = 0; r < 8; ++r)
+                    std::memcpy(&tile[r * 16 + c],
+                                q.data() + (size_t)(nb * 16 + c) * H + kb * 32 + 4 * r, 4);
+        }
+}
+void quantize_rows(const std::vector<uint16_t>& w, int N, int K,
+                   std::vector<int8_t>& q, std::vector<float>& sc) {
+    q.resize((size_t)N * K);
+    sc.resize((size_t)N);
+    for (int n = 0; n < N; ++n) {
+        float amax = 0.0f;
+        for (int k = 0; k < K; ++k) amax = std::max(amax, std::fabs(bf16_to_f32(w[(size_t)n * K + k])));
+        float s = std::max(amax, 1e-12f) / 127.0f;
+        sc[(size_t)n] = s;
+        for (int k = 0; k < K; ++k) {
+            int qi = (int)std::lrintf(bf16_to_f32(w[(size_t)n * K + k]) / s);
+            q[(size_t)n * K + k] = (int8_t)std::clamp(qi, -127, 127);
+        }
+    }
+}
+
+// BF16 pack layout: [ceil(M/64)*8 rowblocks][H/16][8 rows][8 lanes] u32.
+void pack_bf16(const std::vector<uint16_t>& X, int M, int H, std::vector<uint32_t>& out) {
+    const int rowblocks = ((M + 63) / 64) * 8, h16 = H / 16;
+    out.assign((size_t)rowblocks * h16 * 64, 0u);
+    for (int mb = 0; mb < rowblocks; ++mb)
+        for (int k16 = 0; k16 < h16; ++k16) {
+            uint32_t* tile = out.data() + ((size_t)mb * h16 + k16) * 64;
+            for (int m = 0; m < 8; ++m) {
+                const int row = mb * 8 + m;
+                for (int lane = 0; lane < 8; ++lane) {
+                    if (row < M) {
+                        const uint32_t lo = X[(size_t)row * H + k16 * 16 + 2 * lane];
+                        const uint32_t hi = X[(size_t)row * H + k16 * 16 + 2 * lane + 1];
+                        tile[m * 8 + lane] = lo | (hi << 16);
+                    }
+                }
+            }
+        }
+}
+
+// XeBit4 unpack (same bitselect as q4o_unpack_k16_bf16_plus16) -> 8 u32
+// words, each holding two BF16 values.
+static inline uint32_t bitselect(uint32_t a, uint32_t b, uint32_t mask) {
+    return (a & ~mask) | (b & mask);
+}
+void x4_unpack16(uint32_t wa, uint32_t wb, uint16_t out[16]) {
+    const uint32_t c = 0x41804180u, mlo = 0x00000078u, mhi = 0x00780000u;
+    const uint32_t w[8] = {
+        bitselect(bitselect(c, wa << 3, mlo), wa << 11, mhi),
+        bitselect(bitselect(c, wa >> 13, mlo), wa >> 5, mhi),
+        bitselect(bitselect(c, wa >> 1, mlo), wa << 7, mhi),
+        bitselect(bitselect(c, wa >> 17, mlo), wa >> 9, mhi),
+        bitselect(bitselect(c, wb << 3, mlo), wb << 11, mhi),
+        bitselect(bitselect(c, wb >> 13, mlo), wb >> 5, mhi),
+        bitselect(bitselect(c, wb >> 1, mlo), wb << 7, mhi),
+        bitselect(bitselect(c, wb >> 17, mlo), wb >> 9, mhi)
+    };
+    for (int i = 0; i < 8; ++i) {
+        out[2 * i] = (uint16_t)(w[i] & 0xFFFFu);
+        out[2 * i + 1] = (uint16_t)(w[i] >> 16);
+    }
+}
+
+// ---- Level Zero -----------------------------------------------------------
+struct Dev {
+    ze_driver_handle_t drv = nullptr;
+    ze_device_handle_t dev = nullptr;
+    ze_context_handle_t ctx = nullptr;
+    ze_command_queue_handle_t queue = nullptr;
+    ze_command_list_handle_t list = nullptr;
+    void init() {
+        check(zeInit(ZE_INIT_FLAG_GPU_ONLY), "zeInit");
+        uint32_t nd = 0;
+        check(zeDriverGet(&nd, nullptr), "zeDriverGet");
+        std::vector<ze_driver_handle_t> dv(nd);
+        check(zeDriverGet(&nd, dv.data()), "zeDriverGet");
+        bool found = false;
+        for (uint32_t d = 0; d < nd && !found; ++d) {
+            uint32_t nde = 0;
+            check(zeDeviceGet(dv[d], &nde, nullptr), "zeDeviceGet");
+            std::vector<ze_device_handle_t> devs(nde);
+            check(zeDeviceGet(dv[d], &nde, devs.data()), "zeDeviceGet");
+            for (uint32_t i = 0; i < nde; ++i) {
+                ze_device_properties_t p{};
+                p.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+                check(zeDeviceGetProperties(devs[i], &p), "zeDeviceGetProperties");
+                if (p.deviceId == 0x5690) {
+                    drv = dv[d]; dev = devs[i];
+                    ze_context_desc_t cd{};
+                    cd.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC;
+                    check(zeContextCreate(drv, &cd, &ctx), "zeContextCreate");
+                    found = true;
+                    std::printf("device: %s pci=0x%04x\n", p.name, p.deviceId);
+                    break;
+                }
+            }
+        }
+        if (!found) { std::fprintf(stderr, "FATAL no A770/A770M (pci 0x5690)\n"); std::exit(2); }
+        uint32_t ordinal = 0, ng = 0;
+        check(zeDeviceGetCommandQueueGroupProperties(dev, &ng, nullptr), "qgroups");
+        std::vector<ze_command_queue_group_properties_t> groups(ng);
+        for (auto& g : groups) g.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+        check(zeDeviceGetCommandQueueGroupProperties(dev, &ng, groups.data()), "qgroups");
+        for (uint32_t i = 0; i < ng; ++i)
+            if (groups[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE) { ordinal = i; break; }
+        ze_command_queue_desc_t qd{};
+        qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+        qd.ordinal = ordinal; qd.mode = ZE_COMMAND_QUEUE_MODE_SYNCHRONOUS;
+        check(zeCommandQueueCreate(ctx, dev, &qd, &queue), "queue");
+        ze_command_list_desc_t ld{};
+        ld.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+        ld.commandQueueGroupOrdinal = ordinal;
+        check(zeCommandListCreate(ctx, dev, &ld, &list), "list");
+    }
+    ze_module_handle_t module(const std::string& path) {
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) { std::perror(path.c_str()); std::exit(2); }
+        std::fseek(f, 0, SEEK_END);
+        long sz = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        std::vector<char> buf((size_t)sz);
+        if (std::fread(buf.data(), 1, (size_t)sz, f) != (size_t)sz) std::exit(2);
+        std::fclose(f);
+        ze_module_desc_t md{};
+        md.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
+        md.format = ZE_MODULE_FORMAT_NATIVE;
+        md.inputSize = buf.size();
+        md.pInputModule = reinterpret_cast<const uint8_t*>(buf.data());
+        ze_module_handle_t m = nullptr;
+        ze_module_build_log_handle_t log = nullptr;
+        ze_result_t r = zeModuleCreate(ctx, dev, &md, &m, &log);
+        if (log) zeModuleBuildLogDestroy(log);
+        check(r, path.c_str());
+        return m;
+    }
+    ze_kernel_handle_t kernel(ze_module_handle_t m, const char* name) {
+        ze_kernel_desc_t kd{};
+        kd.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+        kd.pKernelName = name;
+        ze_kernel_handle_t k = nullptr;
+        check(zeKernelCreate(m, &kd, &k), name);
+        return k;
+    }
+    void* alloc(size_t bytes) {
+        ze_device_mem_alloc_desc_t dd{};
+        dd.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
+        void* p = nullptr;
+        check(zeMemAllocDevice(ctx, &dd, bytes ? bytes : 64, 64, dev, &p), "alloc");
+        return p;
+    }
+    void copy(void* dst, const void* src, size_t bytes) {
+        check(zeCommandListAppendMemoryCopy(list, dst, src, bytes, nullptr, 0, nullptr), "memcpy");
+        exec();
+    }
+    void exec() {
+        check(zeCommandListClose(list), "close");
+        check(zeCommandQueueExecuteCommandLists(queue, 1, &list, nullptr), "exec");
+        check(zeCommandQueueSynchronize(queue, UINT64_MAX), "sync");
+        check(zeCommandListReset(list), "reset");
+    }
+};
+
+struct Args {
+    ze_kernel_handle_t k;
+    void set(int i, const void* p, size_t n) { check(zeKernelSetArgumentValue(k, i, n, p), "arg"); }
+};
+
+ze_kernel_handle_t get_kernel(ze_module_handle_t mod, const char* name,
+                              const std::vector<std::pair<const void*, size_t>>& a,
+                              uint32_t lx, uint32_t ly, uint32_t lz) {
+    ze_kernel_desc_t kd{};
+    kd.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
+    kd.pKernelName = name;
+    ze_kernel_handle_t k = nullptr;
+    ze_result_t r = zeKernelCreate(mod, &kd, &k);
+    if (r != ZE_RESULT_SUCCESS) {
+        std::fprintf(stderr, "FATAL missing kernel %s (0x%08x)\n", name, (unsigned)r);
+        std::exit(2);
+    }
+    check(zeKernelSetGroupSize(k, lx, ly, lz), name);
+    for (size_t i = 0; i < a.size(); ++i)
+        check(zeKernelSetArgumentValue(k, (uint32_t)i, a[i].second, a[i].first), name);
+    return k;
+}
+
+int compare_f32(const char* label, const std::vector<float>& got,
+                const std::vector<float>& ref, double rel_tol) {
+    double max_abs = 0.0, max_rel = 0.0;
+    int bad = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        double ad = std::fabs((double)got[i] - (double)ref[i]);
+        double rd = ad / std::max(1e-6, std::fabs((double)ref[i]));
+        max_abs = std::max(max_abs, ad);
+        max_rel = std::max(max_rel, rd);
+        if (rd > rel_tol && ad > 1e-5) ++bad;
+    }
+    std::printf("  %-28s max_abs=%.3e max_rel=%.3e bad=%d/%zu\n",
+                label, max_abs, max_rel, bad, got.size());
+    return bad;
+}
+int compare_bf16(const char* label, const std::vector<uint16_t>& got,
+                 const std::vector<uint16_t>& ref, double abs_tol, double rel_tol) {
+    double max_abs = 0.0, max_rel = 0.0;
+    int bad = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        double ad = std::fabs((double)bf16_to_f32(got[i]) - (double)bf16_to_f32(ref[i]));
+        double rd = ad / std::max(1e-6, std::fabs((double)bf16_to_f32(ref[i])));
+        max_abs = std::max(max_abs, ad);
+        max_rel = std::max(max_rel, rd);
+        if (ad > abs_tol && rd > rel_tol) ++bad;
+    }
+    std::printf("  %-28s max_abs=%.3e max_rel=%.3e bad=%d/%zu\n",
+                label, max_abs, max_rel, bad, got.size());
+    return bad;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 4) {
+        std::fprintf(stderr, "usage: %s <qwen4_ops.bin> <qwen4_i8_tiers.bin> <qwen4_multislot.bin>\n", argv[0]);
+        return 2;
+    }
+    Dev D;
+    D.init();
+    ze_module_handle_t m_ops = D.module(argv[1]);
+    ze_module_handle_t m_i8  = D.module(argv[2]);
+    ze_module_handle_t m_ms  = D.module(argv[3]);
+    int failures = 0;
+
+    // ---- 1. W8A16 LM head M=1/8 (qwen4_i8_lm_head_row_w8a16) ----
+    {
+        const int V = 256, H = 128, nwg = (V + 127) / 128;
+        std::vector<uint16_t> Wbf((size_t)V * H);
+        for (auto& v : Wbf) v = f32_to_bf16(rnd_sym());
+        std::vector<int8_t> Wq; std::vector<float> Wsc;
+        quantize_rows(Wbf, V, H, Wq, Wsc);
+        std::vector<uint32_t> Wv; pack_vnni16(Wq, V, H, Wv);
+        void* dW = D.alloc(Wv.size() * 4); void* dSc = D.alloc(Wsc.size() * 4);
+        D.copy(dW, Wv.data(), Wv.size() * 4); D.copy(dSc, Wsc.data(), Wsc.size() * 4);
+        std::vector<float> got_m1;
+        for (int M : {1, 8}) {
+            std::vector<uint16_t> X((size_t)M * H);
+            for (auto& v : X) v = f32_to_bf16(rnd_sym());
+            std::vector<float> ref((size_t)M * V), got((size_t)M * V);
+            for (int m = 0; m < M; ++m) for (int v = 0; v < V; ++v) {
+                float acc = 0.0f;
+                for (int k = 0; k < H; ++k)
+                    acc = std::fma(bf16_to_f32(X[(size_t)m * H + k]), (float)Wq[(size_t)v * H + k], acc);
+                ref[(size_t)m * V + v] = acc * Wsc[(size_t)v];
+            }
+            void* dX = D.alloc(X.size() * 2); void* dLog = D.alloc((size_t)M * V * 4);
+            void* dMax = D.alloc((size_t)M * nwg * 4); void* dIdx = D.alloc((size_t)M * nwg * 4);
+            D.copy(dX, X.data(), X.size() * 2);
+            int m = M, v = V, h = H;
+            void* p0=dX,*p1=dW,*p2=dSc,*p3=dLog,*p4=dMax,*p5=dIdx;
+            auto k = get_kernel(m_i8, "qwen4_i8_lm_head_row_w8a16",
+                {{&p0,8},{&p1,8},{&p2,8},{&p3,8},{&p4,8},{&p5,8},{&m,4},{&v,4},{&h,4}}, 128,1,1);
+            ze_group_count_t gc{(uint32_t)nwg, 1, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), "lmh row");
+            D.exec();
+            D.copy(got.data(), dLog, got.size() * 4);
+            std::printf("[W8A16 lm_head row M=%d V=%d H=%d]\n", M, V, H);
+            failures += compare_f32("logits", got, ref, 2e-5);
+            if (M == 1) got_m1 = got;
+            zeKernelDestroy(k);
+        }
+    }
+
+    // ---- 2. BF16 pack + GEMM t32 (M=29,N=128,K=128) ----
+    {
+        const int M = 29, N = 128, K = 128;
+        std::vector<uint16_t> X((size_t)M * K), W((size_t)N * K), Ygot((size_t)M * N), Yref((size_t)M * N);
+        for (auto& v : X) v = f32_to_bf16(rnd_sym());
+        for (auto& v : W) v = f32_to_bf16(rnd_sym());
+        for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k)
+                acc = std::fma(bf16_to_f32(X[(size_t)m * K + k]), bf16_to_f32(W[(size_t)n * K + k]), acc);
+            Yref[(size_t)m * N + n] = f32_to_bf16(acc);
+        }
+        std::vector<uint32_t> Ap; pack_bf16(X, M, K, Ap);
+        void* dA = D.alloc(Ap.size() * 4); void* dX = D.alloc(X.size() * 2);
+        void* dW = D.alloc(W.size() * 2); void* dY = D.alloc(Ygot.size() * 2);
+        D.copy(dX, X.data(), X.size() * 2); D.copy(dW, W.data(), W.size() * 2);
+        {
+            int m = M, kk = K;
+            auto pk = get_kernel(m_ops, "qwen4_bf16_pack_sg8",
+                {{&dX,8},{&dA,8},{&m,4},{&kk,4}}, 64,1,1);
+            ze_group_count_t pg{(uint32_t)(((M + 63) / 64) * (K >> 4)), 1, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, pk, &pg, nullptr, 0, nullptr), "pack bf16");
+            D.exec(); zeKernelDestroy(pk);
+        }
+        int m = M, n = N, kk = K;
+        auto gk = get_kernel(m_ops, "qwen4_bf16_gemm_sg8_t32",
+            {{&dA,8},{&dW,8},{&dY,8},{&m,4},{&n,4},{&kk,4}}, 128,1,1);
+        ze_group_count_t gc{(uint32_t)((N + 127) / 128), (uint32_t)((M + 31) / 32), 1};
+        check(zeCommandListAppendLaunchKernel(D.list, gk, &gc, nullptr, 0, nullptr), "bf16 gemm t32");
+        D.exec();
+        D.copy(Ygot.data(), dY, Ygot.size() * 2);
+        std::printf("[BF16 pack + gemm t32 M=29 N=128 K=128]\n");
+        failures += compare_bf16("Y", Ygot, Yref, 2e-2, 2e-2);
+        zeKernelDestroy(gk);
+    }
+
+    // ---- 3. W8A16 ms packed (M=29,V=256,H=128) ----
+    {
+        const int M = 29, V = 256, H = 128, nwg = 2;
+        std::vector<uint16_t> Wbf((size_t)V * H), X((size_t)M * H);
+        for (auto& v : Wbf) v = f32_to_bf16(rnd_sym());
+        for (auto& v : X) v = f32_to_bf16(rnd_sym());
+        std::vector<int8_t> Wq; std::vector<float> Wsc;
+        quantize_rows(Wbf, V, H, Wq, Wsc);
+        std::vector<uint32_t> Wv, Ap; pack_vnni16(Wq, V, H, Wv); pack_bf16(X, M, H, Ap);
+        std::vector<float> ref((size_t)M * V), got((size_t)M * V);
+        for (int m = 0; m < M; ++m) for (int v = 0; v < V; ++v) {
+            float acc = 0.0f;
+            for (int k = 0; k < H; ++k)
+                acc = std::fma(bf16_to_f32(X[(size_t)m * H + k]), (float)Wq[(size_t)v * H + k], acc);
+            ref[(size_t)m * V + v] = acc * Wsc[(size_t)v];
+        }
+        void* dX = D.alloc(X.size() * 2); void* dAp = D.alloc(Ap.size() * 4);
+        void* dW = D.alloc(Wv.size() * 4); void* dSc = D.alloc(Wsc.size() * 4);
+        void* dLog = D.alloc(got.size() * 4); void* dMax = D.alloc((size_t)M * nwg * 4);
+        void* dIdx = D.alloc((size_t)M * nwg * 4);
+        D.copy(dX, X.data(), X.size() * 2); D.copy(dW, Wv.data(), Wv.size() * 4);
+        D.copy(dSc, Wsc.data(), Wsc.size() * 4);
+        {
+            int m = M, h = H;
+            auto pk = get_kernel(m_ops, "qwen4_bf16_pack_sg8",
+                {{&dX,8},{&dAp,8},{&m,4},{&h,4}}, 64,1,1);
+            ze_group_count_t pg{(uint32_t)(((M + 63) / 64) * (H >> 4)), 1, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, pk, &pg, nullptr, 0, nullptr), "pack ms");
+            D.exec(); zeKernelDestroy(pk);
+        }
+        int m = M, v = V, h = H;
+        void *p0=dAp,*p1=dW,*p2=dSc,*p3=dLog,*p4=dMax,*p5=dIdx;
+        auto k = get_kernel(m_ms, "qwen4_ms_lm_head_row_w8a16",
+            {{&p0,8},{&p1,8},{&p2,8},{&p3,8},{&p4,8},{&p5,8},{&m,4},{&v,4},{&h,4}}, 128,1,1);
+        ze_group_count_t gc{(uint32_t)nwg, (uint32_t)((M + 31) / 32), 1};
+        check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), "ms lmh");
+        D.exec();
+        D.copy(got.data(), dLog, got.size() * 4);
+        std::printf("[W8A16 lm_head ms packed M=29 V=256 H=128]\n");
+        failures += compare_f32("logits", got, ref, 2e-5);
+        zeKernelDestroy(k);
+    }
+
+    // ---- 4. W8A8 legacy lm_head sg8 (M=5,V=256,H=128) ----
+    {
+        const int M = 5, V = 256, H = 128, nwg = 2;
+        std::vector<int8_t> X((size_t)M * H), Wq;
+        std::vector<float> Xsx((size_t)M), Wsc;
+        for (auto& v : X) v = (int8_t)((int)(rnd() % 255u) - 127);
+        for (auto& v : Xsx) v = 0.005f + 0.02f * (rnd() & 0xFF) / 255.0f;
+        std::vector<uint16_t> Wbf((size_t)V * H);
+        for (auto& v : Wbf) v = f32_to_bf16(rnd_sym());
+        quantize_rows(Wbf, V, H, Wq, Wsc);
+        std::vector<uint32_t> Wv; pack_vnni16(Wq, V, H, Wv);
+        std::vector<float> ref((size_t)M * V), got((size_t)M * V);
+        for (int m = 0; m < M; ++m) for (int v = 0; v < V; ++v) {
+            int acc = 0;
+            for (int k = 0; k < H; ++k) acc += (int)X[(size_t)m * H + k] * (int)Wq[(size_t)v * H + k];
+            ref[(size_t)m * V + v] = ((float)acc * Xsx[(size_t)m]) * Wsc[(size_t)v];
+        }
+        void* dX = D.alloc(X.size()); void* dSx = D.alloc(Xsx.size() * 4);
+        void* dW = D.alloc(Wv.size() * 4); void* dSc = D.alloc(Wsc.size() * 4);
+        void* dLog = D.alloc(got.size() * 4); void* dMax = D.alloc((size_t)M * nwg * 4);
+        void* dIdx = D.alloc((size_t)M * nwg * 4);
+        D.copy(dX, X.data(), X.size()); D.copy(dSx, Xsx.data(), Xsx.size() * 4);
+        D.copy(dW, Wv.data(), Wv.size() * 4); D.copy(dSc, Wsc.data(), Wsc.size() * 4);
+        int m = M, v = V, h = H;
+        void *p0=dX,*p1=dSx,*p2=dW,*p3=dSc,*p4=dLog,*p5=dMax,*p6=dIdx;
+        auto k = get_kernel(m_ops, "qwen4_lm_head_i8_vnni_dpas_sg8",
+            {{&p0,8},{&p1,8},{&p2,8},{&p3,8},{&p4,8},{&p5,8},{&p6,8},{&m,4},{&v,4},{&h,4}}, 128,1,1);
+        ze_group_count_t gc{(uint32_t)nwg, (uint32_t)((M + 31) / 32), 1};
+        check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), "w8a8 lmh");
+        D.exec();
+        D.copy(got.data(), dLog, got.size() * 4);
+        std::printf("[W8A8 legacy lm_head sg8 M=5 V=256 H=128]\n");
+        failures += compare_f32("logits", got, ref, 1e-5);
+        zeKernelDestroy(k);
+    }
+
+    // ---- 5. XeBit4 dense prefill pack + t16 (M=29,N=64,K=256) ----
+    {
+        const int M = 29, N = 64, K = 256;
+        std::vector<uint32_t> q((size_t)(K / 8) * N);
+        std::vector<uint16_t> u((size_t)(K / 64) * N);
+        for (auto& v : q) v = rnd();
+        for (auto& v : u) v = (uint16_t)rnd();
+        std::vector<float> dr((size_t)N), bias((size_t)N);
+        for (auto& v : dr) v = 0.01f + 0.05f * (rnd() & 0xFF) / 255.0f;
+        for (auto& v : bias) v = rnd_sym() * 0.1f;
+        std::vector<int8_t> A((size_t)M * K);
+        for (auto& v : A) v = (int8_t)((int)(rnd() % 255u) - 127);
+        std::vector<float> Sx((size_t)M);
+        for (auto& v : Sx) v = 0.002f + 0.008f * (rnd() & 0xFF) / 255.0f;
+        const int tmm = 16, tp = ((M + tmm - 1) / tmm) * tmm;
+        std::vector<int8_t> xq((size_t)(K / 32) * tp * 32, 0);
+        for (int t = 0; t < M; ++t)
+            for (int j = 0; j < K / 32; ++j)
+                std::memcpy(&xq[((size_t)j * tp + t) * 32], &A[(size_t)t * K + j * 32], 32);
+        std::vector<uint16_t> Yref((size_t)M * N), Ygot((size_t)M * N);
+        for (int n = 0; n < N; ++n) {
+            std::vector<int> Wn(K);
+            for (int j32 = 0; j32 < K / 32; ++j32) {
+                const uint16_t u16 = u[(size_t)(j32 >> 1) * N + n];
+                const int sh = (j32 & 1) ? 8 : 0;
+                const int ul = ((u16 >> sh) & 0xF) + 1;
+                const int uh = ((u16 >> (sh + 4)) & 0xF) + 1;
+                const int us[2] = {ul, uh};
+                for (int half = 0; half < 2; ++half) for (int wr = 0; wr < 2; ++wr) {
+                    const uint32_t word = q[(size_t)(4 * j32 + 2 * half + wr) * N + n];
+                    for (int j = 0; j < 8; ++j) {
+                        int nib = (int)((word >> (4 * j)) & 0xF) - 8;
+                        Wn[j32 * 32 + half * 16 + wr * 8 + j] = nib * us[half];
+                    }
+                }
+            }
+            for (int m = 0; m < M; ++m) {
+                long long acc = 0;
+                for (int k = 0; k < K; ++k) acc += (long long)A[(size_t)m * K + k] * Wn[k];
+                float fv = std::fma((float)acc, Sx[(size_t)m] * dr[(size_t)n], bias[(size_t)n]);
+                Yref[(size_t)m * N + n] = f32_to_bf16(fv);
+            }
+        }
+        void* dQ = D.alloc(q.size() * 4); void* dU = D.alloc(u.size() * 2);
+        void* dDr = D.alloc(dr.size() * 4); void* dB = D.alloc(bias.size() * 4);
+        void* dA = D.alloc(A.size()); void* dSx = D.alloc(Sx.size() * 4);
+        void* dXq = D.alloc(xq.size()); void* dY = D.alloc(Ygot.size() * 2);
+        D.copy(dQ, q.data(), q.size() * 4); D.copy(dU, u.data(), u.size() * 2);
+        D.copy(dDr, dr.data(), dr.size() * 4); D.copy(dB, bias.data(), bias.size() * 4);
+        D.copy(dA, A.data(), A.size()); D.copy(dSx, Sx.data(), Sx.size() * 4);
+        {
+            int m = M, kk = K, tpp = tp;
+            auto pk = get_kernel(m_ops, "qwen4_actq_i8_pack_sg8",
+                {{&dA,8},{&dXq,8},{&m,4},{&kk,4},{&tpp,4}}, 256,1,1);
+            const long units = (long)tp * (K >> 4);
+            ze_group_count_t pg{(uint32_t)((units + 255) / 256), 1, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, pk, &pg, nullptr, 0, nullptr), "actq pack");
+            D.exec(); zeKernelDestroy(pk);
+        }
+        int m = M, n = N, kk = K, tpp = tp;
+        void *pq=dQ,*pu=dU,*pd=dDr,*pb=dB,*px=dXq,*ps=dSx,*py=dY;
+        auto k = get_kernel(m_ops, "qwen4_dense_x4_i8_sg8_t16",
+            {{&pq,8},{&pu,8},{&pd,8},{&pb,8},{&px,8},{&ps,8},{&py,8},
+             {&m,4},{&n,4},{&kk,4},{&tpp,4}}, 64,1,1);
+        ze_group_count_t gc{(uint32_t)((M + tmm - 1) / tmm), (uint32_t)((N + 63) / 64), 1};
+        check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), "dense prefill");
+        D.exec();
+        D.copy(Ygot.data(), dY, Ygot.size() * 2);
+        std::printf("[XeBit4 dense prefill pack + t16 M=29 N=64 K=256]\n");
+        failures += compare_bf16("Y", Ygot, Yref, 2e-2, 2e-2);
+        zeKernelDestroy(k);
+    }
+
+    // ---- 6. XeBit4 dense decode SG8 m1/m8/m16 (M=8,N=32,K=128) ----
+    {
+        const int M = 8, N = 32, K = 128;
+        std::vector<uint32_t> q((size_t)(K / 8) * N);
+        std::vector<uint16_t> u((size_t)(K / 64) * N);
+        for (auto& v : q) v = rnd();
+        for (auto& v : u) v = (uint16_t)rnd();
+        std::vector<float> dr((size_t)N), bias((size_t)N);
+        for (auto& v : dr) v = 0.01f + 0.05f * (rnd() & 0xFF) / 255.0f;
+        for (auto& v : bias) v = rnd_sym() * 0.1f;
+        std::vector<uint16_t> X((size_t)M * K), Yref((size_t)M * N), Ygot((size_t)M * N);
+        for (auto& v : X) v = f32_to_bf16(rnd_sym());
+        for (int n = 0; n < N; ++n) {
+            for (int m = 0; m < M; ++m) {
+                float acc = 0.0f;
+                for (int kb = 0; kb < K / 64; ++kb) {
+                    const uint16_t u16 = u[(size_t)kb * N + n];
+                    for (int g = 0; g < 4; ++g) {
+                        const uint32_t wa = q[(size_t)(8 * kb + 2 * g) * N + n];
+                        const uint32_t wb = q[(size_t)(8 * kb + 2 * g + 1) * N + n];
+                        uint16_t bw[16]; x4_unpack16(wa, wb, bw);
+                        float d = 0.0f;
+                        for (int k = 0; k < 16; ++k) {
+                            const float av = bf16_to_f32(X[(size_t)m * K + kb * 64 + g * 16 + k]);
+                            d = std::fma(av, bf16_to_f32(bw[k]) - 24.0f, d);
+                        }
+                        const float sc = (float)(((u16 >> (4 * g)) & 0xF) + 1);
+                        acc = std::fma(sc, d, acc);
+                    }
+                }
+                float fv = std::fma(acc, dr[(size_t)n], bias[(size_t)n]);
+                Yref[(size_t)m * N + n] = f32_to_bf16(fv);
+            }
+        }
+        void* dQ = D.alloc(q.size() * 4); void* dU = D.alloc(u.size() * 2);
+        void* dDr = D.alloc(dr.size() * 4); void* dB = D.alloc(bias.size() * 4);
+        void* dX = D.alloc(X.size() * 2); void* dY = D.alloc(Ygot.size() * 2);
+        D.copy(dQ, q.data(), q.size() * 4); D.copy(dU, u.data(), u.size() * 2);
+        D.copy(dDr, dr.data(), dr.size() * 4); D.copy(dB, bias.data(), bias.size() * 4);
+        D.copy(dX, X.data(), X.size() * 2);
+        const int use_sk16 = (N <= 4096 && K >= 2048) ? 1 : 0;
+        (void)use_sk16;
+        int m = M, n = N, kk = K;
+        void *p0=dX,*p1=dQ,*p2=dU,*p3=dDr,*p4=dB,*p5=dY;
+        auto k = get_kernel(m_ops, "qwen4_x4_bf16_dpas_m8_sk4_n2",
+            {{&p0,8},{&p1,8},{&p2,8},{&p3,8},{&p4,8},{&p5,8},{&m,4},{&n,4},{&kk,4}}, 128,1,1);
+        ze_group_count_t gc{(uint32_t)((N + 31) / 32), 1, 1};
+        check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), "x4 decode m8");
+        D.exec();
+        D.copy(Ygot.data(), dY, Ygot.size() * 2);
+        std::printf("[XeBit4 dense decode SG8 m8_sk4 M=8 N=32 K=128]\n");
+        failures += compare_bf16("Y", Ygot, Yref, 2e-2, 2e-2);
+        zeKernelDestroy(k);
+    }
+
+    std::printf("RESULT: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}

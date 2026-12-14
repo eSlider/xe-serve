@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Image for the DG2 SG8 T6 numeric oracle: ocloc compiles the 128-GRF modules
+# for acm_g10 / pci 0x5690 and a C++ host compiler + Level Zero runtime run
+# kernels/qwen4_ops, qwen4_i8_tiers and qwen4_multislot SG8 kernels.
+FROM ubuntu:26.04
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates intel-ocloc libigdfcl2 libze-dev libze1 \
+      libze-intel-gpu1 libigc2 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /oracle
+COPY kernels/dg2_block_io.h /oracle/kernels/
+COPY kernels/dg2_dpas.h /oracle/kernels/
+COPY kernels/dg2_hc_sg8.h /oracle/kernels/
+COPY kernels/dg2_lmh_sg8.h /oracle/kernels/
+COPY kernels/dg2_sg8_ops.h /oracle/kernels/
+COPY kernels/qwen4_ops.cl /oracle/kernels/
+COPY kernels/qwen4_i8_tiers.cl /oracle/kernels/
+COPY kernels/qwen4_multislot.cl /oracle/kernels/
+COPY dg2_t6_sg8_oracle_host.cpp /oracle/
+RUN g++ -O2 -o /oracle/host /oracle/dg2_t6_sg8_oracle_host.cpp -lze_loader
+CMD set -eux; \
+    B="-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE_TARGET_DG2 -I/oracle/kernels"; \
+    ocloc compile -file /oracle/kernels/qwen4_ops.cl -device 0x5690 -64 \
+      --format zebin -output ops -output_no_suffix -out_dir /tmp -options "$B"; \
+    ocloc compile -file /oracle/kernels/qwen4_i8_tiers.cl -device 0x5690 -64 \
+      --format zebin -output i8t -output_no_suffix -out_dir /tmp -options "$B"; \
+    ocloc compile -file /oracle/kernels/qwen4_multislot.cl -device 0x5690 -64 \
+      --format zebin -output ms -output_no_suffix -out_dir /tmp -options "$B"; \
+    /oracle/host /tmp/ops.bin /tmp/i8t.bin /tmp/ms.bin

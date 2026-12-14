@@ -9316,10 +9316,12 @@ kernel void NAME(                                                               
     }                                                                                            \
 }
 
+#if !defined(XE_TARGET_DG2)
 DEFINE_Q4_X4_BF16_DPAS(qwen4_x4_bf16_dpas_m8_sk16_n1,   8, 16, 1, 1)
 DEFINE_Q4_X4_BF16_DPAS(qwen4_x4_bf16_dpas_m8_sk4_n2,    8,  4, 2, 2)
 DEFINE_Q4_X4_BF16_DPAS(qwen4_x4_bf16_dpas_m16_sk16_n1, 16, 16, 1, 1)
 DEFINE_Q4_X4_BF16_DPAS(qwen4_x4_bf16_dpas_m16_sk4_n2,  16,  4, 2, 2)
+#endif // !XE_TARGET_DG2 (SG8 overrides in dg2_sg8_ops.h)
 
 // M=1 specialization (dpas.8x1, 8x fewer XMX cycles & FMAs, 8x smaller SLM, 100% bit-exact with m8!)
 #define DEFINE_Q4_X4_BF16_DPAS_M1(NAME, K_SPLIT, WG_N, PF_STEP)                                  \
@@ -9475,10 +9477,12 @@ kernel void NAME(                                                               
     }                                                                                            \
 }
 
+#if !defined(XE_TARGET_DG2)
 DEFINE_Q4_X4_BF16_DPAS_M1(qwen4_x4_bf16_dpas_m1_sk16_n1, 16, 1, 1)
 DEFINE_Q4_X4_BF16_DPAS_M1(qwen4_x4_bf16_dpas_m1_sk4_n2,   4, 2, 2)
 DEFINE_Q4_X4_BF16_DPAS_M4(qwen4_x4_bf16_dpas_m4_sk16_n1, 16, 1, 1)
 DEFINE_Q4_X4_BF16_DPAS_M4(qwen4_x4_bf16_dpas_m4_sk4_n2,   4, 2, 2)
+#endif // !XE_TARGET_DG2 (SG8 overrides in dg2_sg8_ops.h)
 
 // =========================================================================
 // Fused Router Top-8 + MoE Group-M8 (1 WG x 8 SGs = 128 threads, 0-spill, bit-exact!)
@@ -13620,3 +13624,7 @@ kernel void qwen4_qkv_gate_norm_rope_store_i8_v2(
         intel_sub_group_block_write_uc8((global uchar*)(v_cache + kv_off + 128), vo1);
     }
 }
+
+#if defined(XE_TARGET_DG2)
+#include "dg2_sg8_ops.h"
+#endif

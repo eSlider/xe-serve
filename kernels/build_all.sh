@@ -122,6 +122,8 @@ TARGETS = [
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      6, True, None),
     # 142 = 150 - 8 dead pre-W8G32 HC/router/LM-head prototypes.
+    # DG2 (acm_g10) adds 9 T6 SG8 kernels (bf16 pack/gemm t32/t64, bf16 lm_head,
+    # W8A8 lm_head, actq pack, dense x4 t8/t16/t32) -> see DEV_EXPECTED_COUNTS.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      142, True, None),
@@ -277,6 +279,13 @@ def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
     return stats
 
 import concurrent.futures
+
+# Per-device kernel count overrides for modules whose DG2 build has a different count
+# (DG2-only headers replace some Xe2 kernels and add T6 SG8 prefill kernels).
+DEV_EXPECTED_COUNTS = {
+    ("qwen4_ops", "acm_g10"): 159,
+    ("qwen4_ops_decode128", "acm_g10"): 159,
+}
 
 ocloc_bin = os.environ.get("OCLOC", "ocloc")
 only = {x.strip() for x in os.environ.get("ONLY_STEMS", "").split(",") if x.strip()}
