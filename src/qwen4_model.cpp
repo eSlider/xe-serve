@@ -2172,6 +2172,13 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     mod_gdn_    = l0_.load_module(kdir, "qwen3_gdn", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_q4_     = l0_.load_module(kdir, "qwen4_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_q4_128_ = l0_.load_module(kdir, "qwen4_ops_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    // DG2 SG8 native-DPAS kernels live in their own module so qwen4_ops and hf_int4_kernels
+    // keep EU fusion enabled for their decode kernels.
+    const bool dg2_sg8 = (l0_.arch_tag_ == "acm_g10");
+    if (dg2_sg8) {
+        mod_dg2_sg8_ = l0_.load_module(kdir, "qwen4_dg2_sg8", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+    }
+    ze_module_handle_t qsa_gdn_mod = dg2_sg8 ? mod_dg2_sg8_ : mod_q4_;
     mod_q4m_    = l0_.load_module(kdir, "qwen4_moe_kernels", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
     mod_q4m128_ = l0_.load_module(kdir, "qwen4_moe_kernels_decode128", "-cl-std=CL3.0 -cl-mad-enable");
     mod_dpas_   = l0_.load_module(kdir, "hf_int4_kernels", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
@@ -2192,7 +2199,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_i8_gemm_fast_        = l0_.get_kernel(mod_q4_, "qwen4_i8_gemm_xmx_fast");
     k_idx_score_xmx_       = l0_.get_kernel(mod_q4_,     "qwen4_qsa_indexer_score_xmx_bf16");
     if (env_switch("XE_QSA_IDX_SCORE_NB4", true)) {
-        k_idx_score_xmx_nb4_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_score_xmx_bf16_nb4");
+        k_idx_score_xmx_nb4_ = l0_.get_kernel(qsa_gdn_mod, "qwen4_qsa_indexer_score_xmx_bf16_nb4");
     }
     k_hc_comb_norm_q8_inj_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_inj_bf16");
     k_hc_comb_norm_q8_inj_ar_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_inj_ar_bf16");
@@ -2220,15 +2227,15 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_topk64_s2_fast_ = l0_.get_kernel(mod_q4_128_, "qwen4_topk64_s2_fast");
     }
     k_qsa_xmx_pre_v2_      = l0_.get_kernel(mod_q4_,     "qwen4_qsa_xmx_prefill_v2");
-    k_qsa_xmx_pre_v2_i8_   = l0_.try_get_kernel(mod_q4_,     "qwen4_qsa_xmx_prefill_v2_i8");
+    k_qsa_xmx_pre_v2_i8_   = l0_.try_get_kernel(qsa_gdn_mod, "qwen4_qsa_xmx_prefill_v2_i8");
     if (env_switch("XE_QSA_G12_SINGLE_PASS", true)) {
         k_qsa_xmx_pre_v2_g12_    = l0_.try_get_kernel(mod_q4_, "qwen4_qsa_xmx_prefill_v2_g12");
-        k_qsa_xmx_pre_v2_i8_g12_ = l0_.try_get_kernel(mod_q4_, "qwen4_qsa_xmx_prefill_v2_i8_g12");
+        if (!dg2_sg8) k_qsa_xmx_pre_v2_i8_g12_ = l0_.try_get_kernel(mod_q4_, "qwen4_qsa_xmx_prefill_v2_i8_g12");
     }
-    k_gdn_wy_prep_         = l0_.get_kernel(mod_q4_,     "qwen4_gdn_wy_prep_c64");
-    k_gdn_conv_wy_prep_    = l0_.try_get_kernel(mod_q4_, "qwen4_gdn_conv_wy_prep_c64");
-    k_gdn_wy_recur_        = l0_.get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64");
-    k_gdn_wy_recur_v2_     = l0_.try_get_kernel(mod_q4_, "qwen4_gdn_wy_recur_c64_v2");
+    k_gdn_wy_prep_         = l0_.get_kernel(qsa_gdn_mod, "qwen4_gdn_wy_prep_c64");
+    k_gdn_conv_wy_prep_    = dg2_sg8 ? nullptr : l0_.try_get_kernel(mod_q4_, "qwen4_gdn_conv_wy_prep_c64");
+    k_gdn_wy_recur_        = l0_.get_kernel(qsa_gdn_mod, "qwen4_gdn_wy_recur_c64");
+    k_gdn_wy_recur_v2_     = dg2_sg8 ? nullptr : l0_.try_get_kernel(mod_q4_, "qwen4_gdn_wy_recur_c64_v2");
     k_fwht128_bf16_        = l0_.get_kernel(mod_q4m128_, "qwen4_fwht128_bf16");
     k_moe_x4_gu_prerot_    = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x4_gu_silu_prerot");
     k_moe_x4_dn_red_       = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x4_down_red_prerot");
@@ -2416,8 +2423,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_gdn_conv_     = l0_.get_kernel(mod_gdn_, "qwen3_gdn_conv_silu_bf16");
     k_gdn_step_     = l0_.get_kernel(mod_gdn_, "qwen3_gdn_step_f32");
     if (gdn_state_dtype_ == GdnStateDtype::BF16) {
-        k_gdn_wy_recur_    = l0_.try_get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64_bf16s");
-        k_gdn_wy_recur_v2_ = l0_.try_get_kernel(mod_q4_,     "qwen4_gdn_wy_recur_c64_bf16s_v2");
+        k_gdn_wy_recur_    = l0_.try_get_kernel(qsa_gdn_mod, "qwen4_gdn_wy_recur_c64_bf16s");
+        k_gdn_wy_recur_v2_ = dg2_sg8 ? nullptr : l0_.try_get_kernel(mod_q4_, "qwen4_gdn_wy_recur_c64_bf16s_v2");
         k_gdn_step_pipe_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_step_pipelined_bf16s");
         k_gdn_step_m8_   = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_bf16s");
         k_gdn_core_m1_   = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_decode_core_m1_bf16s");
@@ -2534,7 +2541,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_fwht128_actq16_ = l0_.get_kernel(mod_dec_,  "fused_fwht128_actq16");
     k_dpas_m8_sk4_128_= l0_.get_kernel(mod_dec_, "hf_dpas_m8_sk4");
     k_dpas_m16_sk4_128_= l0_.get_kernel(mod_dec_, "hf_dpas_m16_sk4");
-    k_dpas_m32_sk4_   = l0_.get_kernel(mod_dpas_, "hf_dpas_m32_sk4");
+    k_dpas_m32_sk4_   = l0_.get_kernel(dg2_sg8 ? mod_dg2_sg8_ : mod_dpas_, "hf_dpas_m32_sk4");
     k_dpas_m64_       = l0_.get_kernel(mod_dpas_, "hf_dpas_m64_n16_wg16");
     k_dpas_m128_wg8_  = l0_.get_kernel(mod_dpas_, "hf_dpas_m128_n16_wg8");
     k_dpas_m128_      = l0_.get_kernel(mod_dpas_, "hf_dpas_m128_n16");
@@ -6350,10 +6357,11 @@ void Qwen4Engine::launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit
     static const bool no_wy_recur_v2 = env_flag_on("XE_NO_GDN_WY_RECUR_V2");
     ze_kernel_handle_t k_recur = (!no_wy_recur_v2 && k_gdn_wy_recur_v2_ != nullptr)
                                  ? k_gdn_wy_recur_v2_ : k_gdn_wy_recur_;
+    const uint32_t wy_prep_lx = (l0_.arch_tag_ == "acm_g10") ? 64u : 128u;
     for (int t0 = 0; t0 < M; t0 += sub) {
         const int ms = std::min(sub, M - t0);
         const int n_chunks = (ms + 63) / 64;
-        l0_.launch(k_gdn_wy_prep_, (uint32_t)n_chunks, (uint32_t)Hv, 1, 128, 1, 1,
+        l0_.launch(k_gdn_wy_prep_, (uint32_t)n_chunks, (uint32_t)Hv, 1, wy_prep_lx, 1, 1,
                    static_cast<uint16_t*>(d_qkv_conv_) + (size_t)t0 * qkv_row,
                    static_cast<float*>(d_gdn_qn_) + (size_t)t0 * k_row,
                    static_cast<float*>(d_gdn_kn_) + (size_t)t0 * k_row,
@@ -6408,6 +6416,7 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
     static const bool enable_gdn_conv_wy_fuse = env_flag_on("XE_GDN_CONV_WY_FUSE") && !env_flag_on("XE_NO_GDN_CONV_WY_FUSE");
     static const bool no_wy_recur_v2          = env_flag_on("XE_NO_GDN_WY_RECUR_V2");
     const bool use_conv_wy_fuse = (enable_gdn_conv_wy_fuse && k_gdn_conv_wy_prep_ != nullptr &&
+                                   l0_.arch_tag_ != "acm_g10" &&
                                    cfg_.gdn_k_head_dim == 128 && cfg_.gdn_v_head_dim == 128 &&
                                    Hk > 0 && Hv > 0 && (Hv % Hk) == 0 &&
                                    (in_stride & 31) == 0 && (c_qkv & 31) == 0);
@@ -6432,7 +6441,8 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                        d_qkv_conv_, static_cast<uint16_t*>(d_ab_) + (size_t)t0 * ab_stride,
                        lw.A_log, lw.dt_bias,
                        d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_, ms, Hk, Hv, ab_stride);
-            l0_.launch(k_gdn_wy_prep_, (uint32_t)n_chunks, (uint32_t)Hv, 1, 128, 1, 1,
+            l0_.launch(k_gdn_wy_prep_, (uint32_t)n_chunks, (uint32_t)Hv, 1,
+                       (l0_.arch_tag_ == "acm_g10") ? 64u : 128u, 1, 1,
                        d_qkv_conv_, d_gdn_qn_, d_gdn_kn_, d_gdn_dec_, d_gdn_bet_,
                        d_wy_w_, d_wy_u_, d_wy_kd_, d_wy_qd_, d_wy_qk_, d_wy_gend_,
                        ms, Hk, Hv, n_chunks);
@@ -6840,7 +6850,11 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             void* sel_tile = static_cast<int*>(d_idx_sel_) + (size_t)q0 * cfg_.idx_sel_groups();
             if (M > step_decode_rows_ && k_idx_score_xmx_nb4_ != nullptr) {
                 // Prefill: each subgroup reuses one Q load for 32 groups (4x fewer Q reads per score), same score bits.
-                l0_.launch(k_idx_score_xmx_nb4_, (uint32_t)((score_stride + 255) / 256), (uint32_t)((qm + 15) / 16), 1, 128, 1, 1,
+                // DG2 SG8 build: 8 queries per WG (8 SG8 = 64 threads); Xe2 SG16 keeps 16 queries / 128 threads.
+                const bool idx_dg2 = (l0_.arch_tag_ == "acm_g10");
+                const uint32_t nb4_gy = (uint32_t)((qm + (idx_dg2 ? 7 : 15)) / (idx_dg2 ? 8 : 16));
+                const uint32_t nb4_lx = idx_dg2 ? 64u : 128u;
+                l0_.launch(k_idx_score_xmx_nb4_, (uint32_t)((score_stride + 255) / 256), nb4_gy, 1, nb4_lx, 1, 1,
                            iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
             } else if (M > step_decode_rows_ || score_stride >= 1024) {
                 l0_.launch(k_idx_score_xmx_, (uint32_t)((score_stride + 63) / 64), (uint32_t)((qm + 15) / 16), 1, 128, 1, 1,

@@ -20,7 +20,7 @@ PREBUILT_BIN_DIR="${HOME}/.local/bin"
 
 # Every module kernels/build_all.sh builds (tests/test_kernel_manifest.py keeps the two lists equal).
 KERNEL_STEMS="xe2_ops inkling2_ops inkling2_ops_decode128 qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_kv_manifold qwen4_kv_manifold_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot qwen4_exl3 qwen4_exl3_decode128 exl3_dense_prefill_l2 glm5_next_ops glm5_next_ops_decode128 deepseek_v41_ops deepseek_v41_ops_decode128 nemochonk_ops nemochonk_ops_decode128"
-OPTIONAL_KERNEL_STEMS="qwen3_verify_shared_kv xe2_ops_decode128"
+OPTIONAL_KERNEL_STEMS="qwen3_verify_shared_kv xe2_ops_decode128 qwen4_dg2_sg8"
 
 # Prints the first required module that lacks a binary in the given directory (default: kernels).
 missing_kernel() {

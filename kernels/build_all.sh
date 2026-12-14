@@ -117,6 +117,10 @@ TARGETS = [
          "hf_dpas_m8", "hf_dpas_m16", "hf_dpas_m32", "hf_dpas_m64",
          "hf_moe_i8_scatter",
      )),
+    # DG2-only SG8 native-DPAS kernels (QSA/GDN/W4A8 prompt GEMM), isolated from qwen4_ops/hf_int4.
+    ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     6, True, None),
     # 142 = 150 - 8 dead pre-W8G32 HC/router/LM-head prototypes.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -334,7 +338,9 @@ def compile_one(task):
             raise RuntimeError(f"HARD 0-SPILL GATE FAILED on {stem} ({dev}): {spills}")
     return (stem, dev, bin_path, spv_path, checked, len(stats), bin_path.stat().st_size // 1024)
 
-tasks = [(*t, dev) for t in selected for dev in DEVS]
+tasks = [(*t, dev) for t in selected for dev in DEVS
+         if t[0] != "qwen4_dg2_sg8" or dev == "acm_g10"]
+built_stems = set()
 results_by_stem = {}
 with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_jobs)) as ex:
     futs = [ex.submit(compile_one, t) for t in tasks]
@@ -368,10 +374,11 @@ for stem, *_ in selected:
                 spv_saved = True
         print(f"  [PASS] {stem:26s} | {dev} | {checked:2d}/{total_k:2d} checked kernels | 0 spills | {bin_kb:4d} KiB")
     assert spv_saved, f"SPIR-V not emitted for {stem}"
+    built_stems.add(stem)
     spv_kb = (root / (stem + ".spv")).stat().st_size // 1024
     print(f"  [SPV ] {stem}.spv ({spv_kb} KiB)")
 
-print(f"\n{len(selected)} KERNEL MODULE(S) BUILT IN PARALLEL ({max_jobs} jobs) FOR {', '.join(DEVS)} + SPIR-V")
+print(f"\n{len(built_stems)} KERNEL MODULE(S) BUILT IN PARALLEL ({max_jobs} jobs) FOR {', '.join(DEVS)} + SPIR-V")
 if missing:
     print(f"UNPORTED: {len(missing)} module/target pairs failed to compile (see [SKIP] above)")
 INNER_PY
