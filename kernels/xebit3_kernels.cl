@@ -7,6 +7,7 @@
 
 // DG2/Xe1: no LSC 2-D block reads. The header shims the builtins used below.
 #include "dg2_block_io.h"
+#include "dg2_dpas.h"
 
 // =========================================================================
 // Native XeBit3 (xebit3_g16_v1, 3.255 bpw) OpenCL Kernels for Intel Xe2

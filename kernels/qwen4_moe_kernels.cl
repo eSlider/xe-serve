@@ -8,6 +8,7 @@
 
 // DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
 #include "dg2_block_io.h"
+#include "dg2_dpas.h"
 
 // Upper bound on routed experts per token for the one-subgroup-per-expert decode reducers
 // (local size = 16 * top_k <= 256 threads). Qwen4-35B-A3B runs top_k = 8, Flash-Next top_k = 10.

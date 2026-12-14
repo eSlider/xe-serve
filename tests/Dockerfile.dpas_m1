@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /oracle
 COPY dg2_block_io.h /oracle/kernels/
+COPY dg2_dpas.h /oracle/kernels/
 COPY dg2_dpas_m1_oracle.cl /oracle/
 COPY dg2_dpas_m1_oracle_host.cpp /oracle/
 COPY qwen4_ops.cl /oracle/

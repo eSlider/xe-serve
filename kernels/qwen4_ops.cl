@@ -8,6 +8,7 @@
 
 // DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
 #include "dg2_block_io.h"
+#include "dg2_dpas.h"
 // Qwen4-35B-A3B Native Xe2 OpenCL Kernels (ADR-008)
 // Target: Intel Arc Pro B50/B60 (bmg_g21), B65/B70 (bmg_g31), portable SPIR-V
 // Gate: 0 register spills across all kernels.

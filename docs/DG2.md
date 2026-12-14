@@ -384,3 +384,56 @@ the image, dispatches on the discrete card (pci 0x5690, refuses anything else)
 and compares plain DPAS k16 (B from an immediate and from memory), the engine's
 `qwen4_x4_bf16_dpas_m1/m8/m16` GEMV kernels against a CPU model of the XeBit4
 packing, and the int8 `k32` DPAS at sub-group 16 and 8.
+
+## FMA emulation shim for DPAS
+
+`kernels/dg2_dpas.h` replaces the Xe2 SG16 DPAS builtins used by the engine
+with explicit FMA/multiply-add loops over the 16 sub-group lanes. It is active
+only under `XE_TARGET_DG2` and is included by all 14 kernel sources that call
+`intel_sub_group_*_matrix_mad_*`; the `bmg_g21` / `bmg_g31` builds are
+unchanged. Covered overloads:
+
+- bf16 and fp16 `matrix_mad_k16`: M=1 (`short`/`float`), M=4
+  (`short4`/`float4`), M=8 (`short8`/`float8`), N=16, K=16.
+- int8 `matrix_mad_k32`: M=8 (`short8`/`int8`/`int8`), N=16, K=32.
+
+SG16 layout (lane c = output column c, 16 lanes cover K):
+- bf16/fp16: A lane l component m is `A[row m, k=l]`; B lane c word w
+  low/high 16-bit is `B[k=2w, c]`, `B[k=2w+1, c]`; result component m is row m.
+- int8: A lane l short component m low/high byte is `A[row m, k=2l]`,
+  `A[row m, k=2l+1]`; B lane c word w byte j is `B[k=4w+j, c]`; result word m
+  is row m.
+
+The helpers are `noinline` and keep their 16-iteration outer loop at
+`opencl_unroll_hint(1)`: IGC 2.28.4 miscompiles constant-lane
+`sub_group_broadcast` when the loop is unrolled and scalarized, yielding wrong
+byte extraction. With the loop kept rolled, the emulation matches the full
+matrix product exactly for integer data and within fp32 tolerance for random
+bf16/fp16 bit patterns.
+
+`tests/dg2_dpas_shim_oracle.sh` is the numeric oracle (A770M pci 0x5690,
+Docker). Every case compares the GPU output with a CPU GEMM model in the SG16
+layout above; both exact-integer and random-bit passes are PASS for bf16/fp16
+M=1/4/8 and int8 M=8 (0/16, 0/64, 0/128, 0/128 slots wrong).
+
+All 27 kernel modules build for `bmg_g21`, `bmg_g31` and `acm_g10` (6m50s in
+the ocloc container, 0 `[SKIP]`; Xe2 0-spill gates still pass, DG2 spill gate
+relaxed). On the A770M with the shim enabled, default flags (no
+`XE_QWEN4_XMX_DENSE=0`, no `XE_NO_MOE_DEC_FAST`), prompt "Say hello in one
+short sentence.", `max_tokens=32`, `--kv-quant int8 --max-seq 8192
+--moe-cache-slots auto --moe-host-gb 14`:
+
+| run | prompt_ms | prefill tok/s | decode tok/s | output |
+|---|---|---|---|---|
+| 1 (cold) | 1718.0 | 16.88 | 13.58 (23 tok) | "Hello! It's great to meet you." |
+| 2 (warm) | 738.7 | 39.26 | 15.67 (23 tok) | same |
+| 3 (warm) | 731.4 | 39.65 | 15.61 (23 tok) | same |
+
+Prefix-cache state: all three runs report `cache_n=0`; run 1 pays the
+cold expert/L2 load. Warm prefill profile `[PROFILE M=29 b=0] tot=731.12ms |
+PLE=9.20 HC=217.37 GDN=72.38 QSA=23.74 MoE=406.03 LMH=2.41`.
+
+The numeric result is coherent, but the long-prompt `DEVICE_LOST` is NOT fixed
+by this shim: a 2556-character prompt still fails in 15 s with
+`Level Zero error 0x70000001 in sync` and poisons the context (`0x70000003` in
+`memset_zero` on the next short request).

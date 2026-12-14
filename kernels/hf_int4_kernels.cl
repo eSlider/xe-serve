@@ -8,6 +8,7 @@
 
 // DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
 #include "dg2_block_io.h"
+#include "dg2_dpas.h"
 
 // =========================================================================
 // 1. IN-REGISTER 128-POINT FWHT ACROSS 16 SUBGROUP LANES (8 floats/lane)

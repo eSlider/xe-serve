@@ -9,6 +9,7 @@
 
 // DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
 #include "dg2_block_io.h"
+#include "dg2_dpas.h"
 
 // Upper bound on routed experts per token for qwen4_i8_moe_decode mode 1 (one subgroup per expert,
 // Local = 16 * top_k <= 256 threads). Qwen4-35B-A3B top_k = 8, Flash-Next top_k = 10.

@@ -8,6 +8,7 @@
 
 // DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
 #include "dg2_block_io.h"
+#include "dg2_dpas.h"
 
 // ============================================================================
 // Inkling-2-Mini Native Xe2 (bmg_g31) OpenCL Kernels — Phase I-0

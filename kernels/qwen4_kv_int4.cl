@@ -5,6 +5,7 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
+#include "dg2_dpas.h"
 // Qwen4 QSA KV cache in packed symmetric INT4 (--kv-quant int4), head_dim 256.
 //
 // Storage per (token, kv head), for K and for V:

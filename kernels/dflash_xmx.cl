@@ -8,6 +8,7 @@
 
 // DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
 #include "dg2_block_io.h"
+#include "dg2_dpas.h"
 // Opt-in Qwen4 DFlash-2 block projections and compact candidate head (SIMD16, 128 GRF).
 
 inline ushort q4df_f32_to_bf16(float f) {

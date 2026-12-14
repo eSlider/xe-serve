@@ -8,6 +8,7 @@
 
 // DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
 #include "dg2_block_io.h"
+#include "dg2_dpas.h"
 // Qwen4-35B-A3B DFlash-2 drafter kernels (RadixArk/Qwen4-35B-A3B-Dflash2, DFlash2DraftModel, BF16).
 // Target: Intel Arc Pro B50/B60 (bmg_g21), B65/B70 (bmg_g31), portable SPIR-V.
 // Only the Qwen4-specific pieces live here: target-feature tap gather, causal GQA block attention

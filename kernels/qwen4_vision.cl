@@ -1,6 +1,7 @@
 
 // DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
 #include "dg2_block_io.h"
+#include "dg2_dpas.h"
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
 
