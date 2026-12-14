@@ -639,3 +639,89 @@ M=718 cold 4657.5 ms / 154.16 t/s, warm 4171.3 ms / 172.13 t/s, decode 8 tok
 191.68 t/s, full miss 1631 tokens 8619.6 ms / 189.22 t/s, decode 18.23 t/s.
 No `DEVICE_LOST`/Level Zero errors; a post-check short chat completion still
 returns `"Hello! It's great to meet you."`.
+
+## T8b (#83): Qwen4-35B-A3B-Dflash2 speculative decode
+
+Installed third-party drafter (Apache-2.0): `/media/ano/3TB/ai/models/qwen4-dflash2`,
+`RadixArk/Qwen4-35B-A3B-Dflash2` @ `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`
+(81 BF16 tensors, 5 layers, H=2048/I=6144, Hq=16/Hkv=2/head_dim=128,
+window=2048, block_size=8, taps [19,23,27,31,35]; config/safetensors SHA-256
+match `src/addons.hpp`). Flags: `--dflash <dir> --dflash-k 1..7` (default 7;
+`--dflash` and `--mtp-k > 0` are mutually exclusive; main auto-disables MTP).
+On DG2 the default path is INT8 fast projections + SG8 BF16 block attention +
+CompactInt8 head (65536 fixed ids + 4096 ring, `head_v=69632`).
+
+`kernels/qwen4_dflash2.cl` hot DG2 kernels use native Xe-HPG SG8 DPAS
+(`intel_reqd_sub_group_size(8)`, no 2-D block IO, no FMA shim):
+
+- `q4df_block_attn_xmx_bf16`: 32 SG8 per 256-thread WG, 4 SG per query head
+  (32 dims each), QK partials in `x_slm` 16 KiB, K/V staging 4+4 KiB (SLM
+  24576 B), split-KV layout unchanged, B <= 8.
+- `q4df_i8_dpas_m8_{nosplit,ks8,ks16}` and `m16_*`: each SG owns 8 output
+  columns; exact int32 sums + same FP32 scale/RNE BF16 as Xe2.
+- `q4df_i8_lm_head_inplace_m8/_m16`: SG8 int8 k32 block-table head (target and
+  copied blocks, exact FP32 logits).
+- Xe2-only optional paths fail closed on DG2: `q4df_block_attn_xmx_m16_*`
+  (4/38 still shimmed/spilled, never loaded), `dflash_xmx` W4/fused/small-XMX,
+  XeDraft, `XE_DF_B16` / block_size > 8, `XE_DF_KV_INT8`.
+- `acm_g10` build: `qwen4_dflash2` 0 spill on all hot kernels (only 4 optional
+  m16 block-attn kernels spill), `qwen4_dflash2_decode128` 24/24 checked
+  kernels 0 spill. Disasm `dpas.8x8 (8|M0)` counts: block-attn 10, m8
+  nosplit/ks8/ks16 2/4/4, m16 nosplit/ks8/ks16 3/6/6, lm_head m8/m16 2/4.
+  Full build on `1a39a0e` + T8b: 31/31 modules (0 `[SKIP]`), Xe2 strict gates
+  and T5 `qwen4_dg2_sg8` 6/6 untouched.
+
+Oracle: `tests/dg2_dflash_dpas_oracle.sh` (26/26 PASS on A770M: 14 INT8
+projection cases, 6 block-table head cases, 6 block-attention cases with
+split-KV merge and CPU reference; max abs diff <= 4.3e-4). The script exposes
+only the discrete `0x5690` render node. Benchmark:
+`tests/bench_qwen4_dg2_spec.py` (fresh CLI process, `--chat`, greedy,
+`XE_DFLASH_ADAPTIVE_K=0`, 3 repeats; all runs `ndiff = 0` vs plain and across
+repeats; output matches plain token-for-token).
+
+A770M, flags `--kv-quant int8 --max-seq 8192 --moe-cache-slots auto
+--moe-host-gb 14 --no-vision`, 29-token chat prompt "Say hello in one short
+sentence.", `max_tokens=32`, median of 3 fresh-process CLI runs (cold MoE
+expert H2D in prefill; `XE_ALLOW_KERNEL_SPILLS=1` still needed for legacy
+non-DFlash kernels):
+
+| ctx tokens | arm | prefill t/s | decode t/s | accept | draft/verify ms | ndiff |
+|---|---|---|---|---|---|---|
+| 29 | plain | 30.0 | 16.35 | - | - | 0 |
+| 29 | MTP K=3 | 29.5 | 14.16 | 25.0% | 8.1 / 103.9 | 0 |
+| 29 | DFlash K=1 | 29.6 | 17.31 | 91.7% | 3.9 / 99.4 | 0 |
+| 29 | **DFlash K=3** | 29.7 | **21.46** | 66.7% | 4.3 / 121.0 | 0 |
+| 29 | DFlash K=7 | 29.6 | 18.26 | 34.7% | 4.7 / 164.4 | 0 |
+| 485 | plain | 92.5 | 17.24 | - | - | 0 |
+| 485 | MTP K=3 | 88.8 | 20.67 | 48.6% | 7.9 / 88.7 | 0 |
+| 485 | DFlash K=1 | 92.5 | 17.77 | 82.4% | 4.0 / 93.6 | 0 |
+| 485 | **DFlash K=3** | 92.6 | **24.57** | 64.5% | 4.2 / 103.9 | 0 |
+| 485 | DFlash K=7 | 92.6 | 13.28 | 41.5% | 4.2 / 241.7 | 0 |
+| 1849 | plain | 186.6 | 17.13 | - | - | 0 |
+| 1849 | MTP K=3 | 176.8 | 18.16 | 36.6% | 8.1 / 89.2 | 0 |
+| 1849 | DFlash K=1 | 166.8 | 17.41 | 87.5% | 3.8 / 91.2 | 0 |
+| 1849 | **DFlash K=3** | 166.7 | **25.00** | 72.4% | 4.3 / 110.1 | 0 |
+| 1849 | DFlash K=7 | 166.6 | 14.78 | 50.0% | 4.9 / 281.7 | 0 |
+
+No `DEVICE_LOST` at ~2K context; server smoke (`serve --dflash --dflash-k 3`)
+returned `"Hello! It's great to meet you."` (23 completion tokens, 21.5 tok/s
+reported) and `spec_drafted=24 spec_accepted=16`.
+
+VRAM: `[mem-summary]` reports drafter **0.67 GiB** actual allocation; main
+reserves 1.24 GiB (`safetensors + 512 MiB`) before MoE-cache sizing. DFlash
+auto-disables MTP weights, so base target VRAM is 1.92 GiB vs 2.33 GiB for
+plain (`mtp=yes`), `moe-cache` 6.56 GiB (5461 slots), kv-pool 5.45 GiB
+(`int8@8192`), scratch 0.30 GiB, reserve 0.50 GiB, total 15.11 GiB.
+`XE_DFLASH_HOST_SEL=1` moves ~254 MiB selector codebooks to host if needed.
+
+T8 memory idea resident path (plain, `--no-mtp --no-vision --no-kv-unified
+--vram-reserve-mb 512 --prefill-chunk 512`, 3 fresh runs): all 256 experts fit
+(`12.30 GiB of 12.64 GiB free: stock resident path, graph replay on`), prefill
+**141.8-142.3 t/s** (29 tokens, 204 ms), decode **30.1-30.3 t/s**; mem-summary
+weights 1.63 / resident moe 0 / kv 0.08 / scratch 12.51 / reserve 0.50 =
+14.72 GiB. Adding `--dflash --dflash-k 3` to that config does not fit all
+experts (free before cache 11.40 GiB < 12.30 GiB), falls back to 5461 cache
+slots and gives 33.1 t/s prefill / 22.75 t/s decode. For T8 recommend the
+resident `--no-kv-unified` config for plain decode (30 t/s); DFlash K=3 is the
+best speculative arm on the default streaming-cache config (21.5-25.0 t/s vs
+16.4-17.2 plain).
