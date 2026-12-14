@@ -338,7 +338,8 @@ inline uint64_t compute_entry_key_hash(uint64_t model_identity_hash,
                                        uint32_t token_count,
                                        uint64_t token_hash_64,
                                        uint32_t image_count,
-                                       uint64_t images_hash_64) {
+                                       uint64_t images_hash_64,
+                                       int32_t mtp_next_token = -1) {
     uint64_t h = 0xCBF29CE484222325ULL;
     auto mix = [&](uint64_t v) {
         for (int i = 0; i < 8; ++i) {
@@ -355,7 +356,21 @@ inline uint64_t compute_entry_key_hash(uint64_t model_identity_hash,
     mix(token_hash_64);
     mix(static_cast<uint64_t>(image_count));
     mix(images_hash_64);
+    // Keep the XEP3 v1 layout, payload and prefix length unchanged. Within a given
+    // prefix, XOR a one-based token ID into its CRC-protected key. Zero is the old
+    // unbound key, which remains usable only for target-only requests.
+    if (has_mtp && mtp_next_token >= 0) h ^= uint64_t(mtp_next_token) + 1;
     return h;
+}
+
+inline int32_t mtp_lookahead(const Xep3FileHeader& hdr, Q4KvLayout layout) {
+    if (!(hdr.flags & kXep3FlagMtp)) return -1;
+    const uint64_t unbound = compute_entry_key_hash(
+        hdr.model_identity_hash, layout, hdr.gdn_state_dtype ? GdnStateDtype::BF16 : GdnStateDtype::F32,
+        true, (hdr.flags & kXep3FlagDFlash) != 0, static_cast<int>(hdr.split_len),
+        hdr.token_count, hdr.token_hash_64, hdr.image_count, hdr.images_hash_64);
+    const uint64_t tag = hdr.entry_key_hash ^ unbound;
+    return tag > 0 && tag - 1 <= INT32_MAX ? static_cast<int32_t>(tag - 1) : -1;
 }
 
 inline std::string hex_key_u64(uint64_t key_hash, uint32_t token_count) {
@@ -834,6 +849,7 @@ public:
         uint32_t image_count = 0;
         int split_len = 0;
         bool has_mtp = false;
+        int32_t mtp_next_token = -1;
         bool has_dflash = false;
         GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
         Q4KvLayout kv_layout{};
@@ -1156,6 +1172,7 @@ private:
             ie.image_count = hdr.image_count;
             ie.split_len = static_cast<int>(hdr.split_len);
             ie.has_mtp = (hdr.flags & kXep3FlagMtp) != 0;
+            ie.mtp_next_token = nvme_prefix_detail::mtp_lookahead(hdr, file_layout);
             ie.has_dflash = (hdr.flags & kXep3FlagDFlash) != 0;
             ie.gdn_state_dtype = hdr.gdn_state_dtype == 1u ? GdnStateDtype::BF16 : GdnStateDtype::F32;
             ie.kv_layout = file_layout;
@@ -1217,7 +1234,7 @@ private:
             cfg_.model_identity_hash, cfg_.kv_layout, entry.gdn_state_dtype,
             entry.has_mtp, entry.has_dflash, entry.split_len,
             static_cast<uint32_t>(entry.tokens.size()), tok_hash,
-            static_cast<uint32_t>(entry.images.size()), img_hash);
+            static_cast<uint32_t>(entry.images.size()), img_hash, entry.mtp_next_token);
 
         Xep3FileHeader hdr{};
         std::memset(&hdr, 0, sizeof(hdr));
@@ -1331,6 +1348,7 @@ private:
             ie.image_count         = hdr.image_count;
             ie.split_len           = entry.split_len;
             ie.has_mtp             = entry.has_mtp;
+            ie.mtp_next_token      = entry.mtp_next_token;
             ie.has_dflash          = entry.has_dflash;
             ie.gdn_state_dtype     = entry.gdn_state_dtype;
             ie.kv_layout           = cfg_.kv_layout;
@@ -1377,7 +1395,7 @@ private:
                                       GdnStateDtype need_gdn_dtype,
                                       size_t min_len_exclusive) {
         if (e.gdn_state_dtype != need_gdn_dtype) return false;
-        if (need_mtp && !e.has_mtp) return false;
+        if (need_mtp && !e.matches_mtp(prompt)) return false;
         if (need_dflash && !e.has_dflash) return false;
         const size_t n = e.tokens.size();
         if (n == 0 || n >= prompt.size() || n <= min_len_exclusive) return false;
@@ -1420,7 +1438,7 @@ public:
             cfg_.model_identity_hash, cfg_.kv_layout, entry.gdn_state_dtype,
             entry.has_mtp, entry.has_dflash, entry.split_len,
             static_cast<uint32_t>(entry.tokens.size()), tok_hash,
-            static_cast<uint32_t>(entry.images.size()), img_hash);
+            static_cast<uint32_t>(entry.images.size()), img_hash, entry.mtp_next_token);
         return nvme_prefix_detail::hex_key_u64(key_hash, static_cast<uint32_t>(entry.tokens.size()));
     }
 
@@ -1528,6 +1546,7 @@ public:
         nvme_prefix_detail::AlignedPayloadReader reader(fd, hdr.payload_bytes, hdr.disk_bytes - kXep3Align);
         auto entry = std::make_shared<Q4PrefixEntry>();
         entry->has_mtp = file_mtp;
+        entry->mtp_next_token = nvme_prefix_detail::mtp_lookahead(hdr, file_layout);
         entry->has_dflash = file_dflash;
         entry->gdn_state_dtype = file_gdn;
         entry->split_len = static_cast<int>(hdr.split_len);
@@ -1622,6 +1641,9 @@ public:
         if (Q4PrefixCache::hash_prefix_tokens(entry->tokens.data(), entry->tokens.size()) != hdr.token_hash_64 ||
             nvme_prefix_detail::hash_images(entry->images) != hdr.images_hash_64) {
             return fail(NvmeLoadStatus::CorruptPayload);
+        }
+        if (need_mtp && (!expected_prompt || !entry->matches_mtp(*expected_prompt))) {
+            return fail(NvmeLoadStatus::TokenMismatch);
         }
         if (expected_prompt != nullptr) {
             if (entry->tokens.size() >= expected_prompt->size() ||
@@ -1731,6 +1753,7 @@ public:
                 if (need_mtp && !ie.has_mtp) continue;
                 if (need_dflash && !ie.has_dflash) continue;
                 if (ie.token_count == 0 || ie.token_count >= prompt.size() || ie.token_count <= mem_best_len) continue;
+                if (need_mtp && (ie.mtp_next_token < 0 || ie.mtp_next_token != prompt[ie.token_count])) continue;
                 if (!q4_split_compatible(static_cast<int>(ie.token_count), ie.split_len, req_split)) continue;
                 if (!q4_image_prefix_boundary(requested, static_cast<int>(ie.token_count), need_mtp)) continue;
                 const auto req_imgs = q4_prefix_images(requested, static_cast<int>(ie.token_count));
@@ -1865,6 +1888,8 @@ public:
                 r = "tier3_mode_mismatch_gdn_sstate";
             } else if (need_mtp && !ie.has_mtp) {
                 r = "tier3_mode_mismatch_mtp";
+            } else if (need_mtp && (ie.mtp_next_token < 0 || ie.mtp_next_token != prompt[ie.token_count])) {
+                r = ie.mtp_next_token < 0 ? "tier3_mtp_lookahead_missing" : "tier3_mtp_lookahead_mismatch";
             } else if (need_dflash && !ie.has_dflash) {
                 r = "tier3_mode_mismatch_dflash";
             } else if (!q4_split_compatible(static_cast<int>(ie.token_count), ie.split_len, req_split)) {

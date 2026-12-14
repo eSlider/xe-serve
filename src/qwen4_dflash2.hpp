@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "batched_spec_draft.hpp"
 #include "dspine_b16.hpp"
 #include "json_mini.hpp"
 #include "qwen4_adaptive_k.hpp"
@@ -9,6 +10,8 @@
 #include "qwen4_dflash2_tp.hpp"
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
+#include "xedraft_ar32.hpp"
+#include "xedraft_runtime.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -55,7 +58,10 @@ struct Q4DFlash2Layer {
     void* v_cache = nullptr;                  // BF16 [ring_cap, Hkv, 128]; INT8 with XE_DF_KV_INT8=1
     void* k_scale = nullptr;                  // FP32 [ring_cap, Hkv] (XE_DF_KV_INT8=1)
     void* v_scale = nullptr;                  // FP32 [ring_cap, Hkv] (XE_DF_KV_INT8=1)
-    void* inj_gate = nullptr;                 // BF16 [H] (dspine_config only)
+    void* inj_gate = nullptr;                 // BF16 [H] (dspine_config or XeDraft)
+    void* inj_down = nullptr;                 // BF16 [r, H] (XeDraft low-rank DSpine injection)
+    void* inj_up = nullptr;                   // BF16 [H, r] (XeDraft low-rank DSpine injection)
+    Q4Linear inj_down_i8, inj_up_i8;          // INT8 VNNI (XeDraft; inj_up_i8 when r % 64 == 0)
     void* blk_k_save = nullptr;               // BF16 [8, Hkv, 128] (2-block chained DFlash-2 only)
     void* blk_v_save = nullptr;               // BF16 [8, Hkv, 128] (2-block chained DFlash-2 only)
 };
@@ -288,12 +294,23 @@ inline bool dflash_same_file_bytes(const std::filesystem::path& a, const std::fi
 // spec "" and allow_sidecar: use dflash_vocab_map.i32 beside the drafter, else beside the model.
 // spec "auto": the same search, and a missing file is an error.
 // Any other spec is a path and is returned unchanged.
-// Two sidecars that both exist and differ are an error. XE_DFLASH_COMPACT_V=0 passes allow_sidecar false
+// For XeDraft checkpoints (xedraft_config present), always resolves the drafter's own sidecar map first so it never
+// collides with an unrelated model-dir sidecar.
+// Two sidecars that both exist and differ are an error for DFlash-2. XE_DFLASH_COMPACT_V=0 passes allow_sidecar false
 // so an omitted flag still means the full target head.
 inline std::string resolve_dflash_vocab_map(const std::string& spec, const std::string& draft_dir,
                                             const std::string& model_dir, bool allow_sidecar) {
     if (!spec.empty() && spec != "auto") return spec;
     const bool required = (spec == "auto");
+    if (const std::string xe_vm = peek_xedraft_vocab_map_file(draft_dir, kDflashVocabMapFile); !xe_vm.empty()) {
+        const std::filesystem::path p = std::filesystem::path(draft_dir) / xe_vm;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(p, ec) && !ec) return p.string();
+        if (required) {
+            dflash_vocab_fail("--dflash-vocab-map auto found no " + xe_vm + " beside the XeDraft checkpoint");
+        }
+        return {};
+    }
     if (!required && !allow_sidecar) return {};
     std::vector<std::filesystem::path> found;
     auto consider = [&](const std::string& dir) {
@@ -318,9 +335,10 @@ inline std::string resolve_dflash_vocab_map(const std::string& spec, const std::
     return found[0].string();
 }
 
-// block_size of a DFlash-2 drafter checkpoint (config.json dflash_config.block_size), read before the target engine
-// exists so its verify batch can hold one drafter block. 0 when the file or the key is missing or out of range:
-// the drafter constructor then stops with the exact problem. Unparsable JSON stops here.
+// block_size of a DFlash-2 or XeDraft drafter checkpoint (config.json dflash_config.block_size or
+// xedraft_config.block_size), read before the target engine exists so its verify batch can hold one drafter block.
+// 0 when the file or the key is missing or out of range: the drafter constructor then stops with the exact problem.
+// Unparsable JSON stops here.
 inline int peek_dflash2_block_size(const std::string& draft_dir) {
     std::ifstream ifs(draft_dir + "/config.json");
     if (!ifs) return 0;
@@ -332,12 +350,40 @@ inline int peek_dflash2_block_size(const std::string& draft_dir) {
         throw std::runtime_error("DFlash2 (Qwen4): cannot parse " + draft_dir + "/config.json: " + e.what() +
                                  " (fail-closed)");
     }
-    if (!root.has("dflash_config") || root.at("dflash_config").type != JsonVal::Object) return 0;
-    const JsonVal& dc = root.at("dflash_config");
-    if (!dc.has("block_size") || !dc.at("block_size").is_integral_number()) return 0;
-    const int64_t b = dc.at("block_size").i64;
+    const JsonVal* sub = nullptr;
+    if (root.has("dflash_config") && root.at("dflash_config").type == JsonVal::Object) {
+        sub = &root.at("dflash_config");
+    } else if (root.has("xedraft_config") && root.at("xedraft_config").type == JsonVal::Object) {
+        sub = &root.at("xedraft_config");
+    } else {
+        return 0;
+    }
+    if (!sub->has("block_size") || !sub->at("block_size").is_integral_number()) return 0;
+    const int64_t b = sub->at("block_size").i64;
     return (b >= 2 && b <= kQ4DraftMaxRows) ? (int)b : 0;
 }
+
+class Qwen4DFlash2Drafter;
+
+// One slot's inputs for Qwen4DFlash2Drafter::propose_batch_slots().
+// All slots in a batch must share immutable drafter weights (same target, config, precision, head mode).
+struct Q4DFlash2BatchSlot {
+    Qwen4DFlash2Drafter* drafter = nullptr;
+    int anchor_tok = 0;
+    int anchor_pos = 0;
+    int k = 0;
+    // Optional per-row token overrides for block rows 1..k (e.g. XeDraft forced/suffix-hint tokens);
+    // nullptr or negative entries use cfg_.mask_token_id (stock DFlash-2).
+    const int* row_tokens = nullptr;
+};
+
+struct Q4DFlash2IngestSlot {
+    Qwen4DFlash2Drafter* drafter = nullptr;
+    int pos0 = 0;
+    int n = 0;
+    int r0 = 0;
+    int target_slot = 0;
+};
 
 class Qwen4DFlash2Drafter {
 public:
@@ -357,6 +403,11 @@ public:
     ~Qwen4DFlash2Drafter();
 
     const Q4DFlash2Config& cfg() const { return cfg_; }
+    bool is_xedraft() const { return is_xedraft_; }
+    bool is_xedraft_v2() const { return is_xedraft_ && xedraft_cfg_.format_version == 2; }
+    const XeDraftConfig& xedraft_cfg() const { return xedraft_cfg_; }
+    bool xedraft_hints() const { return xe_hints_; }
+    int xedraft_passes() const { return xe_passes_; }
     int max_draft() const { return q4_dflash2_effective_max_draft(cfg_.block_size, target_.max_decode_batch_); }
     bool adaptive_k() const { return adaptive_k_; }     // XE_DFLASH_ADAPTIVE_K (default 1; =0 disables): confidence-calibrated adaptive K stopping rule.
     bool async_commit() const { return async_commit_; } // XE_ASYNC_COMMIT (default 1; =0 disables): single-sync deferred commit + ingest + propose pipeline.
@@ -365,6 +416,7 @@ public:
     bool b16() const { return b16_; }
     bool kv_int8() const { return kv_i8_; }
     bool m16_proj() const { return m16_proj_; }
+    bool batch_propose_enabled() const { return batch_propose_; }
     int ring_cap() const { return ring_cap_; }
     // Step timing model for adaptive K. Slot drafters share the first drafter's, and it outlives every request.
     Qwen4VerifyCost& verify_cost() { return *verify_cost_; }
@@ -376,14 +428,23 @@ public:
                              int valid_tokens = -1);
     void restore_kv_snapshot(const std::vector<std::vector<uint8_t>>& k_in,
                              const std::vector<std::vector<uint8_t>>& v_in);
-    // Compact head only: put the ids of a new prompt into the context ring (a no-op for the other heads).
-    // Call after reset_state(). propose() adds each anchor token itself.
+    // Compact head LRU: put observed token ids into the 4096-row context ring (no-op when ring_n == 0).
+    // Call after reset_state() for prompts; propose_submit() adds each anchor token itself.
     void observe_tokens(const int* ids, int n);
+    // XeDraft only: single commit hook for the suffix-hint history ring buffer (keeps committed stream [0..pos) exact
+    // across normal decode, swarm k=0, thinking force-close, agentic-turbo, suffix-first, and k_cap<=0 paths).
+    void commit_xedraft_history(int pos0, const int* ids, int n);
+    // XeDraft only: replace the suffix-matcher ring buffer with the exact committed prompt prefix (live prefix hit).
+    void reset_history_to(const int* ids, int n);
     // Project the taps of the last target forward (tap rows r0 .. r0+n-1) into drafter context K/V
     // for target positions [pos0, pos0 + n). Call only for rows whose tokens are committed.
     // defer (honoured with XE_ASYNC_COMMIT=1 on the recorded n <= 8 path): submit without the host wait; the
     // next propose() syncs the replay queue. Every other path runs synchronously.
     void ingest_context(int pos0, int n, int r0, bool defer = false);
+    // Batched multi-slot context ingest: packs all active slots' committed target taps into ONE shared
+    // fc_proj + 5x kv_proj pass (1x weight read instead of Cx), then stores each slot into its own KV ring.
+    bool can_batch_ingest(const Q4DFlash2IngestSlot* slots, int n_slots) const;
+    void ingest_context_batch(const Q4DFlash2IngestSlot* slots, int n_slots, bool defer = false);
     // Draft K tokens after anchor_tok (sitting at anchor_pos, no target features yet).
     // q_ids_out / q_probs_out: [K, selector_top_k] draft distribution (for sampled verification).
     // conf_out (optional): [K] top_prob_t1 of the selector row each draft is drawn from, taken before the draw.
@@ -394,9 +455,21 @@ public:
     // propose_submit returns true when work was submitted asynchronously on the replay queue (caller must
     // sync the replay queue before propose_finish); returns false when eager path already synced.
     bool propose_submit(int anchor_tok, int anchor_pos, int K);
+    // Returns true when this drafter (the batch leader) can execute slots[0..n_slots-1] in ONE
+    // packed <= 16-row batched propose pass (reading shared drafter weights once instead of n_slots times).
+    bool can_batch_propose(const Q4DFlash2BatchSlot* slots, int n_slots) const;
+    // Batched multi-slot propose: runs shared linear/FFN/lm_head projections ONCE across M_tot = sum(1 + k_i) <= 16
+    // while keeping every slot's gconv boundaries, DSpine injection, RoPE positions, KV ring, compact ring rows,
+    // and CandidateSelector edge scores 100% isolated (bit-exact with serial propose_submit). Writes each slot's
+    // h_cand_idx_ and h_edge_scores_ so per-slot propose_finish() runs unchanged.
+    // Returns true when submitted asynchronously on the replay queue (caller syncs before propose_finish).
+    bool propose_batch_slots(const Q4DFlash2BatchSlot* slots, int n_slots);
     void sync_propose(); // waits for the replay queue of every drafter GPU
+    bool can_parallel_finish() const { return !is_xedraft_ || xe_passes_ == 1; }
+    void note_propose_finish(int K, const SamplingParams& sp);
     void propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
-                        int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
+                        int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr,
+                        bool record_finish = true);
     void propose(int anchor_tok, int anchor_pos, int K, const SamplingParams& sp, Sampler& sampler,
                  int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
     // 2-Block Chained DFlash-2: stages Block 1's saved self-attention K/V into uncommitted ring slots
@@ -428,13 +501,50 @@ private:
     // head row; XE_DFLASH_HEAD_W4 requantizes these same rows by groups of 128, including LRU updates. On one GPU
     // under TP the far-row INT8 block is shared across slots (read-only). Each slot keeps its own ring.
     // With XE_DFLASH_TP=1 each GPU holds half the fixed rows and a ring of the ids its own lm-head shard owns.
-    enum class Head { Shadow, TargetInt8, TargetBf16, CompactInt8 };
+    enum class Head { Shadow, TargetInt8, TargetBf16, TargetExl3, CompactInt8, CompactBf16 };
     static constexpr int kMaxSplits = 16; // key splits for block attention
 
     Qwen4Engine& target_;               // rank 0
     Qwen4TPGroup* tp_group_ = nullptr;
     L0Runtime& l0_;                     // rank 0
     Q4DFlash2Config cfg_;
+    bool is_xedraft_ = false;
+    XeDraftConfig xedraft_cfg_;
+    bool xe_hints_ = false;
+    bool xe_host_copy_bonus_ = false; // v3+: apply copy_bonus in propose_finish() instead of open_k attention hints
+    int xe_passes_ = 1;
+    int xe_min_hint_match_ = 2;
+    bool xe_sample_filter_ = false;
+    float xe_proposal_top_p_ = 1.0f;  // (0, 1]: proposal nucleus filter when xe_sample_filter_ is active
+    int xe_sel_n_prev_ = 1;           // 1..4: CandidateSelector multi-predecessor order
+    int xe_copy_inject_min_len_ = 0;  // 0 = disabled; min match_len to inject OOV hint into top-16
+    bool xe_use_selector_ = true;
+    bool xe_use_conf_temp_ = false;
+    bool xe_bidir_attn_ = false;
+    std::vector<uint16_t> xe_hint_gate_;      // [H] BF16 (XeDraft slot_embed.hint_gate)
+    std::vector<uint16_t> xe_hint_len_embed_; // [hint_max_len, H] BF16 (XeDraft slot_embed.hint_len_embed)
+    std::vector<uint16_t> xe_mask_embed_;     // [H] BF16 (XeDraft slot_embed.mask_embed)
+    std::vector<uint16_t> xe_slot_pos_embed_; // [block_size, H] BF16 (XeDraft v2 slot_embed.slot_pos_embed)
+    std::vector<uint16_t> xe_mask_pos_embed_; // [block_size, H] BF16 precomputed bf16(mask_embed + slot_pos_embed[i])
+    std::vector<float> xe_conf_temp_;         // [block_size] FP32 (XeDraft confidence.temperature)
+    std::vector<float> xe_sel_unary_scale_;   // [block_size - 1] FP32 per-depth alpha_unary[d]
+    std::vector<float> xe_sel_edge_scale_;    // [block_size - 1] FP32 per-depth beta_edge[d]
+    std::vector<float> xe_copy_bonus_;        // [hint_max_len * (block_size - 1)] FP32 host-side suffix-copy bonus
+    XeDraftSuffixHistory xe_hist_;            // last 4096 committed tokens for legacy XeDraft suffix hints
+    XeDraftHashSuffixRing xe_hash_hist_;      // 16K O(1) hash-indexed suffix ring for XeDraft-AR32
+    int xe_hist_pos_ = 0;                     // logical position of next token expected in xe_hist_
+    std::shared_ptr<const XeDraftAR32Weights> ar32_w_; // shared across concurrent slots (0 B GPU VRAM)
+    XeDraftAR32Workspace ar32_ws_;            // per-slot reusable CPU scratch
+    bool ar32_warmed_ = false;                // warm_start already overlapped with async GPU propose
+    void prewarm_ar32(int K, bool prewarm_weights) noexcept;
+    int xe_sel_proj_dim() const noexcept {
+        return ar32_w_ ? (3 * xedraft_cfg_.ar_dim) : (cfg_.selector_rank * xe_sel_n_prev_);
+    }
+    uint32_t* h_open_mask_ = nullptr;         // pinned [1] open_key_mask copied to d_open_mask_ each step
+    int xe_last_anchor_tok_ = -1;
+    int xe_last_anchor_pos_ = -1;
+    int xe_last_K_ = 0;
+    int xe_last_splits_ = 1;
     Q4DFlash2TpPlan tp_plan_;
     int ring_cap_ = 2048;
     int n_taps_ = 0;
@@ -444,10 +554,11 @@ private:
     int ring_n_ = 0;        // CompactInt8: ring rows over all drafter GPUs (XE_DFLASH_COMPACT_RING, default 4096)
     std::vector<uint8_t> fixed_mask_; // XE_DFLASH_TP=1 CompactInt8: [V] 1 = the id has a fixed row on some GPU
     bool use_i8_ = true;        // XE_DFLASH_BF16=1: BF16 GEMV projections (A/B reference)
-    bool use_w4_ = false, head_w4_ = false, fused_head_ = false, small_xmx_ = false;
+    bool use_w4_ = false, head_w4_ = false, fused_head_ = false, small_xmx_ = false, host_sel_ = false;
     // XE_DFLASH_HEAD_INPLACE=1: the compact head's fixed rows are whole 16-row blocks of the target's INT8 lm_head,
     // read in place by q4df_i8_lm_head_inplace_m8 / _m16 (0 copied weight bytes); only the ring is copied.
     bool head_inplace_ = false;
+    bool exl3_compact_head_ = false;
     double inplace_read_amp_ = 1.0; // rows read per requested fixed id (1.0 for the first N ids)
     static constexpr double kInPlaceMaxReadAmp = 2.0;
     bool use_ingest_i8_ = true; // XE_DFLASH_INGEST_BF16=1: BF16 fc_w_ + kv_proj in ingest_context (n <= 8)
@@ -468,12 +579,16 @@ private:
     bool kv_i8_ = false;
     // XE_DF_M16_PROJ (default 1; =0 falls back to 2x m8 slices): single-pass M=9..16 INT8 XMX DPAS projections.
     bool m16_proj_ = true;
-    int draft_rows_ = 8;  // rows of h_blk_emb_ and the propose scratch: 8, or kQ4DraftMaxRows with b16_
+    // XE_DFLASH_BATCH_PROPOSE (default 1; =0 rolls back to serial propose_submit per slot).
+    bool batch_propose_ = true;
+    int draft_rows_ = 8;   // single-slot block rows: 8, or kQ4DraftMaxRows with b16_
+    int scratch_rows_ = 8; // allocated propose scratch rows: 16 on batch leader when batch_propose_ && tp_size()==1
     std::shared_ptr<Qwen4VerifyCost> verify_cost_;
     int target_slot_ = 0;       // engine slot this drafter serves: the one selected at its latest ingest_context
 
     // Pinned per-step inputs. Every drafter GPU copies them (the --tp ranks share one L0 context).
     uint16_t* h_blk_emb_ = nullptr;     // pinned [draft_rows_, H]: row 0 = anchor embedding, then mask embeddings
+    uint16_t* h_batch_emb_ = nullptr;   // pinned [scratch_rows_, H]: packed multi-slot batch embeddings (leader only)
     int* h_anchor_ = nullptr;           // pinned [2] {anchor_pos, anchor_tok}
     int* h_ingest_args_ = nullptr;      // pinned [2] {pos0, r0}
     int* h_ingest_args2_ = nullptr;     // pinned [2] {pos0+8, r0+8} for n = 9..16 recorded ingest
@@ -491,8 +606,12 @@ private:
 
     void init_compact_head(int n_fixed, const std::string& target_dir, const std::string& vocab_map,
                            const Qwen4DFlash2Drafter* shared_weights);
+    void init_xedraft_head(const std::string& draft_dir, const std::string& target_dir, const std::string& vocab_map,
+                           const Qwen4DFlash2Drafter* shared_weights);
     void load_config(const std::string& draft_dir);
     void load_weights(const std::string& draft_dir);
+    void load_xedraft_weights(const std::string& draft_dir);
+    bool run_propose_gpu(int K, int splits);
     void setup_tp_allreduce();
     void reset_tp_sync_state();
     void check_tp_errors();

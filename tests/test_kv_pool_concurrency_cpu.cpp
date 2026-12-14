@@ -299,6 +299,8 @@ static void test_grow_is_all_or_nothing() {
     const xe2::L0Runtime::VmemGrow req[] = {f.grow(0, 5), f.grow(1, 3), f.grow(2, 3)};
     fail_map_in = 3;
     assert(!f.rt->vmem_ensure_mapped_all(req));
+    assert(f.rt->vmem_last_failure().find("zeVirtualMemMap") != std::string::npos);
+    assert(f.rt->vmem_last_failure().find("0x") != std::string::npos);
     fail_map_in = -1;
     assert(f.mapped(0) == 2 && f.mapped(1) == 0 && f.mapped(2) == 0);
     assert(check_pool_books(*f.rt, f.ranges) == 2);
@@ -307,6 +309,8 @@ static void test_grow_is_all_or_nothing() {
     // Physical-page fault on the 3rd new page.
     fail_create_in = 2;
     assert(!f.rt->vmem_ensure_mapped_all(req));
+    assert(f.rt->vmem_last_failure().find("zePhysicalMemCreate") != std::string::npos);
+    assert(f.rt->vmem_last_failure().find("0x") != std::string::npos);
     fail_create_in = -1;
     assert(f.mapped(0) == 2 && f.mapped(1) == 0 && f.mapped(2) == 0);
     assert(check_pool_books(*f.rt, f.ranges) == 2);
@@ -323,6 +327,7 @@ static void test_short_pool_maps_nothing() {
     PoolFixture f(8, 3, 8);
     const xe2::L0Runtime::VmemGrow req[] = {f.grow(0, 4), f.grow(1, 4), f.grow(2, 1)};
     assert(!f.rt->vmem_ensure_mapped_all(req));
+    assert(f.rt->vmem_last_failure().empty());
     assert(f.mapped(0) == 0 && f.mapped(1) == 0 && f.mapped(2) == 0);
     assert(f.rt->vmem_physical_chunks() == 0);
     assert(check_pool_books(*f.rt, f.ranges) == 0);

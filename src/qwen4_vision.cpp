@@ -4,6 +4,7 @@
 #include "qwen4_vision.hpp"
 #include "env_num.hpp"
 #include "json_mini.hpp"
+#include "qwen4_exl3.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -419,55 +420,397 @@ void open_vision_safetensors(SafetensorsStore& st, const std::string& vision_pat
     st.open_dir(vision_path);
 }
 
-bool validate_vision_safetensors(const SafetensorsStore& st, const Qwen4VisionConfig& cfg, std::string& err) {
-    auto check_bf16 = [&](const std::string& name, const std::vector<int64_t>& shape) -> bool {
-        if (!st.has(name)) {
-            err = "Missing required vision tensor: " + name;
+namespace {
+
+inline int64_t vis_pad128(int64_t x) noexcept {
+    return (x + 127) & ~int64_t{127};
+}
+
+inline bool vis_is_float_dtype(const std::string& dt) noexcept {
+    return dt == "BF16" || dt == "F16" || dt == "F32";
+}
+
+inline bool vis_shape_matches_or_pad(const std::vector<int64_t>& actual,
+                                     const std::vector<int64_t>& expected,
+                                     bool allow_1d_pad128,
+                                     bool allow_2d_pad128) {
+    if (actual == expected) return true;
+    if (allow_1d_pad128 && expected.size() == 1 && actual.size() == 1 &&
+        actual[0] == vis_pad128(expected[0])) {
+        return true;
+    }
+    if (allow_2d_pad128 && expected.size() == 2 && actual.size() == 2 &&
+        actual[0] == vis_pad128(expected[0]) && actual[1] == vis_pad128(expected[1])) {
+        return true;
+    }
+    return false;
+}
+
+void vis_read_f32_vec(const TensorView& tv, size_t n, std::vector<float>& out) {
+    out.resize(n);
+    if (tv.dtype == "F16") {
+        const auto* src = reinterpret_cast<const uint16_t*>(tv.data);
+        for (size_t i = 0; i < n; ++i) out[i] = exl3_f16_to_f32(src[i]);
+    } else if (tv.dtype == "BF16") {
+        const auto* src = reinterpret_cast<const uint16_t*>(tv.data);
+        for (size_t i = 0; i < n; ++i) out[i] = bf16_to_f32_host(src[i]);
+    } else if (tv.dtype == "F32") {
+        std::memcpy(out.data(), tv.data, n * sizeof(float));
+    } else {
+        throw std::runtime_error("Fail-closed: unsupported float tensor dtype " + tv.dtype);
+    }
+}
+
+void vis_convert_row_to_bf16(const TensorView& tv, size_t src_off, size_t count, uint16_t* dst) {
+    if (tv.dtype == "BF16") {
+        const auto* src = reinterpret_cast<const uint16_t*>(tv.data) + src_off;
+        std::memcpy(dst, src, count * sizeof(uint16_t));
+    } else if (tv.dtype == "F16") {
+        const auto* src = reinterpret_cast<const uint16_t*>(tv.data) + src_off;
+        for (size_t i = 0; i < count; ++i) dst[i] = f32_to_bf16_host(exl3_f16_to_f32(src[i]));
+    } else if (tv.dtype == "F32") {
+        const auto* src = reinterpret_cast<const float*>(tv.data) + src_off;
+        for (size_t i = 0; i < count; ++i) dst[i] = f32_to_bf16_host(src[i]);
+    } else {
+        throw std::runtime_error("Fail-closed: unsupported vision tensor dtype " + tv.dtype);
+    }
+}
+
+bool vis_validate_exl3_linear(const SafetensorsStore& st, const std::string& base,
+                              int64_t N, int64_t K, std::string& err) {
+    if (st.has(base + ".mcg") || st.has(base + ".3inst")) {
+        err = "Vision EXL3 tensor " + base + " uses unsupported codebook (only 'mul1' is supported)";
+        return false;
+    }
+    if (!st.has(base + ".mul1")) {
+        err = "Vision EXL3 tensor " + base + " missing .mul1 codebook marker (only 'mul1' is supported)";
+        return false;
+    }
+    const TensorView& mul1 = st.get(base + ".mul1");
+    if (mul1.dtype != "I32" || !(mul1.shape.empty() || (mul1.shape.size() == 1 && mul1.shape[0] == 1))) {
+        err = "Vision EXL3 tensor " + base + ".mul1 invalid dtype/shape";
+        return false;
+    }
+    const TensorView& tr = st.get(base + ".trellis");
+    if (tr.dtype != "I16" && tr.dtype != "U16") {
+        err = "Vision EXL3 tensor " + base + ".trellis expected I16/U16, got " + tr.dtype;
+        return false;
+    }
+    if (tr.shape.size() != 3 || tr.shape[0] <= 0 || tr.shape[1] <= 0 || tr.shape[2] <= 0 || (tr.shape[2] % 8) != 0) {
+        err = "Vision EXL3 tensor " + base + ".trellis invalid shape";
+        return false;
+    }
+    const int bits2 = static_cast<int>(tr.shape[2] / 8);
+    if (!exl3_valid_bits2(bits2)) {
+        err = "Vision EXL3 tensor " + base + ".trellis unsupported bitrate (bits2=" + std::to_string(bits2) + ")";
+        return false;
+    }
+    const int64_t full_K = tr.shape[0] * 16;
+    const int64_t full_N = tr.shape[1] * 16;
+    if (full_K != vis_pad128(K) || full_N != vis_pad128(N)) {
+        err = "Vision EXL3 tensor " + base + ".trellis geometry mismatch (got " +
+              std::to_string(full_K) + "x" + std::to_string(full_N) + ", expected " +
+              std::to_string(vis_pad128(K)) + "x" + std::to_string(vis_pad128(N)) + ")";
+        return false;
+    }
+    if (!st.has(base + ".suh") || !st.has(base + ".svh")) {
+        err = "Vision EXL3 tensor " + base + " missing .suh or .svh";
+        return false;
+    }
+    const TensorView& suh = st.get(base + ".suh");
+    const TensorView& svh = st.get(base + ".svh");
+    if (!vis_is_float_dtype(suh.dtype) || suh.shape != std::vector<int64_t>{full_K}) {
+        err = "Vision EXL3 tensor " + base + ".suh invalid dtype/shape";
+        return false;
+    }
+    if (!vis_is_float_dtype(svh.dtype) || svh.shape != std::vector<int64_t>{full_N}) {
+        err = "Vision EXL3 tensor " + base + ".svh invalid dtype/shape";
+        return false;
+    }
+    return true;
+}
+
+void vis_unpack_exl3_linear_bf16(const SafetensorsStore& st, const std::string& base,
+                                 int64_t N, int64_t K, uint16_t* dst) {
+    const TensorView& tr = st.get(base + ".trellis");
+    const int bits2 = static_cast<int>(tr.shape[2] / 8);
+    const int full_K = static_cast<int>(tr.shape[0] * 16);
+    const int full_N = static_cast<int>(tr.shape[1] * 16);
+    std::vector<float> suh, svh;
+    vis_read_f32_vec(st.get(base + ".suh"), static_cast<size_t>(full_K), suh);
+    vis_read_f32_vec(st.get(base + ".svh"), static_cast<size_t>(full_N), svh);
+    exl3_unpack_matrix_bf16_crop(reinterpret_cast<const uint16_t*>(tr.data),
+                                 suh.data(), svh.data(),
+                                 full_K, full_N,
+                                 static_cast<int>(K), static_cast<int>(N),
+                                 bits2, dst);
+}
+
+struct VisionTensorSpec {
+    std::vector<int64_t> shape;
+    bool is_linear_weight = false;
+    bool allow_1d_pad128 = false;
+    bool allow_split_qkv = false;
+    std::string block_prefix;
+};
+
+bool vis_lookup_spec(const Qwen4VisionConfig& cfg, const std::string& name, VisionTensorSpec& out) {
+    const int64_t D = cfg.hidden_size;
+    const int64_t I = cfg.intermediate_size;
+    const int64_t M_in = D * cfg.spatial_merge_size * cfg.spatial_merge_size;
+    out = {};
+    if (name == "model.visual.patch_embed.proj.weight") {
+        out.shape = {D, cfg.in_channels, cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size};
+        return true;
+    }
+    if (name == "model.visual.patch_embed.proj.bias") { out.shape = {D}; return true; }
+    if (name == "model.visual.pos_embed.weight") { out.shape = {cfg.num_position_embeddings, D}; return true; }
+    if (name == "model.visual.merger.norm.weight" || name == "model.visual.merger.norm.bias") {
+        out.shape = {D}; return true;
+    }
+    if (name == "model.visual.merger.linear_fc1.weight") {
+        out.shape = {M_in, M_in}; out.is_linear_weight = true; return true;
+    }
+    if (name == "model.visual.merger.linear_fc1.bias") { out.shape = {M_in}; return true; }
+    if (name == "model.visual.merger.linear_fc2.weight") {
+        out.shape = {cfg.out_hidden_size, M_in}; out.is_linear_weight = true; return true;
+    }
+    if (name == "model.visual.merger.linear_fc2.bias") { out.shape = {cfg.out_hidden_size}; return true; }
+
+    constexpr const char* kBlk = "model.visual.blocks.";
+    if (name.rfind(kBlk, 0) != 0) return false;
+    const size_t dot = name.find('.', std::strlen(kBlk));
+    if (dot == std::string::npos) return false;
+    const std::string idx_s = name.substr(std::strlen(kBlk), dot - std::strlen(kBlk));
+    if (idx_s.empty()) return false;
+    for (char c : idx_s) if (c < '0' || c > '9') return false;
+    const int b = std::atoi(idx_s.c_str());
+    if (b < 0 || b >= cfg.depth) return false;
+    const std::string suffix = name.substr(dot + 1);
+    out.block_prefix = name.substr(0, dot + 1);
+    if (suffix == "norm1.weight" || suffix == "norm1.bias" ||
+        suffix == "norm2.weight" || suffix == "norm2.bias" ||
+        suffix == "attn.proj.bias" || suffix == "mlp.linear_fc2.bias") {
+        out.shape = {D}; return true;
+    }
+    if (suffix == "attn.qkv.weight") {
+        out.shape = {3 * D, D}; out.is_linear_weight = true; out.allow_split_qkv = true; return true;
+    }
+    if (suffix == "attn.qkv.bias") {
+        out.shape = {3 * D}; out.allow_split_qkv = true; return true;
+    }
+    if (suffix == "attn.proj.weight") {
+        out.shape = {D, D}; out.is_linear_weight = true; return true;
+    }
+    if (suffix == "mlp.linear_fc1.weight") {
+        out.shape = {I, D}; out.is_linear_weight = true; return true;
+    }
+    if (suffix == "mlp.linear_fc1.bias") {
+        out.shape = {I}; out.allow_1d_pad128 = true; return true;
+    }
+    if (suffix == "mlp.linear_fc2.weight") {
+        out.shape = {D, I}; out.is_linear_weight = true; return true;
+    }
+    return false;
+}
+
+bool vis_validate_one_linear(const SafetensorsStore& st, const std::string& weight_name,
+                             int64_t N, int64_t K, std::string& err) {
+    if (st.has(weight_name)) {
+        const TensorView& tv = st.get(weight_name);
+        if (!vis_is_float_dtype(tv.dtype)) {
+            err = "Vision tensor " + weight_name + " expected BF16/F16/F32, got " + tv.dtype;
             return false;
         }
+        if (!vis_shape_matches_or_pad(tv.shape, {N, K}, false, true)) {
+            err = "Vision tensor " + weight_name + " shape mismatch";
+            return false;
+        }
+        return true;
+    }
+    constexpr const char* kWSuf = ".weight";
+    if (weight_name.size() > 7 && weight_name.compare(weight_name.size() - 7, 7, kWSuf) == 0) {
+        const std::string base = weight_name.substr(0, weight_name.size() - 7);
+        if (st.has(base + ".trellis")) {
+            return vis_validate_exl3_linear(st, base, N, K, err);
+        }
+    }
+    err = "Missing required vision tensor: " + weight_name;
+    return false;
+}
+
+void vis_materialize_one_linear(const SafetensorsStore& st, const std::string& weight_name,
+                                int64_t N, int64_t K, uint16_t* dst, bool* out_converted) {
+    if (st.has(weight_name)) {
+        const TensorView& tv = st.get(weight_name);
+        if (tv.dtype == "BF16" && tv.shape == std::vector<int64_t>{N, K}) {
+            std::memcpy(dst, tv.data, tv.nbytes);
+            return;
+        }
+        if (out_converted) *out_converted = true;
+        const size_t full_K = static_cast<size_t>(tv.shape[1]);
+        for (int64_t r = 0; r < N; ++r) {
+            vis_convert_row_to_bf16(tv, static_cast<size_t>(r) * full_K, static_cast<size_t>(K),
+                                    dst + static_cast<size_t>(r) * static_cast<size_t>(K));
+        }
+        return;
+    }
+    const std::string base = weight_name.substr(0, weight_name.size() - 7);
+    if (out_converted) *out_converted = true;
+    vis_unpack_exl3_linear_bf16(st, base, N, K, dst);
+}
+
+bool vis_validate_tensor(const SafetensorsStore& st, const Qwen4VisionConfig& cfg,
+                         const std::string& name, std::string& err) {
+    VisionTensorSpec spec;
+    if (!vis_lookup_spec(cfg, name, spec)) {
+        err = "Unknown vision tensor name: " + name;
+        return false;
+    }
+    if (spec.is_linear_weight) {
+        const int64_t N = spec.shape[0], K = spec.shape[1];
+        if (st.has(name) ||
+            (name.size() > 7 && st.has(name.substr(0, name.size() - 7) + ".trellis"))) {
+            return vis_validate_one_linear(st, name, N, K, err);
+        }
+        if (spec.allow_split_qkv) {
+            const int64_t D = cfg.hidden_size;
+            for (const char* part : {"attn.q_proj.weight", "attn.k_proj.weight", "attn.v_proj.weight"}) {
+                if (!vis_validate_one_linear(st, spec.block_prefix + part, D, D, err)) return false;
+            }
+            return true;
+        }
+        err = "Missing required vision tensor: " + name;
+        return false;
+    }
+    if (st.has(name)) {
         const TensorView& tv = st.get(name);
-        if (tv.dtype != "BF16") {
-            err = "Vision tensor " + name + " expected BF16, got " + tv.dtype;
+        if (!vis_is_float_dtype(tv.dtype)) {
+            err = "Vision tensor " + name + " expected BF16/F16/F32, got " + tv.dtype;
             return false;
         }
-        if (tv.shape != shape) {
+        if (!vis_shape_matches_or_pad(tv.shape, spec.shape, spec.allow_1d_pad128, false)) {
             err = "Vision tensor " + name + " shape mismatch";
             return false;
         }
         return true;
+    }
+    if (spec.allow_split_qkv) {
+        const int64_t D = cfg.hidden_size;
+        for (const char* part : {"attn.q_proj.bias", "attn.k_proj.bias", "attn.v_proj.bias"}) {
+            const std::string pn = spec.block_prefix + part;
+            if (!st.has(pn)) { err = "Missing required vision tensor: " + name; return false; }
+            const TensorView& tv = st.get(pn);
+            if (!vis_is_float_dtype(tv.dtype)) {
+                err = "Vision tensor " + pn + " expected BF16/F16/F32, got " + tv.dtype;
+                return false;
+            }
+            if (tv.shape != std::vector<int64_t>{D}) {
+                err = "Vision tensor " + pn + " shape mismatch";
+                return false;
+            }
+        }
+        return true;
+    }
+    err = "Missing required vision tensor: " + name;
+    return false;
+}
+
+} // namespace
+
+size_t vision_tensor_bf16_bytes(const Qwen4VisionConfig& cfg, const std::string& name) {
+    VisionTensorSpec spec;
+    if (!vis_lookup_spec(cfg, name, spec)) return 0;
+    size_t elems = 1;
+    for (int64_t d : spec.shape) elems *= static_cast<size_t>(d);
+    return elems * sizeof(uint16_t);
+}
+
+void materialize_vision_tensor_bf16(const SafetensorsStore& st,
+                                    const Qwen4VisionConfig& cfg,
+                                    const std::string& name,
+                                    uint16_t* dst,
+                                    size_t expected_elems,
+                                    bool* out_converted) {
+    VisionTensorSpec spec;
+    if (!vis_lookup_spec(cfg, name, spec)) {
+        throw std::runtime_error("Fail-closed: unknown vision tensor " + name);
+    }
+    size_t elems = 1;
+    for (int64_t d : spec.shape) elems *= static_cast<size_t>(d);
+    if (elems != expected_elems) {
+        throw std::runtime_error("Fail-closed: vision tensor " + name + " element count mismatch");
+    }
+    if (spec.is_linear_weight) {
+        const int64_t N = spec.shape[0], K = spec.shape[1];
+        if (st.has(name) ||
+            (name.size() > 7 && st.has(name.substr(0, name.size() - 7) + ".trellis"))) {
+            vis_materialize_one_linear(st, name, N, K, dst, out_converted);
+            return;
+        }
+        if (spec.allow_split_qkv) {
+            const int64_t D = cfg.hidden_size;
+            const size_t part_elems = static_cast<size_t>(D) * static_cast<size_t>(D);
+            if (out_converted) *out_converted = true;
+            vis_materialize_one_linear(st, spec.block_prefix + "attn.q_proj.weight", D, D, dst, out_converted);
+            vis_materialize_one_linear(st, spec.block_prefix + "attn.k_proj.weight", D, D, dst + part_elems, out_converted);
+            vis_materialize_one_linear(st, spec.block_prefix + "attn.v_proj.weight", D, D, dst + 2 * part_elems, out_converted);
+            return;
+        }
+        throw std::runtime_error("Fail-closed: missing vision tensor " + name);
+    }
+    if (st.has(name)) {
+        const TensorView& tv = st.get(name);
+        if (tv.dtype == "BF16" && tv.shape == spec.shape) {
+            std::memcpy(dst, tv.data, tv.nbytes);
+            return;
+        }
+        if (out_converted) *out_converted = true;
+        vis_convert_row_to_bf16(tv, 0, expected_elems, dst);
+        return;
+    }
+    if (spec.allow_split_qkv) {
+        const size_t D = static_cast<size_t>(cfg.hidden_size);
+        if (out_converted) *out_converted = true;
+        vis_convert_row_to_bf16(st.get(spec.block_prefix + "attn.q_proj.bias"), 0, D, dst);
+        vis_convert_row_to_bf16(st.get(spec.block_prefix + "attn.k_proj.bias"), 0, D, dst + D);
+        vis_convert_row_to_bf16(st.get(spec.block_prefix + "attn.v_proj.bias"), 0, D, dst + 2 * D);
+        return;
+    }
+    throw std::runtime_error("Fail-closed: missing vision tensor " + name);
+}
+
+bool validate_vision_safetensors(const SafetensorsStore& st, const Qwen4VisionConfig& cfg, std::string& err) {
+    auto check = [&](const std::string& name) -> bool {
+        return vis_validate_tensor(st, cfg, name, err);
     };
 
-    const int D = cfg.hidden_size;
-    const int I = cfg.intermediate_size;
-    const int M_in = D * cfg.spatial_merge_size * cfg.spatial_merge_size;
-
-    if (!check_bf16("model.visual.patch_embed.proj.weight",
-                    {D, cfg.in_channels, cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size})) return false;
-    if (!check_bf16("model.visual.patch_embed.proj.bias", {D})) return false;
-    if (!check_bf16("model.visual.pos_embed.weight", {cfg.num_position_embeddings, D})) return false;
+    if (!check("model.visual.patch_embed.proj.weight")) return false;
+    if (!check("model.visual.patch_embed.proj.bias")) return false;
+    if (!check("model.visual.pos_embed.weight")) return false;
 
     for (int b = 0; b < cfg.depth; ++b) {
         const std::string p = "model.visual.blocks." + std::to_string(b) + ".";
-        if (!check_bf16(p + "norm1.weight", {D})) return false;
-        if (!check_bf16(p + "norm1.bias", {D})) return false;
-        if (!check_bf16(p + "attn.qkv.weight", {3 * D, D})) return false;
-        if (!check_bf16(p + "attn.qkv.bias", {3 * D})) return false;
-        if (!check_bf16(p + "attn.proj.weight", {D, D})) return false;
-        if (!check_bf16(p + "attn.proj.bias", {D})) return false;
-        if (!check_bf16(p + "norm2.weight", {D})) return false;
-        if (!check_bf16(p + "norm2.bias", {D})) return false;
-        if (!check_bf16(p + "mlp.linear_fc1.weight", {I, D})) return false;
-        if (!check_bf16(p + "mlp.linear_fc1.bias", {I})) return false;
-        if (!check_bf16(p + "mlp.linear_fc2.weight", {D, I})) return false;
-        if (!check_bf16(p + "mlp.linear_fc2.bias", {D})) return false;
+        if (!check(p + "norm1.weight")) return false;
+        if (!check(p + "norm1.bias")) return false;
+        if (!check(p + "attn.qkv.weight")) return false;
+        if (!check(p + "attn.qkv.bias")) return false;
+        if (!check(p + "attn.proj.weight")) return false;
+        if (!check(p + "attn.proj.bias")) return false;
+        if (!check(p + "norm2.weight")) return false;
+        if (!check(p + "norm2.bias")) return false;
+        if (!check(p + "mlp.linear_fc1.weight")) return false;
+        if (!check(p + "mlp.linear_fc1.bias")) return false;
+        if (!check(p + "mlp.linear_fc2.weight")) return false;
+        if (!check(p + "mlp.linear_fc2.bias")) return false;
     }
 
-    if (!check_bf16("model.visual.merger.norm.weight", {D})) return false;
-    if (!check_bf16("model.visual.merger.norm.bias", {D})) return false;
-    if (!check_bf16("model.visual.merger.linear_fc1.weight", {M_in, M_in})) return false;
-    if (!check_bf16("model.visual.merger.linear_fc1.bias", {M_in})) return false;
-    if (!check_bf16("model.visual.merger.linear_fc2.weight", {cfg.out_hidden_size, M_in})) return false;
-    if (!check_bf16("model.visual.merger.linear_fc2.bias", {cfg.out_hidden_size})) return false;
+    if (!check("model.visual.merger.norm.weight")) return false;
+    if (!check("model.visual.merger.norm.bias")) return false;
+    if (!check("model.visual.merger.linear_fc1.weight")) return false;
+    if (!check("model.visual.merger.linear_fc1.bias")) return false;
+    if (!check("model.visual.merger.linear_fc2.weight")) return false;
+    if (!check("model.visual.merger.linear_fc2.bias")) return false;
     return true;
 }
 
@@ -536,10 +879,23 @@ using vision::kVisionQueryBatch;
 // GPU Qwen4VisionEncoder Implementation
 // =========================================================================
 void* Qwen4VisionEncoder::upload_bf16_tensor(const SafetensorsStore& st, const std::string& name) {
-    const TensorView& tv = st.get(name);
-    void* dev = l0_.alloc_device(tv.nbytes, 64);
-    l0_.h2d(dev, tv.data, tv.nbytes);
+    const size_t expected_bytes = vision::vision_tensor_bf16_bytes(cfg_, name);
+    if (expected_bytes == 0) {
+        throw std::runtime_error("Fail-closed: unknown vision tensor " + name);
+    }
+    void* dev = l0_.alloc_device(expected_bytes, 64);
     weight_allocs_.push_back(dev);
+    if (st.has(name)) {
+        const TensorView& tv = st.get(name);
+        if (tv.dtype == "BF16" && tv.nbytes == expected_bytes) {
+            l0_.h2d(dev, tv.data, tv.nbytes);
+            return dev;
+        }
+    }
+    std::vector<uint16_t> buf(expected_bytes / sizeof(uint16_t));
+    vision::materialize_vision_tensor_bf16(st, cfg_, name, buf.data(), buf.size(), &converted_weights_);
+    l0_.h2d(dev, buf.data(), expected_bytes);
+    l0_.sync();
     return dev;
 }
 
@@ -617,8 +973,10 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
     }
     if (residency_ == VisionWeightResidency::Device) upload_inv_freq();
     st.drop_pages();
-    std::fprintf(stderr, "[vision] Loaded Qwen4 ViT (%dL, D=%d, out=%d, max_pixels=%d) from %s\n",
-                 cfg_.depth, cfg_.hidden_size, cfg_.out_hidden_size, cfg_.max_pixels, vision_path.c_str());
+    std::fprintf(stderr, "[vision] Loaded Qwen4 ViT (%dL, D=%d, out=%d, max_pixels=%d%s) from %s\n",
+                 cfg_.depth, cfg_.hidden_size, cfg_.out_hidden_size, cfg_.max_pixels,
+                 converted_weights_ ? ", converted F16/EXL3->BF16" : "",
+                 vision_path.c_str());
     if (residency_ == VisionWeightResidency::HostRam) {
         const double weights_mib = (double)host_layout_.total_bytes / 1048576.0;
         const double arena_mib = (double)host_layout_.arena_bytes / 1048576.0;
@@ -661,12 +1019,13 @@ void Qwen4VisionEncoder::load_host_weights(const SafetensorsStore& st) {
         std::fprintf(stderr, "[vision] residency=ram: imported host pages are unavailable, using a Level Zero host allocation\n");
     }
     std::memset(host_weights_, 0, bytes); // define the alignment padding once
-    // The planner measures every tensor against its slot before this copies the planned number of bytes into it.
+    // The planner measures every tensor against its slot before this copies/converts the planned number of bytes into it.
     vision::copy_host_weights(
         cfg_, host_weights_,
-        [&st](const std::string& name) { return st.get(name).nbytes; },
-        [&st](const std::string& name, uint8_t* dst, size_t tensor_bytes) {
-            std::memcpy(dst, st.get(name).data, tensor_bytes);
+        [this](const std::string& name) { return vision::vision_tensor_bf16_bytes(cfg_, name); },
+        [this, &st](const std::string& name, uint8_t* dst, size_t tensor_bytes) {
+            vision::materialize_vision_tensor_bf16(st, cfg_, name, reinterpret_cast<uint16_t*>(dst),
+                                                   tensor_bytes / sizeof(uint16_t), &converted_weights_);
             return tensor_bytes;
         });
 }

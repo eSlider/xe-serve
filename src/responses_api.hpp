@@ -328,7 +328,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                 std::string args = "{}";
                 if (const JsonVal* a = jget(it, "arguments"); a && a->type != JsonVal::Null) {
                     if (a->type == JsonVal::String) args = a->str.empty() ? "{}" : a->str;
-                    else if (a->type == JsonVal::Object) args = json_stringify(*a);
+                    else if (a->type == JsonVal::Object) args = json_stringify_ordered(*a);
                 }
                 add_call(call_id, name, args);
             } else if (ty == "custom_tool_call") {

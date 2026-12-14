@@ -164,7 +164,8 @@ void test_source_contracts() {
     require(src.find("mid_ml[base_ml]     = -1e30f") != std::string::npos, "inactive split sentinel present");
     require(src.find("convert_float8(kc)") != std::string::npos && src.find("* ks") != std::string::npos,
             "decode applies exactly one K scale after integer dot accumulation");
-    require(src.find("p * vs_tile[j]") != std::string::npos, "prefill applies exactly one V scale");
+    require(src.find("* _ks") != std::string::npos && src.find("* _vsa") != std::string::npos,
+            "XMX prefill applies exactly one K and V scale during SLM staging");
 }
 
 } // namespace

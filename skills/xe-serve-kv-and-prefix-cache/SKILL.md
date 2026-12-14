@@ -55,7 +55,7 @@ A chunk-boundary, depth-bucket, or stride change can invalidate recorded command
 
 ## Tier-1 and Tier-2 prefix reuse
 
-Tier-1 reuse is the exact committed token state already resident in a live slot. `Q4LiveSlotState::match_strict_prefix` requires a strict prefix, matching MTP/DFlash modes, and matching image boundaries. It never reuses a prefix equal to the full prompt because at least one fresh token must run to produce logits.
+Tier-1 reuse is the exact committed token state already resident in a live slot. `Q4LiveSlotState::match_strict_prefix` requires a strict prefix, matching MTP/DFlash modes, and matching image boundaries. It never reuses a prefix equal to the full prompt because at least one fresh token must run to produce logits. In the multi-slot admission loop the MTP requirement is relaxed only once more jobs are active than one MTP round can cover (`q4_live_match_may_skip_mtp`, `src/qwen4_live_slot_mtp.hpp`): plain batched decode above `q4_max_mtp_slots()` decoding slots marks every decoding slot's MTP KV stale (`has_mtp = false`) while its KV / GDN prefix stays exact, and a job that reuses such a slot only through the relaxed match starts without MTP (`q4_job_mtp_ready`) instead of losing the Tier-1 hit. Below that load the full rule applies. A job admitted through the relaxed match runs without MTP, takes no mid-prompt Tier-2 checkpoint from a non-natural start, stores only entries without MTP state (which an MTP request cannot restore) and leaves its slot without MTP state, so a later turn at low load can find neither the live slot nor a snapshot. The match is all-or-nothing on tokens, so the next turn's rendered prompt must reproduce what the model generated: tool-call `arguments` therefore keep the generated parameter order through response, request and render (see the serving-and-protocols skill); any re-ordering there makes the match return 0.
 
 Tier-2 is much stronger than a text cache. `Q4RankSnapshot` captures:
 
@@ -77,6 +77,9 @@ The restore is bit-exact only under the documented row grouping. `Tier2Checkpoin
 ### Copy-on-write host blocks, Tier-3 NVMe spillover, and Gemma-4 Tier-2 (`v0.14.0`)
 
 `Q4CowBuf` stores QSA KV/indexer data in immutable shared 1024-token blocks. `Q4PrefixCache::deduplicate_cow_locked` shares blocks between entries when tokens, image boundaries, split compatibility, layer layout, `gdn_state_dtype`, and block byte layout match. Accounting is per shared block through `block_refs_`; do not charge one shared block multiple times or free it while any entry references it.
+
+- **Slab-pooled host allocations (`Q4PageSlabPool` in `src/host_page_alloc.hpp`):** Never issue one raw `::mmap()` / `::munmap()` per `Q4CowBuf` block! At `256K–1M` context, thousands of individual `mmap` VMAs blow through Linux's `vm.max_map_count = 65,530` limit and cause `mmap` TLB-shootdown stalls on capture/eviction. `Q4PageSlabPool` sub-allocates blocks `<= 512 KiB` from `8 MiB` `::mmap()` slabs (with `O(log N)` `std::map::upper_bound` owner lookup), calls `madvise(MADV_DONTNEED)` immediately on slot free to release physical RSS and guarantee zero-fill on reuse, and `::munmap()`s empty slabs.
+- **Staged pinned bulk DMA (`capture_rank_snapshot` / `restore_rank_snapshot` in `src/qwen4_model.cpp`):** Never issue thousands of unpinned per-block `h2d()`/`d2h()` calls during Tier-2 snapshot capture or restore. Stage transfers through the `32 MiB` pinned `h_snap_pinned_` buffer in contiguous bulk DMA chunks (`l0_.sync()` before reading/reusing the staging buffer).
 
 The cache budget comes from host `MemAvailable`: disabled below 8 GiB, auto `min(4096 MiB, 25%)`, explicit `--prefix-cache-mb` clamped to 25%. Capture refusal is not a lookup miss. `capture_refused`, `capture_refused_max_bytes`, and `capture_refused_max_tokens` feed metrics so operators can size the budget.
 
@@ -137,4 +140,4 @@ python3 tests/release_smoke_matrix.py --model <model-dir> [--tp2]
 5. Include BF16 plus the affected quantized format; for ManifoldKV include sink rows across snapshot/restore.
 6. Check graph invalidation: depth bucket, dense-leading row count, score stride, staging bank, slot, and `M`.
 7. Report effective prefix-cache budget and capture-refusal metrics when changing sizing.
-8. Keep `/metrics` semantics precise: cache hits by tier, misses, saved tokens, bytes, capture refusals, and `xe_serve_kv_pool_exhausted_total` are different signals.
+8. Keep `/metrics` semantics precise: cache hits by tier, misses, saved tokens, bytes, capture refusals, and `xe_serve_kv_pool_exhausted_total` are different signals. `xe_serve_scheduler_admission_blocked_iterations_total{reason="kv_pool_admit"}` counts scheduler loop iterations that ended admission on `KvAdmit::Wait`, and `xe_serve_scheduler_queue_seconds{reason="kv_pool_admit"}` counts requests admitted after that wait; neither is an exhaustion event.

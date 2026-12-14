@@ -10,7 +10,8 @@ Every tests/test_*.cpp and tests/test_*.py must be in SUITES, in EXCLUDED (with 
 .github/workflows/ci.yml directly. tests/audit_static.py gate 8 enforces that, so a new suite cannot be added
 and then forgotten. The runner prints the excluded suites on every run so a known failure stays visible.
 
-Groups: cpp (g++ build + run), py (stdlib only), py-torch (needs torch, numpy, safetensors; own CI job).
+Groups: cpp (C++ build + run), py (stdlib only), py-torch (needs torch, numpy, safetensors; own CI job).
+Set CXX to the compiler executable for the C++ suites, HTTP mock and static audit (default: g++).
 `--group all` runs every group.
 """
 import argparse
@@ -58,14 +59,17 @@ SUITES = [
     # Header-only or self-contained: g++ tests/<name>.cpp
     cpp("test_addons"),
     cpp("test_bandwidth_drafting_cpu"),
+    cpp("test_batched_spec_draft_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_dense_verify_exact_cpu", flags=["-ffp-contract=off"]),
     cpp("test_dflash_ext_cpu"),
     cpp("test_dspine_b16_cpu"),
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),
     cpp("test_eos_ids_cpu"),
+    cpp("test_exl3_dense_prefill_cpu"),
     cpp("test_gdn_bf16_sstate_cpu"),
     cpp("test_gdn_wy_recur_slm_cpu"),
+    cpp("test_gemma4_exl3_cpu", flags=PTHREAD),
     cpp("test_host_pipeline_cpu", flags=PTHREAD),
     cpp("test_i8_decode_pf_cpu", flags=["-ffp-contract=off", "-pthread"]),
     cpp("test_i8_tiers_and_prefix", flags=PTHREAD),
@@ -89,6 +93,8 @@ SUITES = [
         flags=["-ffp-contract=off"]),
     cpp("test_protocols_and_agent"),
     cpp("test_q4_asymmetric_kv_cpu"),
+    cpp("test_qwen3_exl3_cpu", flags=PTHREAD),
+    cpp("test_queue_wait_stats", flags=PTHREAD),
     cpp("test_qwen3_hybrid_layout_cpu"),
     cpp("test_qwen3_prefill_decode_kernels_cpu"),
     cpp("test_qwen3_speculative_cpu"),
@@ -96,9 +102,11 @@ SUITES = [
     cpp("test_qwen38_flashnext_v014_cpu", flags=PTHREAD),
     cpp("test_qwen4_dense_mlp_cpu"),
     cpp("test_qwen4_dflash2_tp_cpu"),
+    cpp("test_qwen4_exl3_cpu", flags=PTHREAD),
     cpp("test_qwen4_idx_rows_cpu"),
     cpp("test_qwen4_launch_fusion_cpu"),
     cpp("test_qwen4_layer_slice_cpu"),
+    cpp("test_qwen4_live_slot_mtp_cpu"),
     cpp("test_qwen4_multislot_exactness_cpu", flags=["-ffp-contract=off"]),
     cpp("test_qwen4_ngram_geometry", flags=PTHREAD),
     cpp("test_qwen4_pd_protocol_cpu"),
@@ -119,12 +127,16 @@ SUITES = [
     cpp("test_vram_reserve_cpu"),
     cpp("test_w3a8_unpack_cpu"),
     cpp("test_wave3_cpu"),
+    cpp("test_xedraft_ar32_cpu"),
     cpp("test_xedraft_contract_cpu"),
+    cpp("test_xedraft_loader_cpu"),
+    cpp("test_propose_finish_pool_cpu", opt=["-O1", "-g", "-fsanitize=thread"], flags=PTHREAD),
     # Needs the tokenizer and structured-output sources.
     cpp("test_agentic_turbo_cpu", srcs=TOK + STRUCT),
     cpp("test_agentic_turbo_loop_cpu", srcs=TOK + STRUCT),
     cpp("test_gemma4_dense_cpu", srcs=TOK),
     cpp("test_reasoning_splitter_cpu", srcs=TOK),
+    cpp("test_unicode_number_cpu"),
     cpp("test_structured_output", srcs=TOK + STRUCT),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
     # Include src/http_server.cpp or link the HTTP stack.
@@ -135,6 +147,7 @@ SUITES = [
     cpp("test_http_timings", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_logit_bias_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_thinking_budget_families_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_tool_call_arg_order_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_inspect_and_templates", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
@@ -160,10 +173,12 @@ SUITES = [
     cpp("test_vision_config_cpu", srcs=VIS + TOK + ["src/safetensors.cpp", "src/l0_runtime.cpp"], flags=GC + PTHREAD),
     cpp("test_env_num_cpu"),
     cpp("test_nemotron_h_config_cpu"),
-    cpp("test_nemotron_h_layout_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
+    cpp("test_nemotron_h_layout_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY + PTHREAD),
+    cpp("test_nemotron_h_exl3_cpu", flags=CPU_ONLY + PTHREAD),
     cpp("test_nemotron_h_ref_cpu"),
     cpp("test_digit_combine_exact_cpu"),
     cpp("test_kernel_spill_gate_cpu"),
+    cpp("test_llama_inkling2_exl3_cpu", flags=PTHREAD),
     cpp("test_llama_kv_i8_cpu"),
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_xe_core_cpu"),
@@ -192,9 +207,11 @@ EXCLUDED = {
     "test_qwen3_shared_kv_gpu": "needs a GPU (shared-KV Verify kernel vs CPU reference)",
     "test_gemma4_e4b_xmx_parity": "needs a Gemma-4 E4B model directory and a GPU",
     "test_qwen4_plain_batch_parity": "needs a Qwen4 model directory and a GPU",
+    "test_qwen4_mtp_handoff": "needs Qwen4 MTP weights and a GPU",
     "test_qwen4_lora_lmhead_gpu": "needs a GPU (lm_head LoRA kernels vs FP64 reference)",
     "test_qwen4_vision_residency_gpu": "needs a GPU (vision weight residency A/B)",
     "test_qwen38_kernels_gpu": "needs a GPU (Level Zero device, compares kernels with CPU references)",
+    "test_exl3_dense_prefill_gpu": "needs a GPU and the kernel pack (L2-strip EXL3 prefill kernels vs the per-tile EXL3 prefill kernels)",
     "test_qwen3_tp_gpu": "needs a GPU pair and a Qwen3 model directory",
     "test_non_p2p_tp_host": "needs a GPU (Host-USM TP collectives)",
     "test_qwen4_qsa_top512": "needs a GPU (QSA top-512 radix selector)",
@@ -219,6 +236,7 @@ EXCLUDED = {
     "test_loop_g2": "needs a model, the loop bundle and a GPU",
     "test_parity": "needs a model directory and a GPU",
     "test_prefix_cache_parity": "needs a Qwen4 model directory and a GPU",
+    "test_mtp_live_prefix": "needs a Qwen4 server with MTP and the prefix cache enabled",
     "test_tier2_split_parity": "needs a Qwen4 model directory and a GPU",
     "test_qwen4_dflash_batch": "needs a model, a drafter and a GPU",
     "test_tp_full_prefill": "needs a model, a prompt file and two GPUs",
@@ -251,7 +269,8 @@ def run_suite(s, build_dir, compile_timeout, run_timeout):
     log, t0 = [], time.time()
     if s.kind == "cpp":
         exe = str(Path(build_dir) / s.name)
-        cmd = ["g++", "-std=c++20", *s.opt, "-Isrc", f"tests/{s.name}.cpp", *s.srcs, *s.flags, "-o", exe]
+        cmd = [os.environ.get("CXX") or "g++", "-std=c++20", *s.opt, "-Isrc", f"tests/{s.name}.cpp",
+               *s.srcs, *s.flags, "-o", exe]
         rc, out, _ = run(cmd, compile_timeout)
         if rc != 0:
             return False, time.time() - t0, "COMPILE FAILED: " + " ".join(cmd) + "\n" + out[-3000:]

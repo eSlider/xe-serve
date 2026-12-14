@@ -54,6 +54,12 @@ inline constexpr int q4_dflash2_effective_max_draft(int block_size, int target_m
     return (b > 1) ? (b - 1) : 0;
 }
 
+// Both the drafter block and the target verify batch reserve one row for the anchor.
+// Allocate a second block only when the target can verify a draft beyond the first.
+inline constexpr bool q4_dflash2_needs_chain(int k, int block_size, int target_max_decode_batch) noexcept {
+    return block_size >= 2 && k >= block_size && target_max_decode_batch > block_size;
+}
+
 inline Q4DFlash2Config parse_qwen4_dflash2_config(const JsonVal& root, const Q4DFlash2TargetGeometry& tc) {
     auto df_fail = [](const std::string& why) -> void {
         throw std::runtime_error("DFlash2 (Qwen4): " + why + " (fail-closed)");

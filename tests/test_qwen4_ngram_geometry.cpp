@@ -367,6 +367,21 @@ int main() {
         CHECK(throws_with([&] { Qwen4NgramTable::peek_geometry(p); }, "unsupported format or head_dim"));
         ::unlink(p.c_str());
     });
+    sec("scheduler PLE prefetch checks the chunk and both available predecessors", [] {
+        const int chunk[] = {30, 40};
+        CHECK(ngram_prefetch_matches({30, 40}, {}, 0, chunk, 2));
+        CHECK(ngram_prefetch_matches({20, 30, 40}, {20}, 1, chunk, 2));
+        CHECK(!ngram_prefetch_matches({20, 30, 40}, {21}, 1, chunk, 2));
+
+        const std::vector<int> prepared = {10, 20, 30, 40};
+        CHECK(ngram_prefetch_matches(prepared, {10, 20}, 2, chunk, 2));
+        CHECK(ngram_prefetch_matches(prepared, {7, 10, 20, 99}, 3, chunk, 2));
+        CHECK(!ngram_prefetch_matches(prepared, {7, 11, 20}, 3, chunk, 2));  // pos0 - 2
+        CHECK(!ngram_prefetch_matches(prepared, {7, 10, 21}, 3, chunk, 2));  // pos0 - 1
+        CHECK(!ngram_prefetch_matches(prepared, {10, 20}, 3, chunk, 2));     // short history
+        CHECK(!ngram_prefetch_matches(prepared, {10, 20}, 2, chunk, 1));     // short chunk
+        CHECK(!ngram_prefetch_matches({10, 20, 30, 41}, {10, 20}, 2, chunk, 2));
+    });
     sec("NVMe row cache fills its budget and keeps rows across batches", [&] { run_cache_budget(dir); });
     sec("NVMe gather_batch == RAM == mmap, M in {1,8,17,64,512}, duplicate-heavy and distinct", [&] {
         run_parity(dir, Spec{1, Qwen4NgramFormat::BF16, 8});

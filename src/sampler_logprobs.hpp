@@ -35,7 +35,8 @@ inline void set_token_logprobs(TokenLogprobInfo& report, int token, int top_n,
     for (int id = 0; id < vocab_size; ++id) {
         if (!std::isfinite(logits[id])) continue;
         const double shifted = static_cast<double>(logits[id]) - maximum;
-        total += std::exp(shifted);
+        // exp(-40) ~= 4.2e-18 < DBL_EPSILON contributes 0.0 to total >= 1.0.
+        if (shifted > -40.0) total += std::exp(shifted);
         if (id == token) report.logprob = shifted;
         if (top_n <= 0) continue;
         const auto capacity = static_cast<size_t>(top_n);

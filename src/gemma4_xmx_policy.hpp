@@ -61,22 +61,23 @@ inline int gemma4_prefill_max_batch(const Gemma4Config& cfg, int requested, int 
     return base_max_batch;
 }
 
-inline bool gemma4_use_xmx_prefill_full(const Gemma4Config& cfg, bool enabled, int M, int max_decode_batch,
+inline bool gemma4_use_xmx_prefill_full(const Gemma4Config& /*cfg*/, bool enabled, int M, int max_decode_batch,
                                         int head_dim, bool is_sliding, int ring_cap, bool k_eq_v, bool has_v_cache) {
-    return enabled && gemma4_is_e4b(cfg) && M > max_decode_batch && head_dim == 512 && !is_sliding &&
-           ring_cap == 0 && !k_eq_v && has_v_cache;
+    (void)k_eq_v;
+    return enabled && M > max_decode_batch && head_dim == 512 && !is_sliding && ring_cap == 0 && has_v_cache;
 }
 
-inline bool gemma4_use_xmx_prefill_swa(const Gemma4Config& cfg, bool enabled, int M, int max_decode_batch,
+inline bool gemma4_use_xmx_prefill_swa(const Gemma4Config& /*cfg*/, bool enabled, int M, int max_decode_batch,
                                        int head_dim, bool is_sliding, int ring_cap, bool k_eq_v, bool has_v_cache) {
-    return enabled && gemma4_is_e4b(cfg) && M > max_decode_batch && head_dim == 256 && is_sliding &&
+    return enabled && M > max_decode_batch && head_dim == 256 && is_sliding &&
            ring_cap > 0 && !k_eq_v && has_v_cache;
 }
 
-inline bool gemma4_use_xmx_decode_full(const Gemma4Config& cfg, bool enabled, int M, int max_decode_batch,
+inline bool gemma4_use_xmx_decode_full(const Gemma4Config& /*cfg*/, bool enabled, int M, int max_decode_batch,
                                        int head_dim, bool is_sliding, int ring_cap, bool k_eq_v, bool has_v_cache) {
-    return enabled && gemma4_is_e4b(cfg) && M >= 1 && M <= max_decode_batch && head_dim == 512 && !is_sliding &&
-           ring_cap == 0 && !k_eq_v && has_v_cache;
+    (void)k_eq_v;
+    return enabled && M >= 1 && M <= max_decode_batch && head_dim == 512 && !is_sliding &&
+           ring_cap == 0 && has_v_cache;
 }
 
 inline bool gemma4_use_xmx_lm_head(const Gemma4Config& cfg, bool decode_xmx, bool default_logits) {

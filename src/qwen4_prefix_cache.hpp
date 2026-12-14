@@ -159,6 +159,9 @@ struct Q4PrefixEntry {
     std::vector<int32_t> tokens;
     std::vector<Qwen4ImageKey> images;
     bool has_mtp = false;
+    // At position n-1 the MTP layer consumes the embedding of token n. The target
+    // prefix still has length n. A missing lookahead (-1) permits target-only reuse.
+    int32_t mtp_next_token = -1;
     bool has_dflash = false;
     GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
     // System-boundary split (Tier2CheckpointPlan) that was in force when this state was computed, 0 when
@@ -170,6 +173,15 @@ struct Q4PrefixEntry {
     std::vector<std::vector<uint8_t>> df_v_cache;
     uint64_t lru_tick = 0;
     size_t total_bytes = 0;
+
+    int32_t mtp_lookahead(size_t n) const {
+        return n < tokens.size() ? tokens[n] : mtp_next_token;
+    }
+
+    bool matches_mtp(const std::vector<int>& prompt) const {
+        return has_mtp && mtp_next_token >= 0 && tokens.size() < prompt.size() &&
+               prompt[tokens.size()] == mtp_next_token;
+    }
 
     size_t non_cow_bytes() const {
         size_t tot = tokens.size() * sizeof(int32_t) + images.size() * sizeof(Qwen4ImageKey);
@@ -214,6 +226,7 @@ struct Q4LiveSlotState {
     std::vector<int32_t> tokens;
     std::vector<Qwen4ImageKey> images;
     bool has_mtp = false;
+    int32_t mtp_next_token = -1;
     bool has_dflash = false;
     GdnStateDtype gdn_state_dtype = GdnStateDtype::F32;
     bool valid = false;
@@ -223,6 +236,7 @@ struct Q4LiveSlotState {
         tokens.clear();
         images.clear();
         has_mtp = false;
+        mtp_next_token = -1;
         has_dflash = false;
         gdn_state_dtype = GdnStateDtype::F32;
         valid = false;
@@ -238,9 +252,23 @@ struct Q4LiveSlotState {
         if (need_dflash && !has_dflash) return 0;
         const size_t n = tokens.size();
         if (n >= prompt.size()) return 0;
+        if (need_mtp && (mtp_next_token < 0 || prompt[n] != mtp_next_token)) return 0;
         if (std::memcmp(tokens.data(), prompt.data(), n * sizeof(int32_t)) != 0) return 0;
         if (!q4_match_prefix_images(images, requested, static_cast<int>(n), need_mtp)) return 0;
         return (int)n;
+    }
+
+    // Only on a miss, before the live slot is invalidated. Prefer an actual
+    // prefix boundary over an equally long partial match in a snapshot.
+    void diagnose_mtp_miss(const std::vector<int>& prompt, std::span<const Qwen4ImageKey> requested,
+                           GdnStateDtype dtype, int& pos, std::string& reason) const {
+        const int n = (int)tokens.size();
+        if (!valid || !has_mtp || gdn_state_dtype != dtype || n == 0 || n < pos ||
+            tokens.size() >= prompt.size() || mtp_next_token == prompt[n]) return;
+        if (!std::equal(tokens.begin(), tokens.end(), prompt.begin()) ||
+            !q4_match_prefix_images(images, requested, n, true)) return;
+        pos = n;
+        reason = mtp_next_token < 0 ? "live_mtp_lookahead_missing" : "live_mtp_lookahead_mismatch";
     }
 };
 
@@ -638,9 +666,20 @@ class Q4PrefixCache {
                 --shared_blks;
             }
             if (shared_blks <= 0) continue;
-            const bool share_mtp = ex->has_mtp && entry.has_mtp &&
-                                   q4_match_prefix_images(q4_prefix_images(ex->images, shared_blks * Q4CowBuf::kBlockTokens),
-                                                          entry.images, shared_blks * Q4CowBuf::kBlockTokens, true);
+            // Only the last common block can depend on an embedding outside that
+            // prefix. The target blocks never need the extra token.
+            // Legacy snapshots can already contain blocks shared without checking
+            // the next token. Never import their draft state into a new snapshot.
+            const bool bound_mtp = ex->has_mtp && entry.has_mtp &&
+                                   ex->mtp_next_token >= 0 && entry.mtp_next_token >= 0;
+            int mtp_blks = bound_mtp ? shared_blks : 0;
+            if (mtp_blks) {
+                const int end = mtp_blks * Q4CowBuf::kBlockTokens;
+                const int next = entry.mtp_lookahead(end);
+                if (next < 0 || next != ex->mtp_lookahead(end) ||
+                    !q4_image_prefix_boundary(ex->images, end, true) ||
+                    !q4_image_prefix_boundary(entry.images, end, true)) --mtp_blks;
+            }
             for (size_t r = 0; r < entry.ranks.size(); ++r) {
                 auto& dr = entry.ranks[r];
                 const auto& sr = ex->ranks[r];
@@ -656,12 +695,12 @@ class Q4PrefixCache {
                         share_buf(dr.idx_k_pool[l], sr.idx_k_pool[l], shared_blks);
                     }
                 }
-                if (share_mtp) {
-                    share_buf(dr.mtp_k_cache, sr.mtp_k_cache, shared_blks);
-                    share_buf(dr.mtp_v_cache, sr.mtp_v_cache, shared_blks);
-                    share_buf(dr.mtp_k_scale, sr.mtp_k_scale, shared_blks);
-                    share_buf(dr.mtp_v_scale, sr.mtp_v_scale, shared_blks);
-                    share_buf(dr.mtp_idx_k_pool, sr.mtp_idx_k_pool, shared_blks);
+                if (mtp_blks) {
+                    share_buf(dr.mtp_k_cache, sr.mtp_k_cache, mtp_blks);
+                    share_buf(dr.mtp_v_cache, sr.mtp_v_cache, mtp_blks);
+                    share_buf(dr.mtp_k_scale, sr.mtp_k_scale, mtp_blks);
+                    share_buf(dr.mtp_v_scale, sr.mtp_v_scale, mtp_blks);
+                    share_buf(dr.mtp_idx_k_pool, sr.mtp_idx_k_pool, mtp_blks);
                 }
             }
         }
@@ -753,6 +792,7 @@ public:
         for (const auto& e : entries_) {
             if (e->gdn_state_dtype == gdn_dtype && e->has_mtp == with_mtp && e->has_dflash == with_dflash &&
                 (int)e->tokens.size() == len &&
+                (!with_mtp || (size_t)len == tokens.size() || e->matches_mtp(tokens)) &&
                 std::memcmp(e->tokens.data(), tokens.data(), (size_t)len * sizeof(int32_t)) == 0 &&
                 q4_match_prefix_images(e->images, requested, len, with_mtp)) {
                 return true;
@@ -816,7 +856,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             for (auto& e : entries_) {
                 if (e->gdn_state_dtype != need_gdn_dtype) continue;
-                if (need_mtp && !e->has_mtp) continue;
+                if (need_mtp && !e->matches_mtp(prompt)) continue;
                 if (need_dflash && !e->has_dflash) continue;
                 const size_t n = e->tokens.size();
                 if (n == 0 || n >= prompt.size() || n <= best_len) continue;
@@ -883,13 +923,15 @@ public:
                     if (c == (int)e->tokens.size() && e->tokens.size() < prompt.size()) {
                         if (e->gdn_state_dtype != need_gdn_dtype) r = "mode_mismatch_gdn_sstate";
                         else if (need_mtp && !e->has_mtp) r = "mode_mismatch_mtp";
+                        else if (need_mtp && !e->matches_mtp(prompt))
+                            r = e->mtp_next_token < 0 ? "mtp_lookahead_missing" : "mtp_lookahead_mismatch";
                         else if (need_dflash && !e->has_dflash) r = "mode_mismatch_dflash";
                         else if (!q4_split_compatible((int)e->tokens.size(), e->split_len, req_split)) r = "split_mismatch";
                         else if (!q4_match_prefix_images(e->images, requested, (int)e->tokens.size(), need_mtp)) r = "image_mismatch";
                     } else if (c == (int)prompt.size()) {
                         r = "prompt_shorter_than_cached";
                     }
-                    if (c > best_common) {
+                    if (c > best_common || (c == best_common && best_reason == "token_mismatch")) {
                         best_common = c;
                         best_reason = std::move(r);
                     }
@@ -968,6 +1010,7 @@ private:
                 const auto& e = entries_[i];
                 if (e->gdn_state_dtype == entry->gdn_state_dtype &&
                     e->has_mtp == entry->has_mtp && e->has_dflash == entry->has_dflash &&
+                    (!entry->has_mtp || e->mtp_next_token == entry->mtp_next_token) &&
                     e->tokens.size() == entry->tokens.size() && e->images == entry->images &&
                     std::memcmp(e->tokens.data(), entry->tokens.data(), e->tokens.size() * sizeof(int32_t)) == 0) {
                     account_remove_locked(*e);

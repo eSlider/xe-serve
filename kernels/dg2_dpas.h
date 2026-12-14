@@ -134,8 +134,28 @@ DG2_DPAS_FN float8 FN(short8 a, int8 b, float8 c) {                             
     return vload8(0, acc);                                                        \
 }
 
+// ---- 16-bit M=2 overload: short2 a, float2 c (added with the EXL3 kernels) -
+#define DG2_DPAS_DEFINE_16BIT_M2(FN, TOF32)                                       \
+DG2_DPAS_FN float2 FN(short2 a, int8 b, float2 c) {                               \
+    uint bw[8];                                                                   \
+    vstore8(as_uint8(b), 0, bw);                                                  \
+    const uint av = (uint)(ushort)a.s0 | ((uint)(ushort)a.s1 << 16);              \
+    float acc0 = c.s0, acc1 = c.s1;                                               \
+    __attribute__((opencl_unroll_hint(1)))                                        \
+    for (int k = 0; k < 16; ++k) {                                                \
+        const uint qa = sub_group_broadcast(av, k);                               \
+        const uint qb = (bw[k >> 1] >> ((k & 1) * 16)) & 0xffffu;                 \
+        const float bf = TOF32(qb);                                               \
+        acc0 = fma(TOF32(qa & 0xffffu), bf, acc0);                                \
+        acc1 = fma(TOF32(qa >> 16),     bf, acc1);                                \
+    }                                                                             \
+    return (float2)(acc0, acc1);                                                  \
+}
+
 DG2_DPAS_DEFINE_16BIT(dg2_dpas_bf16_k16, dg2_dpas_bf16_to_f32)
 DG2_DPAS_DEFINE_16BIT(dg2_dpas_f16_k16,  dg2_dpas_f16_to_f32)
+DG2_DPAS_DEFINE_16BIT_M2(dg2_dpas_bf16_k16, dg2_dpas_bf16_to_f32)
+DG2_DPAS_DEFINE_16BIT_M2(dg2_dpas_f16_k16,  dg2_dpas_f16_to_f32)
 
 // ---- int8 matrix_mad_k32: M=8, N=16, K=32 ----------------------------------
 
@@ -168,10 +188,42 @@ DG2_DPAS_FN int8 dg2_dpas_i8_k32(short8 a, int8 b, int8 c) {
     return vload8(0, acc);
 }
 
+// ---- int8 x uint8 matrix_mad_k32: M=8, N=16, K=32 --------------------------
+// Same layout as i8_i8 above, but the B bytes are unsigned (uint8 words).
+DG2_DPAS_FN int8 dg2_dpas_i8_u8_k32(short8 a, uint8 b, int8 c) {
+    uint bw[8];
+    vstore8(b, 0, bw);
+    uint ap[4];
+    _Pragma("unroll")
+    for (int i = 0; i < 4; ++i)
+        ap[i] = (uint)(ushort)a[2 * i] | ((uint)(ushort)a[2 * i + 1] << 16);
+    int acc[8];
+    vstore8(c, 0, acc);
+    __attribute__((opencl_unroll_hint(1)))
+    for (int l = 0; l < 16; ++l) {
+        const uint w = bw[l >> 1];
+        const int shift = (l & 1) * 16;
+        const int b0 = (int)((w >> shift) & 0xffu);
+        const int b1 = (int)((w >> (shift + 8)) & 0xffu);
+        _Pragma("unroll")
+        for (int i = 0; i < 4; ++i) {
+            const uint qa = sub_group_broadcast(ap[i], l);
+            const int a0 = dg2_dpas_sext8(qa);
+            const int a1 = dg2_dpas_sext8(qa >> 8);
+            const int a2 = dg2_dpas_sext8(qa >> 16);
+            const int a3 = dg2_dpas_sext8(qa >> 24);
+            acc[2 * i]     += a0 * b0 + a1 * b1;
+            acc[2 * i + 1] += a2 * b0 + a3 * b1;
+        }
+    }
+    return vload8(0, acc);
+}
+
 // Macro shims so the kernel sources keep calling the Xe2 builtin names.
 #define intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c) dg2_dpas_bf16_k16((a), (b), (c))
 #define intel_sub_group_f16_f16_matrix_mad_k16(a, b, c)  dg2_dpas_f16_k16((a), (b), (c))
 #define intel_sub_group_i8_i8_matrix_mad_k32(a, b, c)    dg2_dpas_i8_k32((a), (b), (c))
+#define intel_sub_group_i8_u8_matrix_mad_k32(a, b, c)    dg2_dpas_i8_u8_k32((a), (b), (c))
 
 #endif // XE_TARGET_DG2
 

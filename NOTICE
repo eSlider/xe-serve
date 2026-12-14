@@ -24,6 +24,10 @@ Third-party material
    http://nothings.org/stb. Dual-licensed: MIT License (Copyright (c) 2017
    Sean Barrett) or Public Domain (Unlicense). The full license text is at
    the end of that file.
+2. EXL3 (mul1) trellis quantization format specification and reference
+   constants (implemented cleanly in src/qwen4_exl3.hpp and
+   kernels/qwen4_exl3.cl): based on ExLlamaV3 by turboderp and contributors,
+   https://github.com/turboderp-org/exllamav3, MIT License.
 
 Optional add-ons (not part of this repository, not bundled in releases)
 ------------------------------------------------------------------------

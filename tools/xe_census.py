@@ -198,7 +198,7 @@ def declared_xebit_bits(base: str, qc: dict) -> int | None:
                 return bits
 
     dense_bits = qc.get("dense_bits")
-    if dense_bits is not None:
+    if dense_bits is not None and not mtp:
         if not isinstance(dense_bits, dict):
             raise RuntimeError("Fail-closed: quantization_config.dense_bits must be an object")
         family = None
@@ -243,7 +243,9 @@ def validate_declared_xebit_bits(base: str, q_k: int, u_k: int, qc: dict) -> tup
     shape_bits = shape_ratio_xebit_bits(q_k, u_k, base)
     declared = declared_xebit_bits(base, qc)
     if declared is None:
-        return shape_bits, True
+        lower = base.lower()
+        mtp_sidecar = lower.startswith("mtp.") or ".mtp." in lower or "nextn" in lower
+        return shape_bits, not (mtp_sidecar and shape_bits == 4)
     if declared not in (2, 3, 4):
         raise RuntimeError(
             f"Fail-closed: {base} carries q_pack/u_pack but quantization_config declares bits={declared} "
@@ -361,6 +363,8 @@ def parse_safetensors_dir(path: Path) -> dict:
 
     cats = {}
     packed_bases = {}  # base -> {"bits": b, "q_shape": ..., "d_row_shape": ...}
+    exl3_bases = {}    # base -> {"cat": cat, "trellis": ..., "suh": ..., "svh": ..., "signs": ...}
+    is_exl3_ckpt = (qcfg.get("quant_method") == "exl3")
     plain_tensors = []
     warnings = []
 
@@ -378,6 +382,19 @@ def parse_safetensors_dir(path: Path) -> dict:
             c = cats.setdefault(cat, {"bytes": 0, "params": 0, "tensors": 0})
             c["bytes"] += nb
             c["tensors"] += 1
+
+            # Detect native EXL3 tensors (*.trellis / *.suh / *.svh / *.mul1 / *.mcg / *.3inst / *.signs)
+            if is_exl3_ckpt:
+                matched_exl3 = None
+                for leaf in (".trellis", ".suh", ".svh", ".mul1", ".mcg", ".3inst", ".signs"):
+                    if name.endswith(leaf):
+                        base = name[:-len(leaf)]
+                        eb = exl3_bases.setdefault(base, {"cat": cat})
+                        eb[leaf[1:]] = (shape, dtype)
+                        matched_exl3 = leaf
+                        break
+                if matched_exl3 is not None:
+                    continue
 
             # Detect packed XeBit tensors (*.q_pack / *.u_pack / *.d_row / *.bias_corr / *.i8_weight)
             matched_leaf = None
@@ -401,6 +418,29 @@ def parse_safetensors_dir(path: Path) -> dict:
                 c["params"] += ne
                 continue
             plain_tensors.append((cat, name, shape, dtype))
+
+    for base, eb in exl3_bases.items():
+        cat = eb["cat"]
+        if "trellis" in eb:
+            tshape, _ = eb["trellis"]
+            if len(tshape) == 3:
+                K = tshape[0] * 16
+                N = tshape[1] * 16
+                if K <= 0 or N <= 0:
+                    raise RuntimeError(f"Fail-closed: invalid EXL3 trellis shape for {base}: {tshape}")
+                cats[cat]["params"] += K * N
+            elif len(tshape) == 2 and "signs" in eb:
+                sshape, _ = eb["signs"]
+                h_dim = 1
+                for d in sshape:
+                    h_dim *= d
+                if tshape[0] <= 0 or h_dim <= 0:
+                    raise RuntimeError(f"Fail-closed: invalid EXL3 embedding shape for {base}: trellis={tshape} signs={sshape}")
+                cats[cat]["params"] += tshape[0] * h_dim
+            else:
+                raise RuntimeError(f"Fail-closed: unsupported EXL3 trellis shape for {base}: {tshape} (keys={list(eb.keys())})")
+        else:
+            raise RuntimeError(f"Fail-closed: incomplete EXL3 tensor group {base}: {list(eb.keys())}")
 
     observed_ks = set()
     fallback_bases = []
@@ -484,6 +524,7 @@ def parse_safetensors_dir(path: Path) -> dict:
         "had_block": qcfg.get("had_block", qcfg.get("hadamard_block")),
         "had_seed": qcfg.get("had_seed", 101),
         "packed_groups": len(packed_bases),
+        "exl3_groups": len(exl3_bases),
         "declared_groups": declared_groups,
         "shape_fallback_groups": len(fallback_bases),
         "sign_hashes": sign_stats,
@@ -810,14 +851,21 @@ def main():
     # GPU VRAM weights estimate (exclude host PLE; include MTP/shadow if present)
     gpu_bytes = sum(v["bytes"] for k, v in cats.items() if k != "ple_table")
     if args.int8_runtime_head:
-        gpu_bytes -= int(cats.get("lm_head", {}).get("bytes", 0) * 0.5)
-        gpu_bytes -= int(cats.get("hc", {}).get("bytes", 0) * 0.5)
+        lmh_c = cats.get("lm_head", {})
+        lmh_bpw = (8.0 * lmh_c.get("bytes", 0) / lmh_c.get("params", 1)) if lmh_c.get("params") else 0.0
+        if lmh_bpw >= 12.0:
+            gpu_bytes -= int(lmh_c.get("bytes", 0) * 0.5)
+        hc_c = cats.get("hc", {})
+        hc_bpw = (8.0 * hc_c.get("bytes", 0) / hc_c.get("params", 1)) if hc_c.get("params") else 0.0
+        if hc_bpw >= 12.0:
+            gpu_bytes -= int(hc_c.get("bytes", 0) * 0.5)
 
     fit_bf16 = compute_fit_table(gpu_bytes, info["config"], int8_kv=False)
     fit_i8kv = compute_fit_table(gpu_bytes, info["config"], int8_kv=True)
 
+    is_exl3 = (info.get("quantization", {}).get("quant_method") == "exl3")
     warnings = list(info.get("warnings", []))
-    if rung == "Unclassified":
+    if not is_exl3 and rung == "Unclassified":
         warnings.append(
             f"effective bpw {eff_bpw:.3f} falls in the dropped 5.2-5.9 High band; "
             "no shipped quantization tier label applies"
@@ -831,8 +879,8 @@ def main():
         "decoder_bytes": dec_bytes,
         "decoder_gib": round(dec_bytes / (1024 ** 3), 3),
         "effective_bpw": round(eff_bpw, 3),
-        "tier_bpw_label": f"XeBit{eff_bpw:.1f}",
-        "rung": rung,
+        "tier_bpw_label": f"EXL3-{eff_bpw:.2f}" if is_exl3 else f"XeBit{eff_bpw:.1f}",
+        "rung": "EXL3" if is_exl3 else rung,
         "gpu_resident_gib": round(gpu_bytes / (1024 ** 3), 3),
         "sidecars_gib": {k: round(cats[k]["bytes"] / (1024 ** 3), 3) for k in sorted(aux_cats) if k in cats},
         "categories": {k: {"gib": round(v["bytes"] / (1024 ** 3), 3), "params_b": round(v["params"] / 1e9, 4), "tensors": v["tensors"]} for k, v in sorted(cats.items())},

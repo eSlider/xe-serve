@@ -136,6 +136,33 @@ kernel void q4df_w4_swiglu_m8(global const ushort* x, global const uint* words, 
     }
 }
 
+// 16-row fused W4 gate_up + SwiGLU: reuses unpacked W4 nibbles across rows [0..7] and [8..15],
+// preserving both exact BF16 rounding points before SiLU*up (bit-identical to two _m8 slices).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_w4_swiglu_m16(global const ushort* x, global const uint* words, global const float* sc,
+                               global ushort* out, int M, int I, int K) {
+    const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    const int nb = get_group_id(0), row = get_group_id(1) * 16;
+    local float partial[16][16][16];
+    float8 a = 0, b = 0;
+    q4df_w4_dot(x, words, sc, M, K, nb + (sg/8)*(I/16), row, sg%8, 8, 1, &a, &b);
+    for (int r = 0; r < 8; ++r) {
+        partial[sg][r][lane] = a[r];
+        partial[sg][r + 8][lane] = b[r];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row + sg < M) {
+        float gate = partial[0][sg][lane], up = partial[8][sg][lane];
+        for (int s = 1; s < 8; ++s) {
+            gate += partial[s][sg][lane];
+            up += partial[s + 8][sg][lane];
+        }
+        gate = q4df_bf16(q4df_f32_to_bf16(gate));
+        up = q4df_bf16(q4df_f32_to_bf16(up));
+        out[(long)(row + sg)*I + nb*16 + lane] = q4df_f32_to_bf16((gate / (1.0f + exp(-gate))) * up);
+    }
+}
+
 // Small BF16 conv/selector projections: no layout conversion, each lane loads
 // a contiguous 16-element weight segment. Eight subgroups split K to expose
 // parallelism even at N=256. Not bit-identical to the old SIMD reduction.
@@ -159,6 +186,36 @@ kernel void q4df_small_bf16_m8(global const ushort* x, global const ushort* w, g
         float sum = partial[0][sg][lane];
         for (int s = 1; s < 8; ++s) sum += partial[s][sg][lane];
         out[(long)sg*N + col] = q4df_f32_to_bf16(sum);
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_small_bf16_m16(global const ushort* x, global const ushort* w, global ushort* out,
+                                int M, int N, int K) {
+    const int sg = get_sub_group_id(), lane = get_sub_group_local_id();
+    const int col = get_group_id(0)*16 + lane, row = get_group_id(1) * 16;
+    local float partial[8][16][16];
+    float8 acc0 = 0, acc1 = 0;
+    for (int k = sg*32; k < K; k += 8*32) {
+        const global ushort* p = w + (long)col*K + k;
+        const int8 w0 = as_int8(vload16(0, p)), w1 = as_int8(vload16(1, p));
+        ushort a[16];
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)x, K*2, M, K*2, (int2)(k, row), a);
+        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, a)), w0, acc0);
+        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(1, a)), w1, acc0);
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)x, K*2, M, K*2, (int2)(k, row + 8), a);
+        acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(0, a)), w0, acc1);
+        acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(1, a)), w1, acc1);
+    }
+    for (int i = 0; i < 8; ++i) {
+        partial[sg][i][lane] = acc0[i];
+        partial[sg][i + 8][lane] = acc1[i];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int r = sg; r < 16 && row + r < M; r += 8) {
+        float sum = partial[0][r][lane];
+        for (int s = 1; s < 8; ++s) sum += partial[s][r][lane];
+        out[(long)(row + r)*N + col] = q4df_f32_to_bf16(sum);
     }
 }
 

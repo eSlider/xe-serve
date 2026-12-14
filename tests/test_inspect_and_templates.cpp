@@ -71,6 +71,44 @@ int main(int argc, char** argv) {
     assert(std::abs(mixed.at("effective_bpw").num - 145.0 * 8 / 197) < 0.0001);
     fs::remove_all(dir);
 
+    // Native EXL3 checkpoint inspection: 3D .trellis [K/16, N/16, 16*bits] + .suh/.svh/.mul1
+    const auto exl3_dir = fs::temp_directory_path() / ("xe-inspect-exl3-" + std::to_string(getpid()));
+    fs::create_directory(exl3_dir);
+    std::ofstream(exl3_dir / "config.json") << R"({
+        "model_type":"qwen4_moe","text_config":{"num_hidden_layers":40,"num_key_value_heads":2,"head_dim":256}
+    })";
+    std::ofstream(exl3_dir / "quantization_config.json") << R"({
+        "quant_method":"exl3","version":"0.0.1","bits":4.17,"head_bits":5,"codebook":"mul1",
+        "tensor_storage":{"proj":{"quant_format":"exl3","bits_per_weight":4.0,"stored_tensors":{"proj.mul1":{}}}}
+    })";
+    // [K/16=2, N/16=2, 64] I16 -> 1024 weights, 512 bytes trellis + 64 bytes suh + 64 bytes svh + 2 bytes mul1 = 642 bytes
+    const std::string exl3_hdr = R"({
+        "proj.trellis":{"dtype":"I16","shape":[2,2,64],"data_offsets":[0,512]},
+        "proj.suh":{"dtype":"F16","shape":[32],"data_offsets":[512,576]},
+        "proj.svh":{"dtype":"F16","shape":[32],"data_offsets":[576,640]},
+        "proj.mul1":{"dtype":"I16","shape":[1],"data_offsets":[640,642]}
+    })";
+    {
+        std::ofstream shard(exl3_dir / "model.safetensors", std::ios::binary);
+        const uint64_t len = exl3_hdr.size();
+        shard.write((const char*)&len, sizeof(len));
+        shard << exl3_hdr << std::string(642, '\0');
+    }
+    std::ostringstream exl3_report;
+    xe2::inspect_checkpoint(exl3_dir.string(), false, true, exl3_report);
+    const auto exl3_insp = JsonParser::parse(exl3_report.str());
+    assert(exl3_insp.at("quant_method").str == "exl3");
+    assert(exl3_insp.at("tier").str == "EXL3-4.17");
+    assert(exl3_insp.at("tensors").at("EXL3").at("count").as_int() == 1);
+    assert(std::abs(exl3_insp.at("effective_bpw").num - (642.0 * 8.0 / 1024.0)) < 0.0001);
+    bool missing_manifest = false;
+    try { xe2::inspect_checkpoint(exl3_dir.string(), true, true, exl3_report); }
+    catch (const std::runtime_error& e) {
+        missing_manifest = std::string_view(e.what()).find("tensor_sha256_manifest.json") != std::string_view::npos;
+    }
+    assert(missing_manifest);
+    fs::remove_all(exl3_dir);
+
     std::string sha_block(1000, 'a');
     assert(xe2::sha256_hex(reinterpret_cast<const uint8_t*>(sha_block.data()), sha_block.size()) ==
            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");

@@ -5,7 +5,9 @@
 //
 // Exactness: every kernel below is the decode kernel of step_body with an M dimension whose per-row arithmetic does
 // not depend on M (qwen4_i8_row_decode_pf picks its K-split from (N, K) only; lm_head_bf16_xmx_f32 tiles M = 1 and
-// M = 2..16 alike; the MoE up/down kernels work per (row, expert) pair; norms, FWHT, router and argmax work per row).
+// M = 2..16 alike, as does the EXL3 exl3_mul1_lmhead_dec kernel; the MoE up/down kernels, XeBit and EXL3
+// (exl3_mul1_moe_dec with one pair per work-group), work per (row, expert) pair; norms, FWHT, router and argmax work
+// per row).
 // Attention rows run in groups that share the split bucket of serial decode at their own position. The Mamba conv
 // and SSM scan use the chunk kernels, which repeat the step kernels' per-token arithmetic (nh_mamba_*_chunk_bf16).
 //
@@ -74,7 +76,7 @@ void NemotronHEngine::alloc_verify() {
     if (d_vlogits_ != nullptr) return;
     const NemotronHConfig& c = cfg_;
     const size_t R = kMaxVerifyRows;
-    const int NP = c.mamba_in_proj_n(), CD = c.mamba_conv_dim(), V = c.vocab_size;
+    const int NP = zx_n_, CD = c.mamba_conv_dim(), V = c.vocab_size;
     size_t bytes = (size_t)c.count(NemotronHLayer::Mamba) * R * (NP + CD) * 2 + (size_t)c.mamba_inner() * c.ssm_state_size * 4 +
                    R * c.num_heads * 128 * ((size_t)c.head_dim + 2) * 4 + R * V * 4;
     l0_.check_vram_budget(bytes, "NemotronH verify buffers");
@@ -111,7 +113,7 @@ void NemotronHEngine::i8_dec_rows(const I8Linear& lin, void* x, void* y, int M) 
 
 void NemotronHEngine::verify_body(int M) {
     const NemotronHConfig& c = cfg_;
-    const int H = c.hidden_size, I = c.mamba_inner(), NP = c.mamba_in_proj_n(), CD = c.mamba_conv_dim();
+    const int H = c.hidden_size, I = c.mamba_inner(), NP = zx_n_, CD = c.mamba_conv_dim();
     const int Hq = c.num_heads, Hkv = c.num_kv_heads, D = c.head_dim, E = c.n_routed_experts, TK = c.top_k;
     const int Ie = c.moe_intermediate_size, Kp = c.routed_down_k_pad, S = c.shared_intermediate_size, V = c.vocab_size;
     const float eps = c.norm_eps;
@@ -180,6 +182,10 @@ void NemotronHEngine::verify_body(int M) {
             l0_.launch(k_relu2_, (uint32_t)((S + 255) / 256), m, 1u, 256u, 1u, 1u, d_su_, d_sa_, S);
             fwht(d_sa_, signs_.at(S), d_sar_, S, M);
             i8_dec_rows(L.sh_down, d_sar_, d_sh_, M);
+            if (exl3_) {
+                moe_x3_rows(L, M);
+                break;
+            }
             // One (row, expert) pair per y-group; the input row of pair p is p / TK.
             l0_.launch(k_up_, (uint32_t)(Kp / 16), (uint32_t)(M * TK), 1u, 64u, 1u, 1u, d_xr_, L.up.q, L.up.u, L.up.d, d_ids_,
                        d_act_, Ie, Kp, H, E, TK);
@@ -192,8 +198,7 @@ void NemotronHEngine::verify_body(int M) {
         if (!tap_slot_.empty() && tap_slot_[(size_t)l] >= 0) capture_tap(l, M);
     }
     l0_.launch(k_add_rmsnorm_, m, 1u, 1u, 256u, 1u, 1u, d_hidden_, d_delta_, norm_f_, d_norm_, H, eps);
-    l0_.launch(k_gemv_f32_, (uint32_t)((V + 127) / 128), (uint32_t)((M + 15) / 16), 1u, 64u, 1u, 1u, d_norm_, lm_head_,
-               d_vlogits_, M, V, H, 0.0f);
+    lm_head_rows(d_norm_, d_vlogits_, M);
     l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, m, 1u, 256u, 1u, 1u, d_vlogits_, d_vwg_val_, d_vwg_idx_, V, num_lm_wg_);
     l0_.launch(k_argmax_s2_, m, 1u, 1u, 256u, 1u, 1u, d_vwg_val_, d_vwg_idx_, d_vout_, num_lm_wg_);
 }

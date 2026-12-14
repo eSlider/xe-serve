@@ -356,7 +356,7 @@ void Inkling2DSparkDrafter::encode_propose_prefix(int K) {
                    norm_buf_, lw.qkv_proj, qkv_buf_, 8, 5120, D_);
         l0_.launch(k_block_qk_norm_rope_, 32, 8, 1, 64, 1, 1,
                    qkv_buf_, lw.q_norm_w, lw.k_norm_w, meta_dev_, eps_);
-        l0_.launch(k_block_attn_, 24, 8, 1, 128, 1, 1,
+        l0_.launch(k_block_attn_, 8, 1, 1, 64, 1, 1,
                    qkv_buf_, lw.k_cache, lw.v_cache, attn_out_buf_,
                    meta_dev_, lw.kv_cap, lw.is_local ? 1 : 0);
         l0_.launch(engine_.k_bf16_xmx_bf16_32_, (uint32_t)(D_ / 32), 1, 1, 16, 1, 1,
@@ -390,7 +390,7 @@ void Inkling2DSparkDrafter::encode_propose(int K) {
         void* base_s = static_cast<uint8_t*>(base_logits_buf_) + (size_t)s * V_ * 2;
         void* slot_s = static_cast<uint8_t*>(draft_toks_dev_) + (size_t)s * sizeof(int);
 
-        l0_.launch(k_markov_step_gate_, 1, 1, 1, 256, 1, 1,
+        l0_.launch(k_markov_step_gate_, 16, 1, 1, 256, 1, 1,
                    ctx_s, rnn_state_buf_, prev_tok_dev_, markov_w1_, w_rec_, latent_buf_);
         l0_.launch(k_markov_argmax_i8_s1_, (uint32_t)n_parts_, 1, 1, 256, 1, 1,
                    latent_buf_, fold_w_i8_, fold_sc_, fold_bias_, base_s,
@@ -465,7 +465,7 @@ void Inkling2DSparkDrafter::propose_sampled(int anchor_tok, int pos_anchor, int 
         void* ctx_s  = static_cast<uint8_t*>(markov_ctx_buf_) + (size_t)s * 768 * sizeof(float);
         void* base_s = static_cast<uint8_t*>(base_logits_buf_) + (size_t)s * V_ * 2;
 
-        l0_.launch(k_markov_step_gate_, 1, 1, 1, 256, 1, 1,
+        l0_.launch(k_markov_step_gate_, 16, 1, 1, 256, 1, 1,
                    ctx_s, rnn_state_buf_, prev_tok_dev_, markov_w1_, w_rec_, latent_buf_);
         l0_.launch(k_markov_logits_i8_, (uint32_t)n_parts_, 1, 1, 256, 1, 1,
                    latent_buf_, fold_w_i8_, fold_sc_, fold_bias_, base_s,

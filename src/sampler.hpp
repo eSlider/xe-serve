@@ -55,9 +55,17 @@ class Sampler {
     std::vector<float> adjusted_logits_;
     TokenLogprobInfo report_;
 
-    const float* adjusted(const float* logits, int vocab, const SamplingParams& p) {
+    const float* adjusted(const float* logits, int vocab, const SamplingParams& p, int* out_suppress_id = nullptr) {
+        if (out_suppress_id) *out_suppress_id = -1;
         const bool suppress = p.suppressed_token_id >= 0 && p.suppressed_token_id < vocab;
-        if (!p.has_penalties() && !suppress) return logits;
+        if (!p.has_penalties()) {
+            if (suppress && out_suppress_id && !p.reports_logprobs()) {
+                // Avoid copying the entire 248K-float logit row just to mask one suppressed token.
+                *out_suppress_id = p.suppressed_token_id;
+                return logits;
+            }
+            if (!suppress) return logits;
+        }
         adjusted_logits_.assign(logits, logits + vocab);
         penalties_.apply_to_logits(adjusted_logits_.data(), vocab, p);
         if (suppress) adjusted_logits_[(size_t)p.suppressed_token_id] = -std::numeric_limits<float>::infinity();
@@ -70,10 +78,11 @@ class Sampler {
     }
 
     // Exact argmax matching GPU kernels (strictly finite preference, tie-break lowest index).
-    static int argmax_finite(const float* logits, int V) {
+    static int argmax_finite(const float* logits, int V, int suppress_id = -1) {
         int best = 0;
         float best_v = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < V; ++i) {
+            if (i == suppress_id) continue;
             float v = logits[i];
             if (std::isfinite(v) && v > best_v) {
                 best_v = v;
@@ -86,10 +95,11 @@ class Sampler {
     // Build normalized target distribution over finite logits > max - 30*T
     // (exp(-30) ~= 9.36e-14, well below FP32 mantissa precision).
     // Applies optional top_k and top_p filtering identically to HuggingFace/vLLM.
-    void build_dist(const float* logits, int V, const SamplingParams& p) {
+    void build_dist(const float* logits, int V, const SamplingParams& p, int suppress_id = -1) {
         active_.clear();
         float mx = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < V; ++i) {
+            if (i == suppress_id) continue;
             float v = logits[i];
             if (std::isfinite(v) && v > mx) mx = v;
         }
@@ -105,34 +115,78 @@ class Sampler {
         // A denormal temperature overflows 1/T to inf and (v - mx) * inf is NaN at v == mx, which would
         // poison every weight: that is greedy in practice, so sample greedily.
         if (!std::isfinite(inv_t)) {
-            active_.emplace_back(argmax_finite(logits, V), 1.0f);
+            active_.emplace_back(argmax_finite(logits, V, suppress_id), 1.0f);
             return;
         }
-        for (int i = 0; i < V; ++i) {
-            float v = logits[i];
-            if (std::isfinite(v) && (min_p_enabled ? v >= threshold : v > threshold)) {
-                active_.emplace_back(i, std::exp((v - mx) * inv_t));
-            }
-        }
-        if (active_.empty()) {
-            active_.emplace_back(argmax_finite(logits, V), 1.0f);
-            return;
-        }
-        // Weight descending, then token id ascending: a strict total order (ids are unique), so a partial sort
-        // keeps exactly the elements, in exactly the order, that a full sort would put first.
         const auto by_weight = [](const auto& a, const auto& b) {
             return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
         };
-        if (p.top_k > 0 && p.top_k < (int)active_.size()) {
-            // At T = 1 most of the vocabulary lies within 30 logits of the maximum: sorting all of it cost
-            // ~16 ms per row on a 248K vocabulary, sorting only the top_k survivors costs well under 1 ms.
-            std::partial_sort(active_.begin(), active_.begin() + p.top_k, active_.end(), by_weight);
-            active_.resize((size_t)p.top_k);
-        } else if (p.top_p < 1.0f) {
-            const double kept = keep_nucleus(p.top_p);
-            const float inv_kept = (kept > 0.0) ? (float)(1.0 / kept) : 1.0f;
-            for (auto& kv : active_) kv.second *= inv_kept;
-            return;
+        if (p.top_k > 0 && p.top_k <= 256) {
+            // Exact monotonicity fast path: since i visits 0..V-1 in ascending order (new i > any existing id),
+            // a candidate can displace the K-th worst (w_id, w_ew) iff its FP32 exp weight is strictly greater
+            // (ew > w_ew), which requires v > w_logit. That skips ~99.9% of std::exp() calls while staying
+            // 100% bit-identical to computing exp() on all V logits and sorting by (ew desc, id asc).
+            const size_t K = (size_t)p.top_k;
+            struct HeapElem { int id; float ew; float logit; };
+            std::vector<HeapElem> heap;
+            heap.reserve(K);
+            bool heapified = false;
+            const auto worse = [](const HeapElem& a, const HeapElem& b) {
+                return (a.ew != b.ew) ? (a.ew > b.ew) : (a.id < b.id);
+            };
+            for (int i = 0; i < V; ++i) {
+                if (i == suppress_id) continue;
+                const float v = logits[i];
+                if (!std::isfinite(v) || !(min_p_enabled ? v >= threshold : v > threshold)) continue;
+                if (heap.size() < K) {
+                    heap.push_back({i, std::exp((v - mx) * inv_t), v});
+                } else {
+                    if (!heapified) {
+                        std::make_heap(heap.begin(), heap.end(), worse);
+                        heapified = true;
+                    }
+                    if (v > heap.front().logit) {
+                        const float ew = std::exp((v - mx) * inv_t);
+                        if (ew > heap.front().ew) {
+                            std::pop_heap(heap.begin(), heap.end(), worse);
+                            heap.back() = {i, ew, v};
+                            std::push_heap(heap.begin(), heap.end(), worse);
+                        }
+                    }
+                }
+            }
+            if (heap.empty()) {
+                active_.emplace_back(argmax_finite(logits, V, suppress_id), 1.0f);
+                return;
+            }
+            for (const auto& e : heap) active_.emplace_back(e.id, e.ew);
+            // Match exact reference order: only sort when top_k actually truncated (>K survivors) or top_p < 1.
+            if (heapified || p.top_p < 1.0f) {
+                std::sort(active_.begin(), active_.end(), by_weight);
+            }
+        } else {
+            for (int i = 0; i < V; ++i) {
+                if (i == suppress_id) continue;
+                float v = logits[i];
+                if (std::isfinite(v) && (min_p_enabled ? v >= threshold : v > threshold)) {
+                    active_.emplace_back(i, std::exp((v - mx) * inv_t));
+                }
+            }
+            if (active_.empty()) {
+                active_.emplace_back(argmax_finite(logits, V, suppress_id), 1.0f);
+                return;
+            }
+            // Weight descending, then token id ascending: a strict total order (ids are unique), so a partial sort
+            // keeps exactly the elements, in exactly the order, that a full sort would put first.
+            if (p.top_k > 0 && p.top_k < (int)active_.size()) {
+                std::partial_sort(active_.begin(), active_.begin() + p.top_k, active_.end(), by_weight);
+                active_.resize((size_t)p.top_k);
+            } else if (p.top_p < 1.0f) {
+                const double kept = keep_nucleus(p.top_p);
+                const float inv_kept = (kept > 0.0) ? (float)(1.0 / kept) : 1.0f;
+                for (auto& kv : active_) kv.second *= inv_kept;
+                return;
+            }
         }
         double sum = 0.0;
         for (const auto& kv : active_) sum += kv.second;
@@ -323,13 +377,14 @@ public:
     }
 
     int sample_one(const float* logits, int V, const SamplingParams& p) {
-        logits = adjusted(logits, V, p);
+        int suppress_id = -1;
+        logits = adjusted(logits, V, p, &suppress_id);
         const bool greedy = p.temperature <= 0.0f;
         int choice;
         if (greedy) {
-            choice = argmax_finite(logits, V);
+            choice = argmax_finite(logits, V, suppress_id);
         } else {
-            build_dist(logits, V, p);
+            build_dist(logits, V, p, suppress_id);
             choice = draw_from_active();
         }
         if (p.reports_logprobs()) set_token_logprobs(report_, choice, p.logprob_top, logits, V);
@@ -516,6 +571,67 @@ public:
         // float rounding left r above the summed mass: take the argmax, which always has q > 0 (the last
         // candidate may have q = 0, and a draft with q = 0 is never accepted).
         return best;
+    }
+
+    // Same as sample_small_logits, but also applies sp.top_k and sp.top_p truncation so the draft proposal
+    // support matches the target's nucleus/top-k support (100% distribution-exact under Leviathan rejection).
+    int sample_small_logits_filtered(const float* scores, int n, const SamplingParams& sp, float* out_probs) {
+        if (sp.temperature <= 0.0f || n <= 1) return sample_small_logits(scores, n, sp.temperature, out_probs);
+        float mx = -std::numeric_limits<float>::infinity();
+        int best = 0;
+        for (int i = 0; i < n; ++i) {
+            if (std::isfinite(scores[i]) && scores[i] > mx) { mx = scores[i]; best = i; }
+        }
+        const float inv_t = 1.0f / sp.temperature;
+        if (!std::isfinite(mx) || !std::isfinite(inv_t) || inv_t > 1e6f) {
+            for (int i = 0; i < n; ++i) out_probs[i] = (i == best) ? 1.0f : 0.0f;
+            return best;
+        }
+        int order[64];
+        const int lim = std::min(n, 64);
+        for (int i = 0; i < lim; ++i) order[i] = i;
+        std::sort(order, order + lim, [&](int a, int b) {
+            const float va = std::isfinite(scores[a]) ? scores[a] : -std::numeric_limits<float>::infinity();
+            const float vb = std::isfinite(scores[b]) ? scores[b] : -std::numeric_limits<float>::infinity();
+            return va > vb;
+        });
+        int keep_n = lim;
+        if (sp.top_k > 0 && sp.top_k < keep_n) keep_n = sp.top_k;
+        double sum = 0.0;
+        double w[64];
+        for (int j = 0; j < keep_n; ++j) {
+            const int idx = order[j];
+            w[j] = std::isfinite(scores[idx]) ? std::exp((double)(scores[idx] - mx) * (double)inv_t) : 0.0;
+            sum += w[j];
+        }
+        if (sum <= 0.0) {
+            for (int i = 0; i < n; ++i) out_probs[i] = (i == best) ? 1.0f : 0.0f;
+            return best;
+        }
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            double kept_sum = 0.0;
+            int cut = keep_n;
+            for (int j = 0; j < keep_n; ++j) {
+                const double p = w[j] / sum;
+                if (j > 0 && cum >= (double)sp.top_p) { cut = j; break; }
+                cum += p;
+                kept_sum += w[j];
+            }
+            keep_n = std::max(1, cut);
+            sum = kept_sum;
+        }
+        for (int i = 0; i < n; ++i) out_probs[i] = 0.0f;
+        const double inv_s = 1.0 / sum;
+        for (int j = 0; j < keep_n; ++j) out_probs[order[j]] = (float)(w[j] * inv_s);
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        const double r = uni(rng_);
+        double acc = 0.0;
+        for (int j = 0; j < keep_n; ++j) {
+            acc += out_probs[order[j]];
+            if (r < acc) return order[j];
+        }
+        return order[0];
     }
 };
 

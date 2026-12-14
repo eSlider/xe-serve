@@ -133,7 +133,7 @@ static bool rank_equal(const Q4RankSnapshot& a, const Q4RankSnapshot& b) {
 
 static bool entry_equal(const Q4PrefixEntry& a, const Q4PrefixEntry& b) {
     if (a.tokens != b.tokens || a.images != b.images ||
-        a.has_mtp != b.has_mtp || a.has_dflash != b.has_dflash ||
+        a.has_mtp != b.has_mtp || a.mtp_next_token != b.mtp_next_token || a.has_dflash != b.has_dflash ||
         a.gdn_state_dtype != b.gdn_state_dtype || a.split_len != b.split_len ||
         a.df_k_cache != b.df_k_cache || a.df_v_cache != b.df_v_cache ||
         a.ranks.size() != b.ranks.size()) {
@@ -299,6 +299,7 @@ static void test_round_trip_all_formats() {
                                     101u + static_cast<uint32_t>(i) * 37u);
         std::vector<int> followup = tokens;
         followup.push_back(424242);
+        if (c.mtp) orig->mtp_next_token = followup.back();
 
         std::string key;
         {
@@ -326,11 +327,42 @@ static void test_round_trip_all_formats() {
         {
             NvmePrefixStore reopened(cfg);
             CHECK(reopened.stats().entry_count == 1);
+            if (c.mtp) {
+                auto fork = followup;
+                fork.back() = 0;
+                CHECK(!reopened.find_and_load(fork, true, c.dflash, 256, orig->images, c.gdn, 0));
+                int pos = -1;
+                std::string reason;
+                CHECK(reopened.diagnose_miss(fork, true, c.dflash, 256, orig->images, c.gdn, -1, pos, reason));
+                CHECK(pos == (int)tokens.size() && reason == "tier3_mtp_lookahead_mismatch");
+                CHECK(!reopened.diagnose_miss(fork, false, c.dflash, 256, orig->images, c.gdn, -1, pos, reason));
+                NvmeLoadStatus status = NvmeLoadStatus::Ok;
+                CHECK(!reopened.load_entry_from_file(reopened.entry_path_for_key(key), c.gdn, &fork,
+                                                     orig->images, true, c.dflash, &status));
+                CHECK(status == NvmeLoadStatus::TokenMismatch);
+            }
             auto loaded = reopened.find_and_load(followup, c.mtp, c.dflash, 256, orig->images, c.gdn, 0);
             CHECK(loaded != nullptr);
             if (loaded) CHECK(entry_equal(*orig, *loaded));
             CHECK(reopened.stats().tier3_hits == 1);
             CHECK(reopened.stats().tier3_bytes_read > 0);
+
+            if (c.mtp) {
+                // Old XEP3 v1 entries have no lookahead. Their target state is
+                // usable, but they must never satisfy an MTP request.
+                auto legacy = std::make_shared<Q4PrefixEntry>(*orig);
+                legacy->mtp_next_token = -1;
+                const auto old_key = reopened.make_entry_key(*legacy);
+                CHECK(old_key != key);
+                CHECK(reopened.spill_sync(legacy));
+                int pos = -1;
+                std::string reason;
+                CHECK(reopened.diagnose_miss(followup, true, c.dflash, 256, orig->images, c.gdn, -1, pos, reason));
+                CHECK(pos == (int)tokens.size() && reason == "tier3_mtp_lookahead_missing");
+                const auto path = reopened.entry_path_for_key(old_key);
+                CHECK(!reopened.load_entry_from_file(path, c.gdn, &followup, orig->images, true, c.dflash));
+                CHECK(reopened.load_entry_from_file(path, c.gdn, &followup, orig->images, false, c.dflash));
+            }
         }
     }
 }

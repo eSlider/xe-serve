@@ -89,6 +89,8 @@ Important behavior:
 - Tool-choice prefill from `Tokenizer::chat_tool_choice_prefill` is pushed into the parser before generated tokens.
 - Structured `response_format` cannot combine with tools or stop strings; enforce the existing explicit error.
 
+Tool-call `arguments` keep the order the model generated the parameters in, end to end: `JsonVal::obj` is a sorted `std::map`, so the parser records the source order in `JsonVal::key_order` and every `arguments` hop (response parse in `parse_tool_call_body`, request parse in `parse_message_tool_calls`, Anthropic `tool_use` input, Responses `function_call` object arguments) serializes with `json_stringify_ordered`, while the Qwen4 render walks `key_order`. On the Qwen4/ChatML path do not use `json_stringify` or iterate `obj` for tool-call arguments (Gemma-4, `src/gemma_tool_format.hpp`, still sorts and is unchanged): the re-rendered prompt would stop matching the generated tokens, the Tier-1 strict prefix match would return 0 and the turn would fall back to a snapshot or a full recompute. `tests/test_tool_call_arg_order_cpu.cpp` covers the round trip on CPU and `tests/tool_call_order_live_check.py` checks it against a running server (turn 2 must be a `live` prefix-cache hit). The parser records the order only on demand (`JsonParser::Order::Arguments` for the three request handlers and for the Hermes `{"name":...,"arguments":{...}}` body in `parse_tool_call_body`, `All` for a string that holds one call's arguments), so use the matching mode wherever a new path parses tool-call arguments.
+
 Run `tests/test_tool_calling.py` for protocol/tool behavior and `tests/test_inspect_and_templates.cpp` when touching Gemma formatting.
 
 ## Anthropic Messages adapter
@@ -129,6 +131,25 @@ The adapter owns API translation only. Generation, sampling, tool parsing, and s
 
 The server builds `StructuredVocabulary` once per process/cache and rejects invalid schemas before generation. `XE_STRUCTURED_SPEC=1` opts into speculative structured decoding and **Agentic Turbo** (`step_forced_run` in `src/structured_speculative.hpp`): exact jump-forward over grammar-forced token runs (`|A| == 1`, non-EOS, outside reasoning, no logprobs) in `M <= 8` batches with exact RNG advancement (`Sampler::advance_forced_draws`, `1.013x` on a 320-token JSON-schema generation, `exact = True`). `XE_NO_STRUCTURED_SPEC=1` forces serial. Logprobs also force the serial structured path. Do not mix draft tokens with grammar states from a different position.
 
+### Hot-path serving invariants (structured output, tokenizer & sampler)
+
+Never re-introduce full-vocabulary `O(V)` CPU work, per-token string allocations, or full `V`-wide sorts on the decode/prefill hot path:
+
+- **Structured output (`src/structured_output.{hpp,cpp}`):**
+  - Never cache full-vocabulary `vector<uint8_t>` masks (`248 KB`/state × 32 slots); use compact `CachedMask` (`Sparse <= 4096` allowed token IDs, `FreeString` storing only the small `non_string_body_ids` delta, `Dense` fallback capped at `64` entries).
+  - Deduplicate `status == 2` (`documents_match`) evaluations per mask call via `trim_json_ws_right` + `doc_memo`, skip non-finite logits (`-inf`), and precompute `raw_tokens` / `reasoning_tail_by_id` once in `StructuredVocabulary`.
+  - While `StructuredOutput::is_thinking()` is true, use `thinking_topk_unblocked()` with the GPU `read_top64_and_mass` fast path so reasoning tokens do not trigger a `1–8 MB` full-vocab D2H + 248K CPU sampling pass per token unless a top-k candidate is blocked or carries a reasoning close tag.
+- **Tokenizer BPE (`src/tokenizer.{hpp,cpp}`, `src/http_server.cpp`):**
+  - Pre-resolve `MergeEntry{rank, merged_id}` at load time so the BPE loop never constructs `a + " " + b` strings or queries `vocab_` by string.
+  - Keep O(1) `ascii_char_id_[128]`, `byte_level_id_[256]`, and `byte_fallback_id_[256]` tables, zero-copy `std::string_view` pretokenizers (`pretokenize_qwen2` / `pretokenize_o200k`), direct byte-to-id `bpe_encode_bytelevel_piece`, and per-`encode()` `BpeWorkspace` piece memoization (`<= 16,384` pieces).
+  - For SentencePiece/Gemma `MetaspaceFirst`/`ReplaceSpace`, enable word splitting + caching only when `can_split_before_metaspace_` proves at load time that no merge can cross a `▁` boundary.
+  - Use `Tokenizer::encode_chat_with_prefix()` in `src/http_server.cpp` so system/breakpoint prefixes are never tokenized twice.
+- **Sampler & GPU logits D2H (`src/sampler.hpp`, `src/sampler_logprobs.hpp`, `src/main.cpp`):**
+  - When `!has_penalties() && !reports_logprobs()`, pass `suppressed_token_id` directly to `Sampler::build_dist()` without copying all `V` logits into `scratch_`.
+  - Use the exact monotonicity top-k min-heap in `Sampler::build_dist()` for `top_k <= 256` (`36.7×` faster than full `std::sort` on `V = 248,320`, `0.55 ms` vs `20.19 ms`): **invariant:** delay `std::make_heap` until the `(K+1)`-th survivor arrives, gate replacement on both `v > heap.front().logit` AND `ew > heap.front().ew` (avoiding FP32 `exp` rounding ties), and only sort `active_` when `heapified || top_p < 1.0f` so ascending token-ID draw order stays bit-identical (`tests/test_sampler_partial_sort_cpu.cpp`, 4,320/4,320 exact).
+  - Skip `std::exp(shifted)` when `shifted < -40.0` in `set_token_logprobs()`.
+  - In `Qwen4BatchScheduler` (`src/main.cpp`), use `read_top64_and_mass` for `M == 1` (guarded by `requires(EngineT& e, ...)`) and a single bulk `read_all_logits` for `M > 1` instead of `M` serialized per-row `d2h + sync()` calls.
+
 ## Zero-stall serving (`--prefill-layer-slice N`)
 
 `--prefill-layer-slice N` (`1..40`, env alias `XE_PREFILL_LAYER_SLICE=N`, `src/qwen4_layer_slice.hpp`) lets single-GPU Qwen4 prefill chunks yield at N-layer boundaries using a lazy inter-slice device stash so active decode slots interleave between slices (single-GPU Qwen4 only; incompatible with `--pp` and `--loop`). Measured with concurrent prefill + decode: slice `2` drops `p99 TBT` by **`9.25x`** (`118.5 -> 12.8 ms`, worst `280.5 -> 18.4 ms`) on 8K release-bench prefill and **`9.0x`** (`136.2 -> 15.2 ms`) on 10K prefill (`exact = True`).
@@ -147,6 +168,8 @@ The server builds `StructuredVocabulary` once per process/cache and rejects inva
 `miss_reason` distinguishes causes such as `disabled`, `budget_zero`, `empty`, `token_mismatch`, `mode_mismatch_mtp`, `mode_mismatch_dflash`, `split_mismatch`, `image_mismatch`, `prompt_shorter_than_cached`, `evicted_by_budget` and `capture_refused` (this prompt's own snapshot was evicted or declined; `miss_pos` is its length). Do not collapse distinct causes; cache-miss triage depends on them.
 
 `/metrics` is Prometheus-style text from `src/http_metrics.hpp`. `src/http_observability.hpp` adds cache-miss inspector state. Metrics must be bounded and allocation-conscious; no unbounded per-user label cardinality. Authentication applies to routes except health as implemented by the server configuration.
+
+Scheduler queue series (`src/queue_wait_stats.hpp`, batch scheduler only): `xe_serve_scheduler_pending`, `xe_serve_scheduler_starting`, `xe_serve_scheduler_free_slots` gauges, `xe_serve_scheduler_start_seconds_total`, `xe_serve_scheduler_admission_blocked_iterations_total{reason}` and the `xe_serve_scheduler_queue_seconds{reason}` histogram. `reason` is `no_slot` or `kv_pool_admit` for the blocked counter, plus `not_blocked` for the histogram (no admission stop while it was queued): a fixed set, so label cardinality stays bounded. The blocked counter counts loop iterations, not requests or seconds. `xe_serve_num_requests_waiting` spans from the end of request parsing to the end of slot setup, so it also includes the prefix-cache lookup (including a Tier-3 disk read) and the `starting` phase; `queue_seconds` includes the lookup but not `starting`. They are observation only: admission must never read them. `--log-requests` (off by default; needs serve mode with `--max-concurrent >= 2`) prints one `[req] key=value` line for every request that leaves the scheduler (`outcome=ok|cancelled|error|rejected`, `finish=stop|length|none`); keep it free of prompt text and client identifiers.
 
 For cross-release serving and latency verification, run `tools/xe_release_bench.py` (`run --profile standard --out before.json` / `after.json` + `compare`), which exercises real model-card sampling (`temp=1.0, top_p=0.95, top_k=20, seed=42`), concurrent HTTP serving, 8K prefill `p99 TBT` stall, prefix-cache return TTFT, and VRAM/context capacity (`tests/test_xe_release_bench.py`).
 

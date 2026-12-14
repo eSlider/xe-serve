@@ -282,7 +282,7 @@ public:
     static constexpr int kMaxK = Qwen4VerifyCost::kMaxM - 1;  // drafts per step (block_size - 1)
     static constexpr int kWarmupSteps = 3;
     static constexpr int kProbePeriod = 64;
-    static constexpr unsigned kCandidates = 0xAEu; // bit k: {1, 2, 3, 5, 7}
+    static constexpr unsigned kCandidates = 0xAAAEu; // bit k: {1, 2, 3, 5, 7, 9, 11, 13, 15}
 
     Qwen4AdaptiveK() {
         for (int d = 0; d < kMaxK; ++d) ema_acc_[d] = kAccPrior;

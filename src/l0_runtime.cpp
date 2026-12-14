@@ -315,6 +315,7 @@ bool L0Runtime::try_drain_for_teardown() noexcept {
     if (cmdlist_ && zeCommandListHostSynchronize(cmdlist_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (queue_ && zeCommandQueueSynchronize(queue_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (copy_cl_ && zeCommandListHostSynchronize(copy_cl_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
+    if (copy_queue_ && zeCommandQueueSynchronize(copy_queue_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (!drained) dma_fault_poisoned_ = true;
     return drained;
 }
@@ -327,6 +328,8 @@ L0Runtime::~L0Runtime() {
     // Destroy command lists & queues BEFORE kernels, modules, and device memory!
     for (auto ev : ts_events_) zeEventDestroy(ev);
     if (ts_pool_) zeEventPoolDestroy(ts_pool_);
+    for (auto rc : recorded_bcs_cls_) zeCommandListDestroy(rc);
+    if (copy_queue_) zeCommandQueueDestroy(copy_queue_);
     if (copy_cl_) zeCommandListDestroy(copy_cl_);
     for (auto ev : copy_events_) zeEventDestroy(ev);
     if (copy_pool_) zeEventPoolDestroy(copy_pool_);
@@ -786,8 +789,52 @@ bool L0Runtime::init_copy_engine(uint32_t n_events, bool all_devices) {
         }
         evs.push_back(ev);
     }
-    copy_cl_ = cl; copy_pool_ = pool; copy_events_ = std::move(evs); copy_pool_all_devices_ = all_devices;
+    copy_cl_ = cl; copy_ord_ = (uint32_t)copy_ord; copy_pool_ = pool; copy_events_ = std::move(evs); copy_pool_all_devices_ = all_devices;
+    ze_command_queue_desc_t rqd{}; rqd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    rqd.ordinal = copy_ord_; rqd.index = 0;
+    rqd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    rqd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    rqd.flags = 0;
+    ze_command_queue_handle_t cq = nullptr;
+    if (zeCommandQueueCreate(context_, device_, &rqd, &cq) == ZE_RESULT_SUCCESS) {
+        copy_queue_ = cq;
+    }
     return true;
+}
+
+ze_command_list_handle_t L0Runtime::begin_record_bcs() {
+    if (!has_bcs_replay()) throw std::runtime_error("begin_record_bcs without BCS replay queue");
+    ze_command_list_desc_t desc{}; desc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+    desc.commandQueueGroupOrdinal = copy_ord_;
+    desc.flags = ZE_COMMAND_LIST_FLAG_IN_ORDER;
+    ze_command_list_handle_t cl = nullptr;
+    ze_check(zeCommandListCreate(context_, device_, &desc, &cl), "zeCommandListCreate(bcs_record)");
+    recorded_bcs_cls_.push_back(cl);
+    return cl;
+}
+
+void L0Runtime::append_bcs_copy(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
+                                ze_event_handle_t signal, uint32_t wait_count, ze_event_handle_t* waits) {
+    if (bytes == 0) throw std::runtime_error("append_bcs_copy of zero bytes cannot signal its event");
+    ze_check(zeCommandListAppendMemoryCopy(cl, dst, src, bytes, signal, wait_count, waits), "append_bcs_copy");
+}
+
+void L0Runtime::end_record_bcs(ze_command_list_handle_t cl) {
+    ze_check(zeCommandListClose(cl), "zeCommandListClose(bcs)");
+}
+
+void L0Runtime::submit_recorded_bcs(ze_command_list_handle_t cl) {
+    const HostScope prof(HostPhase::Submit);
+    ze_check(zeCommandQueueExecuteCommandLists(copy_queue_, 1, &cl, nullptr), "zeCommandQueueExecuteCommandLists(bcs)");
+    bcs_replay_submitted_ = true;
+}
+
+void L0Runtime::destroy_recorded_bcs(ze_command_list_handle_t cl) {
+    if (!cl) return;
+    ze_check(zeCommandListDestroy(cl), "zeCommandListDestroy(bcs_recorded)");
+    for (auto it = recorded_bcs_cls_.begin(); it != recorded_bcs_cls_.end(); ++it) {
+        if (*it == cl) { recorded_bcs_cls_.erase(it); break; }
+    }
 }
 
 void L0Runtime::event_host_reset(ze_event_handle_t ev) {
@@ -852,6 +899,10 @@ void L0Runtime::ccs_barrier_signal(ze_event_handle_t ev) {
 void L0Runtime::sync_bcs() {
     const HostScope prof(HostPhase::Sync);
     if (copy_cl_) ze_check(zeCommandListHostSynchronize(copy_cl_, UINT64_MAX), "sync_bcs");
+    if (copy_queue_ && bcs_replay_submitted_) {
+        ze_check(zeCommandQueueSynchronize(copy_queue_, UINT64_MAX), "sync_bcs(queue)");
+        bcs_replay_submitted_ = false;
+    }
 }
 
 void L0Runtime::h2d(void* dst_dev, const void* src_host, size_t bytes) {
@@ -870,6 +921,27 @@ void L0Runtime::d2d(void* dst_dev, const void* src_dev, size_t bytes) {
     if (bytes == 0) return;
     drain_before_imm_append();
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_dev, src_dev, bytes, nullptr, 0, nullptr), "d2d");
+}
+
+void L0Runtime::d2d_2d(void* dst_dev, size_t dst_pitch_bytes, size_t dst_col_bytes,
+                       const void* src_dev, size_t src_pitch_bytes,
+                       size_t width_bytes, size_t height_rows) {
+    if (width_bytes == 0 || height_rows == 0) return;
+    drain_before_imm_append();
+    const ze_copy_region_t dst_reg{
+        static_cast<uint32_t>(dst_col_bytes), 0u, 0u,
+        static_cast<uint32_t>(width_bytes), static_cast<uint32_t>(height_rows), 0u
+    };
+    const ze_copy_region_t src_reg{
+        0u, 0u, 0u,
+        static_cast<uint32_t>(width_bytes), static_cast<uint32_t>(height_rows), 0u
+    };
+    ze_check(zeCommandListAppendMemoryCopyRegion(
+        active_cl_, dst_dev, &dst_reg,
+        static_cast<uint32_t>(dst_pitch_bytes), 0u,
+        src_dev, &src_reg,
+        static_cast<uint32_t>(src_pitch_bytes), 0u,
+        nullptr, 0, nullptr), "d2d_2d");
 }
 
 void L0Runtime::memset_zero(void* dst_dev, size_t bytes) {
@@ -1092,14 +1164,22 @@ bool L0Runtime::vmem_map_next_unlocked(VmemRange& r) {
         pd.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
         pd.size = vmem_chunk_bytes_;
         ze_physical_mem_handle_t pm = nullptr;
-        if (zePhysicalMemCreate(context_, device_, &pd, &pm) != ZE_RESULT_SUCCESS || !pm) return false;
+        const ze_result_t res = zePhysicalMemCreate(context_, device_, &pd, &pm);
+        if (res != ZE_RESULT_SUCCESS || !pm) {
+            last_vmem_op_ = "zePhysicalMemCreate";
+            last_vmem_result_ = res;
+            return false;
+        }
         phys_id = static_cast<int>(vmem_phys_.size());
         vmem_phys_.push_back(pm);
         alloc_device_bytes_ += vmem_chunk_bytes_;
     }
     void* chunk_va = static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_;
-    if (zeVirtualMemMap(context_, chunk_va, vmem_chunk_bytes_, vmem_phys_[static_cast<size_t>(phys_id)], 0,
-                        ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE) != ZE_RESULT_SUCCESS) {
+    const ze_result_t map_res = zeVirtualMemMap(context_, chunk_va, vmem_chunk_bytes_, vmem_phys_[static_cast<size_t>(phys_id)], 0,
+                                                ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+    if (map_res != ZE_RESULT_SUCCESS) {
+        last_vmem_op_ = "zeVirtualMemMap";
+        last_vmem_result_ = map_res;
         vmem_free_chunks_.push_back(phys_id);
         return false;
     }
@@ -1111,6 +1191,8 @@ bool L0Runtime::vmem_map_next_unlocked(VmemRange& r) {
 bool L0Runtime::vmem_ensure_mapped_all(std::span<const VmemGrow> grows) {
     std::lock_guard<std::mutex> lk(vmem_mu_);
     if (!vmem_ready_) return false;
+    last_vmem_op_.clear();
+    last_vmem_result_ = ZE_RESULT_SUCCESS;
     size_t need = 0;
     for (const VmemGrow& g : grows) {
         if (g.range_id < 0 || static_cast<size_t>(g.range_id) >= vmem_ranges_.size()) return false;

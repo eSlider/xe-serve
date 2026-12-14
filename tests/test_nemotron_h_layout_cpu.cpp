@@ -11,6 +11,7 @@
 // SafetensorsStore (mmap, header bytes only; byte ranges and duplicates are checked there), the index weight_map is
 // compared with the shard contents, and every expected tensor must exist with the expected dtype and shape.
 // No tensor data is read. What a failure means: the engine would load a checkpoint whose tensors it misreads.
+#include "../src/nemotron_h_exl3.hpp"
 #include "../src/nemotron_h_layout.hpp"
 #include "../src/safetensors.hpp"
 
@@ -515,8 +516,9 @@ static void dry_run(const std::string& dir) {
     std::ifstream in(dir + "/config.json");
     CHECK((bool)in, "cannot open %s/config.json", dir.c_str());
     if (!in) return;
-    const NemotronHConfig c =
+    NemotronHConfig c =
         parse_nemotron_h_config(JsonParser::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>())));
+    if (c.quant == NemotronHQuant::Exl3Mul1) nemotron_h_attach_exl3(c, Exl3Config::load_dir(dir));  // per-linear bitrates
 
     SafetensorsStore st;
     st.open_dir(dir);

@@ -193,9 +193,9 @@ def check_decode128_spill_coverage():
 
 def check_cpp_warnings():
     r = subprocess.run(
-        ["bash", "-c", f"cd {ROOT} && g++ -std=c++20 -O2 -Wall -Wextra -Wuninitialized -Wno-unused-parameter -Isrc -fsyntax-only src/*.cpp 2>&1"],
-        capture_output=True,
-        text=True,
+        [os.environ.get("CXX") or "g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Wuninitialized",
+         "-Wno-unused-parameter", "-Isrc", "-fsyntax-only", *sorted(glob.glob(f"{ROOT}/src/*.cpp"))],
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     bad = [l for l in r.stdout.splitlines() if "warning:" in l or "error:" in l]
     if r.returncode != 0 or bad:
@@ -310,12 +310,14 @@ def check_docker_and_release_parity():
     ver_txt = open(ver_hpp).read()
 
     # 1. Keep version pins aligned across src/version.hpp, CMakeLists.txt, and install.sh.
+    #    CMake project(VERSION ...) accepts numeric MAJOR.MINOR.PATCH only, so pre-release suffixes
+    #    (e.g. 0.15.0-rc.1) must match verbatim between version.hpp and install.sh and share CMake's core tuple.
     m_hpp = re.search(r'#define\s+XE_SERVE_VERSION\s+"([^"]+)"', ver_txt)
     m_cm = re.search(r"project\s*\(\s*xe_serve\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", cmake_txt)
     m_in = re.search(r'^XE_SERVE_VERSION="v?([^"]+)"', inst_txt, re.M)
     if not (m_hpp and m_cm and m_in):
         raise AssertionError("Could not parse version strings in src/version.hpp, CMakeLists.txt, or install.sh")
-    if not (m_hpp.group(1) == m_cm.group(1) == m_in.group(1)):
+    if not (m_hpp.group(1) == m_in.group(1) and m_hpp.group(1).split("-", 1)[0] == m_cm.group(1)):
         raise AssertionError(
             f"Version mismatch: version.hpp={m_hpp.group(1)}, CMakeLists.txt={m_cm.group(1)}, install.sh={m_in.group(1)}"
         )
@@ -477,7 +479,7 @@ def check_xe_core_contract():
     with tempfile.TemporaryDirectory(prefix="xe_core_gate_") as tmp:
         exe = os.path.join(tmp, "test_xe_core_cpu")
         r = subprocess.run(
-            ["g++", "-std=c++20", "-O0", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}/src",
+            [os.environ.get("CXX") or "g++", "-std=c++20", "-O0", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}/src",
              f"{ROOT}/tests/test_xe_core_cpu.cpp", "-o", exe],
             capture_output=True, text=True,
         )
@@ -571,6 +573,7 @@ def check_release_claim_and_sha_hygiene():
     """Gate B+C: SHA parity across active release docs, no greedy headline tok/s, VRAM-cap provenance, bench version compare."""
     ver_src = open(f"{ROOT}/src/version.hpp").read()
     ver = re.search(r'XE_SERVE_VERSION\s+"([^"]+)"', ver_src).group(1)
+    ver_core = ver.split("-", 1)[0]
     inst_src = open(f"{ROOT}/install.sh").read()
     sha_m = re.search(r'KERNELS_SHA256="([0-9a-f]{64})"', inst_src)
     assert sha_m, "install.sh missing KERNELS_SHA256"
@@ -580,9 +583,10 @@ def check_release_claim_and_sha_hygiene():
     # 1. Check kernel-pack SHA consistency in README, upgrade guide, and top CHANGELOG section
     changelog = open(f"{ROOT}/CHANGELOG.md").read()
     top_cl = changelog.split("\n## [")[1] if "\n## [" in changelog else changelog
+    upgrade_doc = f"docs/AGENT-UPGRADE-v{ver_core}.md"
     sha_targets = [
         ("README.md", open(f"{ROOT}/README.md").read()),
-        (f"docs/AGENT-UPGRADE-v{ver}.md", open(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md").read() if os.path.exists(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md") else ""),
+        (upgrade_doc, open(f"{ROOT}/{upgrade_doc}").read() if os.path.exists(f"{ROOT}/{upgrade_doc}") else ""),
         ("docs/HARDWARE-SETUP-GUIDE.md", open(f"{ROOT}/docs/HARDWARE-SETUP-GUIDE.md").read() if os.path.exists(f"{ROOT}/docs/HARDWARE-SETUP-GUIDE.md") else ""),
         ("CHANGELOG.md (top release)", top_cl),
     ]
@@ -597,7 +601,7 @@ def check_release_claim_and_sha_hygiene():
     for label, text in [
         ("README.md", open(f"{ROOT}/README.md").read()),
         ("AGENTS.md", open(f"{ROOT}/AGENTS.md").read()),
-        (f"docs/AGENT-UPGRADE-v{ver}.md", open(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md").read() if os.path.exists(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md") else ""),
+        (upgrade_doc, open(f"{ROOT}/{upgrade_doc}").read() if os.path.exists(f"{ROOT}/{upgrade_doc}") else ""),
         ("CHANGELOG.md (top release)", top_cl),
     ]:
         for ln, line in enumerate(text.splitlines(), 1):
@@ -620,8 +624,8 @@ def check_release_claim_and_sha_hygiene():
         ("AGENTS.md", open(f"{ROOT}/AGENTS.md").read()),
         ("CHANGELOG.md (top release)", top_cl),
     ]
-    if os.path.exists(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md"):
-        hygiene_targets.append((f"docs/AGENT-UPGRADE-v{ver}.md", open(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md").read()))
+    if os.path.exists(f"{ROOT}/{upgrade_doc}"):
+        hygiene_targets.append((upgrade_doc, open(f"{ROOT}/{upgrade_doc}").read()))
     for label, text in hygiene_targets:
         for ln, line in enumerate(text.splitlines(), 1):
             if "tok/s" in line and re.search(r'\b(greedy|--greedy|temp\s*=\s*0)\b', line, re.IGNORECASE):
@@ -715,6 +719,30 @@ def check_readme_hygiene():
     print(f"[PASS] README.md, translations, CASCADIA.md & issue-template onboarding gate (README {len(lines)}/200 lines)")
 
 
+def check_igc_dot_acc_sat_bug():
+    """Block Intel IGC's miscompiled dot_acc_sat(..., (uchar4)(a, b, c, d), ...) pattern with non-uniform constants.
+
+    On Intel Battlemage IGC, dot_acc_sat(val, (uchar4)(1, 1, 0, 0), acc) silently miscompiles byte-lane
+    selection. Uniform constants like (uchar4)(1, 1, 1, 1) are safe; mixed constants must never appear
+    in kernels/*.cl.
+    """
+    pat = re.compile(
+        r"dot_acc_sat\s*\([^;]*?\(\s*u?char4\s*\)\s*\(\s*([^,)]+)\s*,\s*([^,)]+)\s*,\s*([^,)]+)\s*,\s*([^,)]+)\s*\)",
+        re.S,
+    )
+    bad = []
+    for cl_path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
+        txt = open(cl_path).read()
+        for m in pat.finditer(txt):
+            comps = [c.strip() for c in m.groups()]
+            if len(set(comps)) > 1:
+                line_no = txt.count("\n", 0, m.start()) + 1
+                bad.append(f"{os.path.relpath(cl_path, ROOT)}:{line_no}: non-uniform uchar4 constant ({', '.join(comps)}) in dot_acc_sat")
+    if bad:
+        raise AssertionError("IGC dot_acc_sat miscompile hazard detected:\n  " + "\n  ".join(bad))
+    print("[PASS] IGC dot_acc_sat non-uniform uchar4 hazard gate")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
@@ -730,4 +758,5 @@ if __name__ == "__main__":
     check_doc_cli_flags_and_env()
     check_release_claim_and_sha_hygiene()
     check_readme_hygiene()
+    check_igc_dot_acc_sat_bug()
     print("ALL STATIC STABILITY GATES PASSED!")

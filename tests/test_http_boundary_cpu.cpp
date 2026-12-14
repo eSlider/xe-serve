@@ -12,6 +12,7 @@
 //   /tmp/t_hb
 #include "../src/http_server.hpp"
 #include "../src/json_mini.hpp"
+#include "../src/sampler.hpp"
 #include "http_test_client.hpp"
 
 #include <signal.h>
@@ -496,6 +497,19 @@ void test_sampling_ranges(int port) {
     for (const char* ok : {"0", "0.95", "1"}) {
         const auto resp = request(port, "/v1/responses", std::string(R"({"input":"a","top_p":)") + ok + "}");
         check(status_of(resp) == "HTTP/1.1 200 OK", std::string("top_p ") + ok + " is accepted", resp);
+    }
+    // The highest probability is below 1%. Rounding top_p=0 up to 0.01 admits a second token.
+    for (int k : {0, 150}) {
+        const auto resp = request(port, "/v1/completions",
+            R"({"prompt":"a","temperature":1,"top_p":0,"seed":42,"top_k":)" + std::to_string(k) + "}");
+        check(status_of(resp) == "HTTP/1.1 200 OK", "top_p=0 with a wide nucleus is accepted", resp);
+        const auto sp = g_backend.last.sampling;
+        check(sp.top_p == 0.0f && sp.top_k == k, "zero top_p preserves explicit top_k");
+        xe2::Sampler sampler(sp, {});
+        float logits[200] = {};
+        logits[42] = 0.05f;
+        for (int draw = 0; draw < 32; ++draw)
+            check(sampler.sample_one(logits, 200, sp) == 42, "top_p=0 only draws the maximum");
     }
     check(status_of(request(port, "/v1/responses", R"({"input":"a","temperature":2})")) == "HTTP/1.1 200 OK",
           "Responses: temperature 2 is accepted");

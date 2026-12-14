@@ -423,27 +423,52 @@ int JsonGrammar::compile(const JsonVal& spec) {
     return result;
 }
 
+std::string_view trim_json_ws_right(std::string_view sv) {
+    while (!sv.empty()) {
+        const char c = sv.back();
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') sv.remove_suffix(1);
+        else break;
+    }
+    return sv;
+}
+
 class StructuredVocabulary {
 public:
     struct Node { int edge = -1; std::vector<int> tokens; };
     struct Edge { unsigned char byte; int next; int sibling; };
     std::vector<Node> nodes{1};
     std::vector<Edge> edges;
+    std::vector<std::string> raw_tokens;
     std::vector<uint8_t> string_body_mask;
+    std::vector<int> non_string_body_ids;
     std::vector<std::pair<int, std::string>> closing_strings;
     std::vector<std::pair<int, std::string>> reasoning_tails;
+    std::unordered_map<int, std::string_view> reasoning_tail_by_id;
 
-    explicit StructuredVocabulary(const Tokenizer& tok) : string_body_mask(tok.vocab_size()) {
+    explicit StructuredVocabulary(const Tokenizer& tok)
+        : raw_tokens(tok.vocab_size()), string_body_mask(tok.vocab_size()) {
+        non_string_body_ids.reserve(tok.vocab_size() / 4);
         for (int i = 0; i < (int)tok.vocab_size(); ++i) {
-            if (tok.is_special_token(i)) continue;
+            if (tok.is_special_token(i)) {
+                non_string_body_ids.push_back(i);
+                continue;
+            }
             const auto bytes = tok.decode_token_raw(i, true);
-            if (bytes.empty()) continue;
+            if (bytes.empty()) {
+                non_string_body_ids.push_back(i);
+                continue;
+            }
+            raw_tokens[i] = bytes;
             // All supported reasoning end tags close with '>'. Only tokens with
             // bytes after that character can include an invalid JSON suffix.
             if (bytes.find('>') < bytes.size() - 1) reasoning_tails.emplace_back(i, bytes);
             const int end_of_string = string_token_end(bytes);
-            if (end_of_string == 0) string_body_mask[i] = 1;
-            else if (end_of_string > 0) closing_strings.emplace_back(i, bytes.substr(end_of_string));
+            if (end_of_string == 0) {
+                string_body_mask[i] = 1;
+            } else {
+                non_string_body_ids.push_back(i);
+                if (end_of_string > 0) closing_strings.emplace_back(i, bytes.substr(end_of_string));
+            }
             int n = 0;
             for (const unsigned char byte : bytes) {
                 int e = nodes[n].edge;
@@ -458,6 +483,10 @@ public:
             }
             nodes[n].tokens.push_back(i);
         }
+        reasoning_tail_by_id.reserve(reasoning_tails.size() * 2 + 1);
+        for (const auto& [id, bytes] : reasoning_tails) {
+            reasoning_tail_by_id.emplace(id, std::string_view(bytes));
+        }
     }
 };
 
@@ -467,6 +496,18 @@ struct StructuredOutput::State {
         std::array<int, 256> transitions;
         explicit DfaState(Stacks s) : stacks(std::move(s)) { transitions.fill(-1); }
     };
+    struct CachedMask {
+        enum class Kind : uint8_t { Sparse, FreeString, Dense };
+        Kind kind = Kind::Sparse;
+        // Sparse: all allowed (token, status). FreeString: allowed closing_strings (token, status).
+        std::vector<std::pair<int, uint8_t>> entries;
+        // Dense: full vocabulary status mask (only for non-free-string states with >kSparseLimit allowed).
+        std::vector<uint8_t> dense;
+    };
+    static constexpr size_t kSparseLimit = 4096;
+    static constexpr size_t kMaxCompactMasks = 4096;
+    static constexpr size_t kMaxDenseMasks = 64;
+
     std::shared_ptr<const JsonGrammar> owner;
     const JsonGrammar& grammar;
     const Tokenizer& tok;
@@ -479,7 +520,8 @@ struct StructuredOutput::State {
     int current;
     std::map<Stacks, int> state_ids;
     std::vector<DfaState> dfa;
-    std::map<int, std::vector<uint8_t>> mask_cache;
+    std::unordered_map<int, CachedMask> mask_cache;
+    size_t dense_mask_count = 0;
 
     State(std::shared_ptr<const JsonGrammar> g, const Tokenizer& t, std::shared_ptr<const StructuredVocabulary> v,
           bool think, std::string_view end, int start)
@@ -560,37 +602,74 @@ struct StructuredOutput::State {
     }
 
     // Only the syntax-derived mask is cached. Schema equality and oneOf checks use the current text.
-    const std::vector<uint8_t>& candidates() {
+    const CachedMask& candidates() {
         if (const auto found = mask_cache.find(current); found != mask_cache.end()) return found->second;
-        if (mask_cache.size() >= 32) mask_cache.clear();
-        auto& allowed = mask_cache[current];
-        const auto mark = [&](int s) {
-            return !grammar.object_only && accepting(s) && dfa[s].stacks.size() == 1 ? 2 : 1;
+        if (mask_cache.size() >= kMaxCompactMasks) {
+            mask_cache.clear();
+            dense_mask_count = 0;
+        }
+        CachedMask entry;
+        const auto mark = [&](int s) -> uint8_t {
+            return (!grammar.object_only && accepting(s) && dfa[s].stacks.size() == 1) ? 2 : 1;
         };
         if (free_string()) {
-            allowed = vocabulary->string_body_mask;
+            entry.kind = CachedMask::Kind::FreeString;
             const int closing = transit(current, '"');
+            entry.entries.reserve(vocabulary->closing_strings.size());
             for (const auto& [token, tail] : vocabulary->closing_strings) {
                 const int next = consume(closing, tail);
-                if (next >= 0) allowed[token] = mark(next);
+                if (next >= 0) entry.entries.emplace_back(token, mark(next));
             }
-            return allowed;
+            return mask_cache.emplace(current, std::move(entry)).first->second;
         }
-        allowed.assign(vocabulary->string_body_mask.size(), 0);
-        std::vector<std::pair<int, int>> pending{{0, current}};
-        while (!pending.empty()) {
-            const auto [n, s] = pending.back();
-            pending.pop_back();
+        std::vector<std::pair<int, uint8_t>> sparse;
+        sparse.reserve(256);
+        std::vector<uint8_t> dense;
+        bool is_dense = false;
+        std::vector<std::pair<int, int>> pending_walk{{0, current}};
+        while (!pending_walk.empty()) {
+            const auto [n, s] = pending_walk.back();
+            pending_walk.pop_back();
             const auto& node = vocabulary->nodes[n];
-            const uint8_t status = (uint8_t)mark(s);
-            for (int token : node.tokens) allowed[token] = status;
+            const uint8_t status = mark(s);
+            for (int token : node.tokens) {
+                if (!is_dense) {
+                    if (sparse.size() < kSparseLimit) {
+                        sparse.emplace_back(token, status);
+                    } else {
+                        dense.assign(vocabulary->string_body_mask.size(), 0);
+                        for (const auto& [t, st] : sparse) dense[t] = st;
+                        sparse.clear();
+                        sparse.shrink_to_fit();
+                        dense[token] = status;
+                        is_dense = true;
+                    }
+                } else {
+                    dense[token] = status;
+                }
+            }
             for (int e = node.edge; e >= 0; e = vocabulary->edges[e].sibling) {
                 const auto& edge = vocabulary->edges[e];
                 const int next = transit(s, edge.byte);
-                if (!dfa[next].stacks.empty()) pending.emplace_back(edge.next, next);
+                if (!dfa[next].stacks.empty()) pending_walk.emplace_back(edge.next, next);
             }
         }
-        return allowed;
+        if (is_dense) {
+            if (dense_mask_count >= kMaxDenseMasks) {
+                for (auto it = mask_cache.begin(); it != mask_cache.end();) {
+                    if (it->second.kind == CachedMask::Kind::Dense) it = mask_cache.erase(it);
+                    else ++it;
+                }
+                dense_mask_count = 0;
+            }
+            entry.kind = CachedMask::Kind::Dense;
+            entry.dense = std::move(dense);
+            ++dense_mask_count;
+        } else {
+            entry.kind = CachedMask::Kind::Sparse;
+            entry.entries = std::move(sparse);
+        }
+        return mask_cache.emplace(current, std::move(entry)).first->second;
     }
 
     // Jump-forward reads the candidate set of a DFA state through this summary, so a state seen before answers
@@ -608,19 +687,51 @@ struct StructuredOutput::State {
 
     const ForcedSummary& forced_summary() {
         if (const auto found = forced_summaries.find(current); found != forced_summaries.end()) return found->second;
-        const auto& ids = candidates();
+        const auto& cm = candidates();
         ForcedSummary summary;
         size_t total = 0;
-        for (int i = 0; i < (int)ids.size(); ++i) {
-            if (!ids[i]) continue;
-            summary.plain += ids[i] == 1;
-            if (++total <= kForcedTopK) summary.few.emplace_back(i, ids[i]);
+        if (cm.kind == CachedMask::Kind::Sparse) {
+            for (const auto& [tok_id, st] : cm.entries) {
+                summary.plain += (st == 1);
+                if (++total <= kForcedTopK) summary.few.emplace_back(tok_id, st);
+            }
+        } else if (cm.kind == CachedMask::Kind::FreeString) {
+            const int body_plain = (int)vocabulary->string_body_mask.size() - (int)vocabulary->non_string_body_ids.size();
+            summary.plain = body_plain;
+            total = (size_t)body_plain;
+            for (const auto& [tok_id, st] : cm.entries) {
+                summary.plain += (st == 1);
+                ++total;
+            }
+            if (total <= kForcedTopK) {
+                for (int i = 0; i < (int)vocabulary->string_body_mask.size(); ++i)
+                    if (vocabulary->string_body_mask[i]) summary.few.emplace_back(i, uint8_t{1});
+                for (const auto& [tok_id, st] : cm.entries) summary.few.emplace_back(tok_id, st);
+            }
+        } else {
+            for (int i = 0; i < (int)cm.dense.size(); ++i) {
+                if (!cm.dense[i]) continue;
+                summary.plain += cm.dense[i] == 1;
+                if (++total <= kForcedTopK) summary.few.emplace_back(i, cm.dense[i]);
+            }
         }
         if (total > kForcedTopK) {
             summary.wide = true;
             summary.few = {};
         }
         return forced_summaries.emplace(current, std::move(summary)).first->second;
+    }
+
+    bool status2_matches(int token, std::unordered_map<std::string_view, bool>& memo) const {
+        const std::string_view trimmed = trim_json_ws_right(vocabulary->raw_tokens[token]);
+        if (const auto it = memo.find(trimmed); it != memo.end()) return it->second;
+        std::string full;
+        full.reserve(text.size() + trimmed.size());
+        full.append(text);
+        full.append(trimmed);
+        const bool ok = grammar.documents_match(full);
+        memo.emplace(trimmed, ok);
+        return ok;
     }
 
     // The single token mask() leaves finite in this state when it is not EOS, else -1. Mirrors mask() line by
@@ -632,9 +743,10 @@ struct StructuredOutput::State {
         if (done && (dfa[current].stacks.size() == 1 || std::ranges::any_of(eos, [](int id) { return id >= 0; })))
             return -1;
         int found = -1, count = 0;
+        std::unordered_map<std::string_view, bool> doc_memo;
         const auto visit = [&](int token, uint8_t status) {
             if (eos.contains(token)) return true;
-            if (status == 2 && !grammar.documents_match(text + tok.decode_token_raw(token, true))) return true;
+            if (status == 2 && !status2_matches(token, doc_memo)) return true;
             found = token;
             return ++count < 2;
         };
@@ -645,9 +757,19 @@ struct StructuredOutput::State {
         } else {
             // Each EOS id removes at most one status-1 candidate.
             if (summary.plain - (int)eos.size() >= 2) return -1;
-            const auto& ids = candidates();
-            for (int i = 0; i < (int)ids.size(); ++i)
-                if (ids[i] && !visit(i, ids[i])) return -1;
+            const auto& cm = candidates();
+            if (cm.kind == CachedMask::Kind::Sparse) {
+                for (const auto& [token, status] : cm.entries)
+                    if (!visit(token, status)) return -1;
+            } else if (cm.kind == CachedMask::Kind::FreeString) {
+                for (int i = 0; i < (int)vocabulary->string_body_mask.size(); ++i)
+                    if (vocabulary->string_body_mask[i] && !visit(i, 1)) return -1;
+                for (const auto& [token, status] : cm.entries)
+                    if (!visit(token, status)) return -1;
+            } else {
+                for (int i = 0; i < (int)cm.dense.size(); ++i)
+                    if (cm.dense[i] && !visit(i, cm.dense[i])) return -1;
+            }
         }
         return count == 1 ? found : -1;
     }
@@ -703,6 +825,33 @@ bool StructuredOutput::complete() const {
     return !s.thinking && s.accepting(s.current) && s.grammar.documents_match(s.text);
 }
 
+bool StructuredOutput::is_thinking() const {
+    return state_->thinking;
+}
+
+bool StructuredOutput::thinking_topk_unblocked(const float* vals, const int* ids, int k, const std::set<int>& eos) {
+    auto& s = *state_;
+    if (!s.thinking || k <= 0) return false;
+    std::string joined;
+    for (int j = 0; j < k; ++j) {
+        if (!std::isfinite(vals[j])) return false;
+        const int id = ids[j];
+        if (eos.contains(id)) return false;
+        const auto it = s.vocabulary->reasoning_tail_by_id.find(id);
+        if (it == s.vocabulary->reasoning_tail_by_id.end()) continue;
+        std::string_view span = it->second;
+        if (!s.pending.empty()) {
+            joined = s.pending;
+            joined += it->second;
+            span = joined;
+        }
+        const auto end = span.find(s.delimiter);
+        if (end != std::string_view::npos && !prefix_is_valid(span.substr(end + s.delimiter.size())))
+            return false;
+    }
+    return true;
+}
+
 bool StructuredOutput::prefix_is_valid(std::string_view bytes) {
     auto& s = *state_;
     const int next = s.consume(s.current, bytes);
@@ -737,20 +886,71 @@ void StructuredOutput::mask(float* logits, int size, const std::set<int>& eos) {
     }
     const bool done = complete();
     const bool terminal = s.accepting(s.current) && s.dfa[s.current].stacks.size() == 1;
-    const auto* ids = terminal && done ? nullptr : &s.candidates();
+    const auto* cm = terminal && done ? nullptr : &s.candidates();
     // EOS probabilities come from the target model and are masked until the document is complete.
     std::vector<std::pair<int, float>> end_logits;
     if (done) {
         for (int i : eos) if (i >= 0 && i < size) end_logits.emplace_back(i, logits[i]);
     }
-    if (!ids) std::fill(logits, logits + size, blocked);
-    else {
-        const int known = std::min(size, (int)ids->size());
+    bool any_valid = false;
+    const int vocab_n = (int)s.vocabulary->string_body_mask.size();
+    const int known = std::min(size, vocab_n);
+    if (!cm) {
+        std::fill(logits, logits + size, blocked);
+    } else if (cm->kind == State::CachedMask::Kind::Sparse) {
+        std::vector<std::pair<int, float>> kept;
+        kept.reserve(cm->entries.size() + 1);
+        std::unordered_map<std::string_view, bool> doc_memo;
+        for (const auto& [i, status] : cm->entries) {
+            if (i >= known || !std::isfinite(logits[i])) continue;
+            if (i != s.thinking_start && status == 2 && !s.status2_matches(i, doc_memo)) continue;
+            kept.emplace_back(i, logits[i]);
+        }
+        if (s.thinking_start >= 0 && s.thinking_start < known && std::isfinite(logits[s.thinking_start])) {
+            kept.emplace_back(s.thinking_start, logits[s.thinking_start]);
+        }
+        std::fill(logits, logits + size, blocked);
+        for (const auto& [i, val] : kept) logits[i] = val;
+        if (!done) for (int i : eos) if (i >= 0 && i < size) logits[i] = blocked;
+        for (const auto& [i, logit] : end_logits) logits[i] = logit;
+        for (const auto& [i, _] : kept) {
+            if (std::isfinite(logits[i])) { any_valid = true; break; }
+        }
+        if (!any_valid) {
+            for (const auto& [i, _] : end_logits) {
+                if (std::isfinite(logits[i])) { any_valid = true; break; }
+            }
+        }
+        if (!any_valid) throw std::runtime_error("no valid token can continue the structured response");
+        return;
+    } else if (cm->kind == State::CachedMask::Kind::FreeString) {
+        const float ts_logit = (s.thinking_start >= 0 && s.thinking_start < known)
+                                   ? logits[s.thinking_start]
+                                   : blocked;
+        std::vector<std::pair<int, float>> kept_closing;
+        kept_closing.reserve(cm->entries.size());
+        std::unordered_map<std::string_view, bool> doc_memo;
+        for (const auto& [i, status] : cm->entries) {
+            if (i >= known || !std::isfinite(logits[i])) continue;
+            if (i != s.thinking_start && status == 2 && !s.status2_matches(i, doc_memo)) continue;
+            kept_closing.emplace_back(i, logits[i]);
+        }
+        for (int i : s.vocabulary->non_string_body_ids) {
+            if (i < known) logits[i] = blocked;
+        }
+        std::fill(logits + known, logits + size, blocked);
+        for (const auto& [i, val] : kept_closing) logits[i] = val;
+        if (s.thinking_start >= 0 && s.thinking_start < known) logits[s.thinking_start] = ts_logit;
+    } else {
+        std::unordered_map<std::string_view, bool> doc_memo;
         for (int i = 0; i < known; ++i) {
             if (i == s.thinking_start) continue;
-            const uint8_t status = (*ids)[i];
-            if (status == 0 ||
-                (status == 2 && !s.grammar.documents_match(s.text + s.tok.decode_token_raw(i, true)))) logits[i] = blocked;
+            const uint8_t status = cm->dense[i];
+            if (status == 0) {
+                logits[i] = blocked;
+            } else if (status == 2 && std::isfinite(logits[i]) && !s.status2_matches(i, doc_memo)) {
+                logits[i] = blocked;
+            }
         }
         std::fill(logits + known, logits + size, blocked);
     }

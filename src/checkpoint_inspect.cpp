@@ -5,6 +5,7 @@
 
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
+#include "qwen4_exl3.hpp"
 #include "qwen4_ngram.hpp"
 #include "safetensors.hpp"
 
@@ -105,12 +106,40 @@ std::map<std::string, Group> tensor_groups(const SafetensorsStore& store) {
         }
     }
     for (const auto& [name, t] : store.tensors()) {
+        if (components.contains(name) || !name.ends_with(".trellis")) continue;
+        const auto prefix = name.substr(0, name.size() - 8);
+        double count = 0.0;
+        if (t.shape.size() == 3) {
+            count = (double)t.shape[0] * 16.0 * (double)t.shape[1] * 16.0;
+        } else if (t.shape.size() == 2 && store.has(prefix + ".signs")) {
+            count = (double)t.shape[0] * elements(store.get(prefix + ".signs"));
+        } else {
+            continue;
+        }
+        if (count < 1.0) continue;
+        Group& g = groups["EXL3"];
+        add(g, t.nbytes, count);
+        components.insert(name);
+        for (const auto* suffix : {".suh", ".svh", ".mul1", ".mcg", ".3inst", ".signs"}) {
+            const auto part = prefix + suffix;
+            if (store.has(part)) {
+                add(g, store.get(part).nbytes, 0, 0);
+                components.insert(part);
+            }
+        }
+    }
+    for (const auto& [name, t] : store.tensors()) {
         if (!components.contains(name)) add(groups[plain_dtype(t)], t.nbytes, elements(t));
     }
     return groups;
 }
 
 size_t verify_manifest(const fs::path& manifest_path, const SafetensorsStore& store) {
+    if (!fs::exists(manifest_path)) {
+        throw std::runtime_error(
+            "Cannot verify SHA-256: missing " + manifest_path.string() +
+            " (upstream EXL3 checkpoints do not ship a XeBit tensor_sha256_manifest.json)");
+    }
     const auto doc = read_json(manifest_path);
     const auto& entries = field(doc, "tensors");
     if (entries.type != JsonVal::Object || entries.obj.size() != store.num_tensors() ||
@@ -139,8 +168,16 @@ Vram estimate(const JsonVal& text, bool qwen4, double weights, unsigned context)
     const double head_dim = size_field(text, "head_dim", heads ? size_field(text, "hidden_size") / heads : 0);
     const double kv_heads = size_field(text, "num_key_value_heads", heads);
     if (!layers || !head_dim || !kv_heads) return {context, 0, 0};
-    const double attn_layers = qwen4 ? std::floor(layers / std::max(1.0, size_field(text, "full_attention_interval", 4))) : layers;
-    const double mtp = qwen4 && size_field(text, "mtp_num_hidden_layers") > 0 ? 1 : 0;
+    double attn_layers = qwen4 ? std::floor(layers / std::max(1.0, size_field(text, "full_attention_interval", 4))) : layers;
+    if (text.has("layer_types") && text.at("layer_types").type == JsonVal::Array && !text.at("layer_types").arr.empty()) {
+        double non_linear = 0;
+        for (const auto& lt : text.at("layer_types").arr) {
+            if (lt.type == JsonVal::String && lt.str != "linear_attention") non_linear += 1.0;
+        }
+        attn_layers = non_linear;
+    }
+    const double mtp = (size_field(text, "mtp_num_hidden_layers") > 0 ||
+                        size_field(text, "num_nextn_predict_layers") > 0) ? 1 : 0;
     const double indexer = qwen4 ? (attn_layers + mtp) * size_field(text, "indexer_head_dim", 128) *
                                    2 / std::max(1.0, size_field(text, "indexer_compress_ratio", 4)) : 0;
     const double kv = (4 * head_dim * kv_heads * (attn_layers + mtp) + indexer) * context / gib;
@@ -156,8 +193,37 @@ void inspect_checkpoint(const std::string& model_dir, bool verify_hashes, bool j
     const fs::path dir(model_dir);
     const auto config = read_json(dir / "config.json");
     const auto& text = config.has("text_config") ? config.at("text_config") : config;
-    const auto& quant = config.has("quantization_config") ? config.at("quantization_config")
-                                                         : field(text, "quantization_config");
+    JsonVal exl3_quant_storage;
+    const bool is_exl3 = Exl3Config::is_exl3_dir(model_dir);
+    if (is_exl3) {
+        const auto exl3 = Exl3Config::load_dir(model_dir);
+        exl3_quant_storage.type = JsonVal::Object;
+        auto mk_str = [](std::string s) {
+            JsonVal v;
+            v.type = JsonVal::String;
+            v.str = std::move(s);
+            return v;
+        };
+        auto mk_num = [](double n) {
+            JsonVal v;
+            v.type = JsonVal::Number;
+            v.num = n;
+            return v;
+        };
+        exl3_quant_storage.obj["quant_method"] = mk_str(exl3.quant_method);
+        exl3_quant_storage.obj["format_version"] = mk_str(exl3.version.empty() ? "exl3" : exl3.version);
+        if (exl3.bits > 0.0) {
+            std::ostringstream ts;
+            ts << std::fixed << std::setprecision(2) << "EXL3-" << exl3.bits;
+            exl3_quant_storage.obj["tier"] = mk_str(ts.str());
+        } else {
+            exl3_quant_storage.obj["tier"] = mk_str("EXL3");
+        }
+        exl3_quant_storage.obj["had_block"] = mk_num(128.0);
+    }
+    const auto& quant = is_exl3 ? exl3_quant_storage
+                                : (config.has("quantization_config") ? config.at("quantization_config")
+                                                                     : field(text, "quantization_config"));
     const auto& type = config.has("model_type") ? config.at("model_type") : field(text, "model_type");
     SafetensorsStore store;
     if (fs::exists(dir / "model.safetensors.index.json")) {

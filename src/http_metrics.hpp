@@ -33,6 +33,7 @@ class HttpMetricsRegistry {
     std::function<uint64_t()> cache_bytes_;
     std::function<Q4CaptureRefusalStats()> cache_refusals_;
     std::function<uint64_t()> kv_pool_exhausted_;
+    std::shared_ptr<const QueueWaitStats> queue_wait_;
 
     static double seconds(double milliseconds) {
         return std::isfinite(milliseconds) && milliseconds > 0 ? milliseconds / 1000.0 : 0.0;
@@ -41,9 +42,10 @@ class HttpMetricsRegistry {
 public:
     explicit HttpMetricsRegistry(std::function<uint64_t()> cache_bytes = {},
                                  std::function<Q4CaptureRefusalStats()> cache_refusals = {},
-                                 std::function<uint64_t()> kv_pool_exhausted = {})
+                                 std::function<uint64_t()> kv_pool_exhausted = {},
+                                 std::shared_ptr<const QueueWaitStats> queue_wait = {})
         : cache_bytes_(std::move(cache_bytes)), cache_refusals_(std::move(cache_refusals)),
-          kv_pool_exhausted_(std::move(kv_pool_exhausted)) {}
+          kv_pool_exhausted_(std::move(kv_pool_exhausted)), queue_wait_(std::move(queue_wait)) {}
 
     class Request {
         std::shared_ptr<HttpMetricsRegistry> metrics_;
@@ -139,6 +141,7 @@ public:
         append("xe_serve_prefix_cache_bytes", "gauge", "Bytes currently held in host prefix snapshots.", cache_bytes_ ? cache_bytes_() : 0);
         append("xe_serve_kv_pool_exhausted_total", "counter", "Unified KV-pool exhaustion events handled by the batch scheduler.",
                kv_pool_exhausted_ ? kv_pool_exhausted_() : 0);
+        if (queue_wait_) queue_wait_->append_prometheus(out);
         if (cache_refusals_) {
             const Q4CaptureRefusalStats r = cache_refusals_();
             append("xe_serve_prefix_cache_capture_refused_total", "counter",

@@ -95,7 +95,7 @@ Native Qwen4 MTP state lives per serving slot in `src/qwen4_model.hpp`: K/V cach
 
 `1207 MTP` refers to the refreshed 65-tensor Qwen4 MTP head documented in `docs/AGENT-UPGRADE-v0.8.1.md`. Fresh published tiers carry it; existing installs can pass `qwen4_mtp_1207_xebit4.safetensors` with `--mtp-weights`. Acceptance-quality claims for the head do not relax the bitwise target-verification contract.
 
-Batched serving uses one shared verify where possible. `src/main.cpp` sizes rows as `C` slots times `K` drafts plus the committed row (for example `C=4, K=3 -> 16 rows`) and falls back to non-MTP batched decode for larger concurrency. Prefill can feed the MTP layer chunk-by-chunk from completed layer-39 hidden states in layer-major prefill; do not regress that dataflow when moving scratch buffers.
+Batched serving uses one shared verify where possible. `src/main.cpp` sizes rows as `C` slots times `K` drafts plus the committed row (for example `C=4, K=3 -> 16 rows`) and falls back to non-MTP batched decode for larger concurrency (`q4_max_mtp_slots()`, `src/qwen4_live_slot_mtp.hpp`; that fallback marks each decoding slot's MTP KV stale, so a request that reuses such a live slot under that load starts without MTP drafts, as a plain row or a k=0 row of a shared verify, rather than reading it). Prefill can feed the MTP layer chunk-by-chunk from completed layer-39 hidden states in layer-major prefill; do not regress that dataflow when moving scratch buffers.
 
 Gemma-4 Assistant MTP is different: `src/gemma4_mtp.hpp` is a four-layer, single-position drafter with `max_draft() == 7`, centroid/ordered-argmax kernels, and no Qwen4 MoE/HC geometry. Do not share code blindly across the families.
 

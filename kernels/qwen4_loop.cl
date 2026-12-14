@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 xe-serve contributors
 
+// DG2/Xe1: Xe2 SG16 DPAS builtins are FMA-emulated on DG2.
+#include "dg2_block_io.h"
+#include "dg2_dpas.h"
+
 // Looped-Qwen4-35B-A3B workspace entry & cross-pass mixer kernels (Intel Xe2).
 // Strictly row-independent (M-invariant): every row computes identical FP32 math
 // with a single round-to-nearest-even BF16 conversion at the end.
@@ -182,6 +186,186 @@ kernel void qwen4_loop_lr_up(
         acc += u_shm[r] * bf16_to_f32(W_t[(size_t)r * 8192 + col]);
     }
     delta[(size_t)m * 8192 + col] = acc;
+}
+
+// 3b. XMX-tiled low-rank down projection for prefill (M >= 16): U128[M, 128] = X[M, K] @ W_t[K, 128].
+// Grid: (2, ceil(M / 32), 1), Local: (128, 1, 1) -> 8 subgroups (4 M-tiles x 2 N-tiles = 32 x 64 per WG).
+// Reads W_t ONCE per 32 rows (32x less memory traffic) and computes in Xe2 BF16 XMX DPAS (FP32 accum).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_loop_lr_down_xmx(
+    global const float*  restrict X,     // [M, K] F32 (K % 32 == 0)
+    global const ushort* restrict W_t,   // [K, 128] BF16
+    global float*        restrict U128,  // [M, 128] F32
+    const int M,
+    const int K
+) {
+    local ushort x_slm[32 * 32] __attribute__((aligned(64))); // 2 KiB
+    local ushort w_slm[32 * 64] __attribute__((aligned(64))); // 4 KiB
+
+    const int n_blk = (int)get_group_id(0);        // 0..1 -> 64 cols each
+    const int m0    = (int)get_group_id(1) * 32;
+    const int lid   = (int)get_local_id(0);        // 0..127
+    const int sg    = (int)get_sub_group_id();     // 0..7
+    const int lane  = (int)get_sub_group_local_id(); // 0..15
+
+    const int sg_m = sg >> 1;  // 0..3 -> 8 rows each
+    const int sg_n = sg & 1;   // 0..1 -> 32 cols each (2 x 16)
+    const int r0   = sg_m * 8;
+    const int c0   = sg_n * 32;
+    const int n0   = n_blk * 64;
+
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        for (int idx = lid; idx < 32 * 32; idx += 128) {
+            const int r = idx >> 5;
+            const int k = idx & 31;
+            const int gm = m0 + r;
+            x_slm[idx] = (gm < M) ? f32_to_bf16_rne(X[(size_t)gm * K + k0 + k]) : (ushort)0;
+        }
+        for (int idx = lid; idx < 32 * 64; idx += 128) {
+            const int k = idx >> 6;
+            const int c = idx & 63;
+            w_slm[idx] = W_t[(size_t)(k0 + k) * 128 + n0 + c];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            short8 a;
+            a.s0 = (short)x_slm[(r0 + 0) * 32 + kk + lane];
+            a.s1 = (short)x_slm[(r0 + 1) * 32 + kk + lane];
+            a.s2 = (short)x_slm[(r0 + 2) * 32 + kk + lane];
+            a.s3 = (short)x_slm[(r0 + 3) * 32 + kk + lane];
+            a.s4 = (short)x_slm[(r0 + 4) * 32 + kk + lane];
+            a.s5 = (short)x_slm[(r0 + 5) * 32 + kk + lane];
+            a.s6 = (short)x_slm[(r0 + 6) * 32 + kk + lane];
+            a.s7 = (short)x_slm[(r0 + 7) * 32 + kk + lane];
+
+            int8 b0, b1;
+            const int col0 = c0 + lane;
+            const int col1 = c0 + 16 + lane;
+            b0.s0 = as_int((ushort2)(w_slm[(kk +  0) * 64 + col0], w_slm[(kk +  1) * 64 + col0]));
+            b0.s1 = as_int((ushort2)(w_slm[(kk +  2) * 64 + col0], w_slm[(kk +  3) * 64 + col0]));
+            b0.s2 = as_int((ushort2)(w_slm[(kk +  4) * 64 + col0], w_slm[(kk +  5) * 64 + col0]));
+            b0.s3 = as_int((ushort2)(w_slm[(kk +  6) * 64 + col0], w_slm[(kk +  7) * 64 + col0]));
+            b0.s4 = as_int((ushort2)(w_slm[(kk +  8) * 64 + col0], w_slm[(kk +  9) * 64 + col0]));
+            b0.s5 = as_int((ushort2)(w_slm[(kk + 10) * 64 + col0], w_slm[(kk + 11) * 64 + col0]));
+            b0.s6 = as_int((ushort2)(w_slm[(kk + 12) * 64 + col0], w_slm[(kk + 13) * 64 + col0]));
+            b0.s7 = as_int((ushort2)(w_slm[(kk + 14) * 64 + col0], w_slm[(kk + 15) * 64 + col0]));
+
+            b1.s0 = as_int((ushort2)(w_slm[(kk +  0) * 64 + col1], w_slm[(kk +  1) * 64 + col1]));
+            b1.s1 = as_int((ushort2)(w_slm[(kk +  2) * 64 + col1], w_slm[(kk +  3) * 64 + col1]));
+            b1.s2 = as_int((ushort2)(w_slm[(kk +  4) * 64 + col1], w_slm[(kk +  5) * 64 + col1]));
+            b1.s3 = as_int((ushort2)(w_slm[(kk +  6) * 64 + col1], w_slm[(kk +  7) * 64 + col1]));
+            b1.s4 = as_int((ushort2)(w_slm[(kk +  8) * 64 + col1], w_slm[(kk +  9) * 64 + col1]));
+            b1.s5 = as_int((ushort2)(w_slm[(kk + 10) * 64 + col1], w_slm[(kk + 11) * 64 + col1]));
+            b1.s6 = as_int((ushort2)(w_slm[(kk + 12) * 64 + col1], w_slm[(kk + 13) * 64 + col1]));
+            b1.s7 = as_int((ushort2)(w_slm[(kk + 14) * 64 + col1], w_slm[(kk + 15) * 64 + col1]));
+
+            acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b0, acc0);
+            acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1, acc1);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    #define Q4L_STORE_DN(R) if (m0 + r0 + (R) < M) { \
+        const size_t _off = (size_t)(m0 + r0 + (R)) * 128 + n0 + c0; \
+        U128[_off + lane]      = acc0.s##R; \
+        U128[_off + 16 + lane] = acc1.s##R; \
+    }
+    Q4L_STORE_DN(0) Q4L_STORE_DN(1) Q4L_STORE_DN(2) Q4L_STORE_DN(3)
+    Q4L_STORE_DN(4) Q4L_STORE_DN(5) Q4L_STORE_DN(6) Q4L_STORE_DN(7)
+    #undef Q4L_STORE_DN
+}
+
+// 4b. XMX-tiled low-rank up projection for prefill (M >= 16): delta[M, 8192] = U128[M, 128] @ W_t[128, 8192].
+// Grid: (128, ceil(M / 32), 1), Local: (128, 1, 1) -> 32 rows x 64 cols per WG, 32x weight reuse.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_loop_lr_up_xmx(
+    global const float*  restrict U128,   // [M, 128] F32
+    global const ushort* restrict W_t,    // [128, 8192] BF16
+    global float*        restrict delta,  // [M, 8192] F32
+    const int M
+) {
+    local ushort u_slm[32 * 128] __attribute__((aligned(64))); // 8 KiB
+    local ushort w_slm[32 * 64]  __attribute__((aligned(64))); // 4 KiB
+
+    const int n0   = (int)get_group_id(0) * 64;    // 0..8128
+    const int m0   = (int)get_group_id(1) * 32;
+    const int lid  = (int)get_local_id(0);         // 0..127
+    const int sg   = (int)get_sub_group_id();      // 0..7
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+
+    const int sg_m = sg >> 1;  // 0..3 -> 8 rows each
+    const int sg_n = sg & 1;   // 0..1 -> 32 cols each
+    const int r0   = sg_m * 8;
+    const int c0   = sg_n * 32;
+
+    for (int idx = lid; idx < 32 * 128; idx += 128) {
+        const int r = idx >> 7;
+        const int k = idx & 127;
+        const int gm = m0 + r;
+        u_slm[idx] = (gm < M) ? f32_to_bf16_rne(U128[(size_t)gm * 128 + k]) : (ushort)0;
+    }
+
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f);
+
+    for (int k0 = 0; k0 < 128; k0 += 32) {
+        for (int idx = lid; idx < 32 * 64; idx += 128) {
+            const int k = idx >> 6;
+            const int c = idx & 63;
+            w_slm[idx] = W_t[(size_t)(k0 + k) * 8192 + n0 + c];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            short8 a;
+            a.s0 = (short)u_slm[(r0 + 0) * 128 + k0 + kk + lane];
+            a.s1 = (short)u_slm[(r0 + 1) * 128 + k0 + kk + lane];
+            a.s2 = (short)u_slm[(r0 + 2) * 128 + k0 + kk + lane];
+            a.s3 = (short)u_slm[(r0 + 3) * 128 + k0 + kk + lane];
+            a.s4 = (short)u_slm[(r0 + 4) * 128 + k0 + kk + lane];
+            a.s5 = (short)u_slm[(r0 + 5) * 128 + k0 + kk + lane];
+            a.s6 = (short)u_slm[(r0 + 6) * 128 + k0 + kk + lane];
+            a.s7 = (short)u_slm[(r0 + 7) * 128 + k0 + kk + lane];
+
+            int8 b0, b1;
+            const int col0 = c0 + lane;
+            const int col1 = c0 + 16 + lane;
+            b0.s0 = as_int((ushort2)(w_slm[(kk +  0) * 64 + col0], w_slm[(kk +  1) * 64 + col0]));
+            b0.s1 = as_int((ushort2)(w_slm[(kk +  2) * 64 + col0], w_slm[(kk +  3) * 64 + col0]));
+            b0.s2 = as_int((ushort2)(w_slm[(kk +  4) * 64 + col0], w_slm[(kk +  5) * 64 + col0]));
+            b0.s3 = as_int((ushort2)(w_slm[(kk +  6) * 64 + col0], w_slm[(kk +  7) * 64 + col0]));
+            b0.s4 = as_int((ushort2)(w_slm[(kk +  8) * 64 + col0], w_slm[(kk +  9) * 64 + col0]));
+            b0.s5 = as_int((ushort2)(w_slm[(kk + 10) * 64 + col0], w_slm[(kk + 11) * 64 + col0]));
+            b0.s6 = as_int((ushort2)(w_slm[(kk + 12) * 64 + col0], w_slm[(kk + 13) * 64 + col0]));
+            b0.s7 = as_int((ushort2)(w_slm[(kk + 14) * 64 + col0], w_slm[(kk + 15) * 64 + col0]));
+
+            b1.s0 = as_int((ushort2)(w_slm[(kk +  0) * 64 + col1], w_slm[(kk +  1) * 64 + col1]));
+            b1.s1 = as_int((ushort2)(w_slm[(kk +  2) * 64 + col1], w_slm[(kk +  3) * 64 + col1]));
+            b1.s2 = as_int((ushort2)(w_slm[(kk +  4) * 64 + col1], w_slm[(kk +  5) * 64 + col1]));
+            b1.s3 = as_int((ushort2)(w_slm[(kk +  6) * 64 + col1], w_slm[(kk +  7) * 64 + col1]));
+            b1.s4 = as_int((ushort2)(w_slm[(kk +  8) * 64 + col1], w_slm[(kk +  9) * 64 + col1]));
+            b1.s5 = as_int((ushort2)(w_slm[(kk + 10) * 64 + col1], w_slm[(kk + 11) * 64 + col1]));
+            b1.s6 = as_int((ushort2)(w_slm[(kk + 12) * 64 + col1], w_slm[(kk + 13) * 64 + col1]));
+            b1.s7 = as_int((ushort2)(w_slm[(kk + 14) * 64 + col1], w_slm[(kk + 15) * 64 + col1]));
+
+            acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b0, acc0);
+            acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1, acc1);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    #define Q4L_STORE_UP(R) if (m0 + r0 + (R) < M) { \
+        const size_t _off = (size_t)(m0 + r0 + (R)) * 8192 + n0 + c0; \
+        delta[_off + lane]      = acc0.s##R; \
+        delta[_off + 16 + lane] = acc1.s##R; \
+    }
+    Q4L_STORE_UP(0) Q4L_STORE_UP(1) Q4L_STORE_UP(2) Q4L_STORE_UP(3)
+    Q4L_STORE_UP(4) Q4L_STORE_UP(5) Q4L_STORE_UP(6) Q4L_STORE_UP(7)
+    #undef Q4L_STORE_UP
 }
 
 // 5. Entry finalize: out = bf16(A + gs_tanh*(s_hat - A) + gm_tanh*delta_hat).

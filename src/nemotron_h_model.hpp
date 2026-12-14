@@ -2,7 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
-// NemotronH (model_type nemotron_h) on one GPU for xebit4_mixed checkpoints (docs/QUANTIZING-MODELS.md 1.7).
+// NemotronH (model_type nemotron_h) on one GPU for xebit4_mixed checkpoints (docs/QUANTIZING-MODELS.md 1.7) and
+// unmodified exllamav3 EXL3 mul1 checkpoints (src/nemotron_h_exl3.hpp: dense spine unpacked to int8_had128 at load,
+// routed relu2 experts and lm_head on the native mul1 trellis kernels of kernels/qwen4_exl3.cl).
 // Decode: one token per step through all layers (Mamba-2 conv + SSM state, BF16 KV for the attention layers, XeBit4
 // routed experts + int8_had128 everything else, BF16 lm_head), then a greedy argmax or the full FP32 logits.
 // Prompt: chunks of up to kMaxChunk tokens per pass (int8 linears as W8A16 XMX GEMMs, the Mamba conv and SSM scan
@@ -15,8 +17,10 @@
 // and are rejected by the CLI.
 #include "l0_runtime.hpp"
 #include "nemotron_h_config.hpp"
+#include "qwen4_exl3.hpp"
 #include "sampler.hpp"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -43,6 +47,12 @@ public:
         void* u = nullptr;
         void* d = nullptr;
     };
+    struct X3Stack {  // EXL3 mul1 routed experts of one projection: trellis [E, (K/128) * 2 * bits2, N] u32,
+        void* w = nullptr;  // suh [E, K] and svh [E, N] F16 (K, N padded to 128; padded output columns have svh 0)
+        void* suh = nullptr;
+        void* svh = nullptr;
+        int bits2 = 0, K = 0, N = 0;
+    };
     struct Layer {
         NemotronHLayer type = NemotronHLayer::Mamba;
         void* norm = nullptr;
@@ -65,6 +75,7 @@ public:
         void* router_bias = nullptr;  // F32 [E]
         I8Linear sh_up, sh_down;
         X4Stack up, down;
+        X3Stack x3_up, x3_down;  // Exl3Mul1 only
     };
 
     // Prompt rows per batched pass (scratch is sized for it, about 0.9 GiB): 4,096 rows keep the int8 GEMMs and the
@@ -123,11 +134,21 @@ private:
                        k_ssm_chunk_ = nullptr, k_attn_pre_ = nullptr, k_i8_pre_ = nullptr, k_bucket_hist_ = nullptr,
                        k_bucket_scatter_ = nullptr, k_up_tile_ = nullptr, k_down_tile_ = nullptr, k_moe_reduce_ = nullptr,
                        k_mass_s1_ = nullptr, k_mass_s2_ = nullptr;
+    // Exl3Mul1 kernels (kernels/qwen4_exl3.cl): 128-GRF decode / glue module and 256-GRF prefill module
+    ze_module_handle_t mod_x3_ = nullptr, mod_x3_128_ = nullptr;
+    ze_kernel_handle_t k_x3_in_ = nullptr, k_x3_moe_in_ = nullptr, k_x3_red_ = nullptr, k_x3_grp_ = nullptr;
+    std::array<ze_kernel_handle_t, 9> k_x3_moe_dec_{}, k_x3_moe_pre_{}, k_x3_moe_pre32_{}, k_x3_lm_{};  // by bits2 index
+    void* d_x3_a_ = nullptr;  // FP16 rotated rows [kMaxChunk * top_k, max(H, routed_down_k_pad)]
+    void* d_x3_grp_ = nullptr;  // verify rows' unique-expert table [3 * x3_grp_stride_] (qwen4_moe_group_m8)
+    int x3_grp_stride_ = 0;     // 64 when kMaxVerifyRows * top_k <= 64, else 128
 
     std::vector<Layer> layers_;
     void* embed_ = nullptr;
     void* norm_f_ = nullptr;
-    void* lm_head_ = nullptr;
+    void* lm_head_ = nullptr;      // BF16 [V, H] (xebit4_mixed); nullptr for Exl3Mul1
+    Q4Exl3Part lm_x3_;             // Exl3Mul1: native mul1 lm_head (FP32 logits)
+    bool exl3_ = false;            // cfg_.quant == Exl3Mul1
+    int zx_n_ = 0;                 // row width of in_proj's output rows: mamba_in_proj_n, or its 128-padded EXL3 width
     std::map<int, void*> signs_;  // Hadamard-128 sign vector per rotated input width K
     void* zero_inv_freq_ = nullptr;  // [head_dim / 2] zeros: the RoPE store with angle 0 is an exact copy (no RoPE)
     void* dummy_ = nullptr;
@@ -215,6 +236,14 @@ private:
     void i8_dec_rows(const I8Linear& lin, void* x, void* y, int M);
 
     void load(const std::string& kernel_dir, const std::string& model_dir);
+    void load_exl3_kernels(const std::string& kernel_dir);
+    // The one launch site of the lm_head (BF16 GEMV or the EXL3 mul1 kernel): FP32 logits of M rows (M <= 16).
+    void lm_head_rows(void* x, void* logits, int M);
+    // Exl3Mul1 routed experts + shared-expert combine into d_delta_ (d_ids_ / d_wts_ / d_sh_ ready). Decode / verify:
+    // one (row, expert) pair per work-group z (arithmetic independent of M); prompt chunks: pairs sorted by expert
+    // into tiles that each read their expert's weights once.
+    void moe_x3_rows(const Layer& L, int M);
+    void moe_x3_chunk(const Layer& L, int M);
     void reset_state();
     void step_body(int num_splits, bool head);
     void chunk_body(int M, bool head);

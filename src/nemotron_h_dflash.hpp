@@ -49,7 +49,8 @@ private:
 
     ze_module_handle_t mod_df2_ = nullptr, mod_q4df_ = nullptr, mod_q4df_128_ = nullptr, mod_q4_128_ = nullptr;
     ze_kernel_handle_t k_rmsnorm_ = nullptr, k_add_rmsnorm_ = nullptr, k_embed_blk_ = nullptr, k_ctx_kv_ = nullptr,
-                       k_taps_gather_ = nullptr, k_qkv_rope_ = nullptr, k_attn_split_ = nullptr, k_attn_merge_ = nullptr,
+                       k_taps_gather_ = nullptr, k_qkv_rope_ = nullptr, k_attn_split_ = nullptr, k_attn_xmx_ = nullptr,
+                       k_attn_merge_ = nullptr,
                        k_actq8_ = nullptr, k_i8_nosplit_ = nullptr, k_i8_ks8_ = nullptr, k_i8_ks16_ = nullptr,
                        k_silu_mul_ = nullptr;
 

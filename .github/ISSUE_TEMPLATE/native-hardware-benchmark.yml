@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        `xe-serve` is built by a solo developer with limited test hardware. Sharing a native report from your **Arc B570, B580, Pro B50, Pro B60, Pro B65, Pro B70**, multi-card setup, or **16 GB RAM PC** helps keep every card's recipe honest and lets us compare real-sampling speed across cards on every release.
+        `xe-serve` is built by a solo developer with limited test hardware. Sharing a native report from your **Arc B570, B580, Pro B50, Pro B60, Pro B65, Pro B65 Super, Pro B70**, multi-card setup, or **16 GB RAM PC** helps keep every card's recipe honest and lets us compare real-sampling speed across cards on every release.
 
         **Fastest way (recommended for humans and coding agents — ~3 minutes, sanitized, never auto-uploads):**
         ```bash
@@ -27,8 +27,9 @@ body:
         - "1x Intel Arc Pro B50 (16 GB)"
         - "1x Intel Arc Pro B60 (24 GB)"
         - "1x Intel Arc Pro B65 (32 GB)"
+        - "1x Intel Arc Pro B65 Super (32 GB)"
         - "1x Intel Arc Pro B70 (32 GB)"
-        - "2x Intel Arc B580 / Pro B50 / Pro B60 / Pro B65 / Pro B70 (TP=2 or PP=2)"
+        - "2x Intel Arc B580 / Pro B50 / Pro B60 / Pro B65 / Pro B65 Super / Pro B70 (TP=2 or PP=2)"
         - "Other Intel Arc Xe2 setup (describe below)"
     validations:
       required: true

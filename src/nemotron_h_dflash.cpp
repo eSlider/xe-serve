@@ -84,6 +84,7 @@ NemotronHDFlashDrafter::NemotronHDFlashDrafter(NemotronHEngine& target, const st
     k_taps_gather_ = l0_.get_kernel(mod_q4df_, "q4df_taps_gather_bf16");
     k_qkv_rope_ = l0_.get_kernel(mod_q4df_, "q4df_qkv_norm_rope_bf16");
     k_attn_split_ = l0_.get_kernel(mod_q4df_, "q4df_block_attn_split_bf16");
+    k_attn_xmx_ = l0_.try_get_kernel(mod_q4df_, "q4df_block_attn_xmx_bf16");
     k_attn_merge_ = l0_.get_kernel(mod_q4df_, "q4df_attn_merge_bf16");
     k_i8_nosplit_ = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_nosplit");
     k_i8_ks8_ = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_ks8");
@@ -281,14 +282,26 @@ void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int*
                cfg_.mask_token_id, H, 1.0f);
     l0_.launch(k_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, layers_[0].input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
     const int splits = std::max(1, std::min(kMaxSplits, (anchor_pos + B + 127) / 128));
+    static const bool no_xmx_attn = [] {
+        const char* v = std::getenv("XE_NO_XMX_ATTN");
+        return v != nullptr && v[0] != '\0' && std::string(v) != "0";
+    }();
+    const bool use_xmx_attn = !no_xmx_attn && k_attn_xmx_ != nullptr && cfg_.head_dim == 128 && B <= 8;
+    const int n_hg = (G + 7) / 8;
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const Layer& lw = layers_[(size_t)l];
         launch_proj(d_norm_, lw.qkv, d_qkv_, B);
         l0_.launch(k_qkv_rope_, (uint32_t)(Hq + Hkv), (uint32_t)B, 1, 64, 1, 1, d_qkv_, lw.q_norm, lw.k_norm, d_inv_freq_, d_q_,
                    d_kb_, d_vb_, d_anchor_, Hq, Hkv, cfg_.rms_norm_eps);
-        l0_.launch(k_attn_split_, (uint32_t)Hkv, (uint32_t)B, (uint32_t)splits, (uint32_t)(16 * G), 1, 1, d_q_, lw.k_cache,
-                   lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_, B, Hq, Hkv, window, target_.max_seq_,
-                   cfg_.causal ? 1 : 0, attn_scale);
+        if (use_xmx_attn) {
+            l0_.launch(k_attn_xmx_, (uint32_t)(Hkv * n_hg), (uint32_t)splits, 1, 256, 1, 1, d_q_, lw.k_cache,
+                       lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_, B, Hq, Hkv, window, target_.max_seq_,
+                       cfg_.causal ? 1 : 0, attn_scale);
+        } else {
+            l0_.launch(k_attn_split_, (uint32_t)Hkv, (uint32_t)B, (uint32_t)splits, (uint32_t)(16 * G), 1, 1, d_q_, lw.k_cache,
+                       lw.v_cache, d_kb_, d_vb_, d_part_o_, d_part_ml_, d_anchor_, B, Hq, Hkv, window, target_.max_seq_,
+                       cfg_.causal ? 1 : 0, attn_scale);
+        }
         l0_.launch(k_attn_merge_, (uint32_t)Hq, (uint32_t)B, 1, 16, 1, 1, d_part_o_, d_part_ml_, d_attn_out_, Hq, splits);
         launch_proj(d_attn_out_, lw.o, d_o_out_, B);
         l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, d_o_out_, lw.post_attention_layernorm, d_norm_, H,
@@ -299,10 +312,9 @@ void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int*
         void* next_w = (l + 1 < cfg_.num_layers) ? layers_[(size_t)l + 1].input_layernorm : final_norm_w_;
         l0_.launch(k_add_rmsnorm_, (uint32_t)B, 1, 1, 256, 1, 1, d_h_, d_mlp_out_, next_w, d_norm_, H, cfg_.rms_norm_eps);
     }
-    // Draft head over block rows 1..K: the target's BF16 lm_head, greedy argmax.
+    // Draft head over block rows 1..K: the target's own lm_head (BF16, or the EXL3 trellis read in place), greedy argmax.
     void* rows = static_cast<uint16_t*>(d_norm_) + (size_t)H;
-    l0_.launch(target_.k_gemv_f32_, (uint32_t)((V + 127) / 128), (uint32_t)((K + 15) / 16), 1, 64, 1, 1, rows, target_.lm_head_,
-               d_logits_, K, V, H, 0.0f);
+    target_.lm_head_rows(rows, d_logits_, K);
     l0_.launch(target_.k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)K, 1, 256, 1, 1, d_logits_, d_wg_val_, d_wg_idx_, V,
                num_lm_wg_);
     l0_.launch(target_.k_argmax_s2_, (uint32_t)K, 1, 1, 256, 1, 1, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);

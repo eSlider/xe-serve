@@ -8,10 +8,12 @@
 #endif
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <sys/mman.h>
@@ -297,11 +299,32 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
     if (idx_in) {
         std::string txt((std::istreambuf_iterator<char>(idx_in)), std::istreambuf_iterator<char>());
         JsonVal j = JsonParser::parse(txt);
-        std::set<std::string> uniq;
+        std::map<std::string, bool> shard_all_optional;
+        std::map<std::string, size_t> shard_counts;
+        auto is_optional_tensor = [](const std::string& name) {
+            return name.rfind("mtp.", 0) == 0 ||
+                   name.rfind("model.visual.", 0) == 0 ||
+                   name.rfind("visual.", 0) == 0 ||
+                   name.rfind("model.language_model.ngram_", 0) == 0 ||
+                   name.rfind("ngram_", 0) == 0;
+        };
         for (const auto& kv : j.at("weight_map").obj) {
-            uniq.insert(kv.second.as_str());
+            const std::string& s = kv.second.as_str();
+            auto it = shard_all_optional.find(s);
+            const bool opt = is_optional_tensor(kv.first);
+            if (it == shard_all_optional.end()) shard_all_optional[s] = opt;
+            else it->second = it->second && opt;
+            shard_counts[s]++;
         }
-        for (const auto& s : uniq) shards.push_back(model_dir + "/" + s);
+        for (const auto& kv : shard_all_optional) {
+            const std::string full = model_dir + "/" + kv.first;
+            if (kv.second && ::access(full.c_str(), R_OK) != 0) {
+                std::fprintf(stderr, "[safetensors] Skipping missing optional shard %s (%zu tensors)\n",
+                             kv.first.c_str(), shard_counts[kv.first]);
+                continue;
+            }
+            shards.push_back(full);
+        }
     } else {
         shards.push_back(model_dir + "/model.safetensors");
     }

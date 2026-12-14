@@ -2,6 +2,8 @@
 
 > Complete, reproducible quantization, tier-cutting, PLE N-gram export, Vision extraction, and verification guide for `xe-serve v0.5.0` (`Qwen4-35B-A3B` 4-tier `XeBit4.3` → `XeBit8.6` ladder).
 
+> **`v0.15.0`:** open EXL3 (`mul1`) checkpoints load directly with no conversion. To make or pick one, use [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md); this page covers the XeBit pipeline.
+
 All conversion scripts live in [`tools/`](../tools/) and are standalone Python CLIs requiring only `torch`, `numpy`, and `safetensors`:
 
 | Tool | Purpose | Output |

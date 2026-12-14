@@ -256,4 +256,47 @@ inline void df_score_selector_row_f32(const uint16_t* pred_cb,
     }
 }
 
+// Multi-predecessor (k = 1..4) calibrated host-side CandidateSelector scorer (0 extra codebook RAM):
+//   q[i] = sum_{m=0..n_prev-1, prev_toks[m]>=0} pred_cb[prev_toks[m]][i] * hidden_proj_row[m*256 + i]
+//   scores_out[c] = alpha_unary * unary_logits[c] + beta_edge * dot(q, succ_cb[cand_ids[c]])
+// Bit-identical to df_score_selector_row_f32 when n_prev == 1, alpha_unary == 1.0f, beta_edge == 1.0f.
+inline void df_score_selector_multi_f32(const uint16_t* pred_cb,
+                                        const uint16_t* succ_cb,
+                                        const uint16_t* hidden_proj_row,
+                                        const int* prev_toks,
+                                        int n_prev,
+                                        const int* cand_ids_row,
+                                        const float* unary_logits_row,
+                                        float alpha_unary,
+                                        float beta_edge,
+                                        int top_k,
+                                        float* scores_out) {
+    float q[256] = {};
+    for (int m = 0; m < n_prev; ++m) {
+        const int ptok = prev_toks[m];
+        if (ptok < 0) continue;
+        const uint16_t* pp = pred_cb + (size_t)ptok * 256u;
+        const uint16_t* hp = hidden_proj_row + (size_t)m * 256u;
+        for (int i = 0; i < 256; ++i) {
+            q[i] = std::fma(df_bf16_to_f32(pp[i]), df_bf16_to_f32(hp[i]), q[i]);
+        }
+    }
+    for (int c = 0; c < top_k; ++c) {
+        const uint16_t* sp = succ_cb + (size_t)cand_ids_row[c] * 256u;
+        float lane_dot[16];
+        for (int lane = 0; lane < 16; ++lane) {
+            float acc = 0.0f;
+            const int b0 = lane * 8;
+            for (int k = 0; k < 8; ++k) acc = std::fma(q[b0 + k], df_bf16_to_f32(sp[b0 + k]), acc);
+            const int b1 = 128 + lane * 8;
+            for (int k = 0; k < 8; ++k) acc = std::fma(q[b1 + k], df_bf16_to_f32(sp[b1 + k]), acc);
+            lane_dot[lane] = acc;
+        }
+        for (int stride = 8; stride >= 1; stride >>= 1) {
+            for (int l = 0; l < stride; ++l) lane_dot[l] += lane_dot[l + stride];
+        }
+        scores_out[c] = alpha_unary * unary_logits_row[c] + beta_edge * lane_dot[0];
+    }
+}
+
 } // namespace xe2

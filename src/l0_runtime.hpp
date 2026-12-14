@@ -105,6 +105,10 @@ public:
     bool has_compression_hints_ext_ = false;
 
     ze_command_list_handle_t copy_cl_   = nullptr; // immediate list on the copy-only queue group (BCS)
+    ze_command_queue_handle_t copy_queue_ = nullptr; // regular queue on the copy-only queue group (BCS replay)
+    uint32_t                 copy_ord_  = UINT32_MAX;
+    bool                     bcs_replay_submitted_ = false;
+    std::vector<ze_command_list_handle_t> recorded_bcs_cls_;
     ze_event_pool_handle_t   copy_pool_ = nullptr;
     std::vector<ze_event_handle_t> copy_events_;   // host-visible events shared by the compute (CCS) and copy (BCS) lists
     bool                     copy_probed_ = false;
@@ -146,6 +150,8 @@ public:
     std::vector<int> vmem_free_chunks_;
     std::vector<VmemRange> vmem_ranges_;
     mutable std::mutex vmem_mu_;
+    std::string last_vmem_op_;
+    ze_result_t last_vmem_result_ = ZE_RESULT_SUCCESS;
 
 private:
     // Unmaps the range's pages above `keep_chunks`, top down, updating the book-keeping page by page.
@@ -205,6 +211,15 @@ public:
     size_t vmem_chunk_bytes() const {
         std::lock_guard<std::mutex> lk(vmem_mu_);
         return vmem_chunk_bytes_;
+    }
+    // Formatted driver refusal from the latest failed physical-page create/map, or empty when the last
+    // ensure request stopped for capacity rather than a driver error.
+    std::string vmem_last_failure() const {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        if (last_vmem_op_.empty()) return {};
+        char hex[32];
+        std::snprintf(hex, sizeof(hex), "0x%08x", static_cast<unsigned>(last_vmem_result_));
+        return " (L0 driver refused " + last_vmem_op_ + ": " + hex + ")";
     }
     // Grow request: range `range_id` must have its first `byte_end` bytes mapped.
     struct VmemGrow {
@@ -290,6 +305,13 @@ public:
     // Waiting on an event before its signal is queued is legal. Events 0..n_events-1 are copy_event(i).
     bool init_copy_engine(uint32_t n_events, bool all_devices = false);
     bool has_copy_engine() const { return copy_cl_ != nullptr; }
+    bool has_bcs_replay() const { return copy_queue_ != nullptr && copy_ord_ != UINT32_MAX; }
+    ze_command_list_handle_t begin_record_bcs();
+    void append_bcs_copy(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
+                         ze_event_handle_t signal, uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
+    void end_record_bcs(ze_command_list_handle_t cl);
+    void submit_recorded_bcs(ze_command_list_handle_t cl);
+    void destroy_recorded_bcs(ze_command_list_handle_t cl);
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
@@ -306,6 +328,10 @@ public:
     void h2d(void* dst_dev, const void* src_host, size_t bytes);
     void d2h(void* dst_host, const void* src_dev, size_t bytes);
     void d2d(void* dst_dev, const void* src_dev, size_t bytes);
+    // 2D device-to-device copy (works on both immediate and recorded command lists).
+    void d2d_2d(void* dst_dev, size_t dst_pitch_bytes, size_t dst_col_bytes,
+                const void* src_dev, size_t src_pitch_bytes,
+                size_t width_bytes, size_t height_rows);
     void memset_zero(void* dst_dev, size_t bytes);
     void barrier();
     void sync();

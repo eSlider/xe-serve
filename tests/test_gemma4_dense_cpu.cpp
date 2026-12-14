@@ -365,20 +365,20 @@ void test_xmx_policy() {
           "E4B full-attention XMX prefill gate accepts its exact geometry");
     check(xe2::gemma4_use_xmx_prefill_swa(e4b, true, 16, 8, 256, true, 1024, false, true),
           "E4B sliding-window XMX prefill gate accepts its exact geometry");
-    check(!xe2::gemma4_use_xmx_prefill_full(dense, true, 16, 8, 512, false, 0, false, true) &&
-              !xe2::gemma4_use_xmx_prefill_swa(dense, true, 16, 8, 256, true, 1024, false, true),
-          "dense 12B never selects E4B XMX prefill, even with matching separate-KV geometry");
-    check(!xe2::gemma4_use_xmx_prefill_full(moe, true, 16, 8, 512, false, 0, false, true) &&
-              !xe2::gemma4_use_xmx_prefill_swa(moe, true, 16, 8, 256, true, 1024, false, true),
-          "26B-A4B never selects E4B XMX prefill, even with matching separate-KV geometry");
+    check(xe2::gemma4_use_xmx_prefill_full(dense, true, 16, 8, 512, false, 0, false, true) &&
+              xe2::gemma4_use_xmx_prefill_swa(dense, true, 16, 8, 256, true, 1024, false, true),
+          "dense 12B also selects XMX prefill with matching separate-KV geometry");
+    check(xe2::gemma4_use_xmx_prefill_full(moe, true, 16, 8, 512, false, 0, false, true) &&
+              xe2::gemma4_use_xmx_prefill_swa(moe, true, 16, 8, 256, true, 1024, false, true),
+          "26B-A4B MoE also selects XMX prefill with matching separate-KV geometry");
     check(!xe2::gemma4_use_xmx_prefill_full(e4b, true, 8, 8, 512, false, 0, false, true),
           "XMX prefill remains limited to M above the decode batch");
 
     check(xe2::gemma4_use_xmx_decode_full(e4b, true, 1, 8, 512, false, 0, false, true),
           "E4B full-attention XMX decode gate accepts its exact geometry");
-    check(!xe2::gemma4_use_xmx_decode_full(dense, true, 1, 8, 512, false, 0, false, true) &&
-              !xe2::gemma4_use_xmx_decode_full(moe, true, 1, 8, 512, false, 0, false, true),
-          "dense 12B and 26B-A4B never select E4B XMX decode");
+    check(xe2::gemma4_use_xmx_decode_full(dense, true, 1, 8, 512, false, 0, false, true) &&
+              xe2::gemma4_use_xmx_decode_full(moe, true, 1, 8, 512, false, 0, false, true),
+          "dense 12B and 26B-A4B also select XMX full-attention decode with separate KV");
     check(!xe2::gemma4_use_xmx_decode_full(e4b, true, 9, 8, 512, false, 0, false, true),
           "XMX decode remains limited to the decode/verify batch");
 

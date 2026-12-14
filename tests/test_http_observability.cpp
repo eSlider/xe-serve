@@ -70,6 +70,22 @@ int main() {
     // No cache to report on: the series are omitted rather than reported as zero.
     assert(first_scrape.find("xe_serve_prefix_cache_capture_refused_total") == std::string::npos);
 
+    // Scheduler queue series appear only when the backend hands the registry a QueueWaitStats.
+    assert(first_scrape.find("xe_serve_scheduler_pending") == std::string::npos);
+    auto queue = std::make_shared<QueueWaitStats>();
+    queue->set_gauges(4, 2);
+    queue->record_admitted(QueueWaitReason::NoSlot, 0.3);
+    auto queue_metrics = std::make_shared<HttpMetricsRegistry>(
+        std::function<uint64_t()>{}, std::function<Q4CaptureRefusalStats()>{}, std::function<uint64_t()>{}, queue);
+    // The scrape stream runs at max_digits10: bucket bounds and the sum must still read as short decimals.
+    queue->record_admitted(QueueWaitReason::KvPoolAdmit, 60.4);
+    for (const char* line : {"xe_serve_scheduler_queue_seconds_bucket{reason=\"no_slot\",le=\"0.005\"} 0\n",
+                             "xe_serve_scheduler_queue_seconds_bucket{reason=\"no_slot\",le=\"0.5\"} 1\n",
+                             "xe_serve_scheduler_queue_seconds_sum{reason=\"kv_pool_admit\"} 60.4\n",
+                             "xe_serve_scheduler_pending 4\n", "xe_serve_scheduler_free_slots 2\n", "xe_serve_scheduler_starting 0\n",
+                             "xe_serve_scheduler_queue_seconds_count{reason=\"no_slot\"} 1\n"})
+        assert(queue_metrics->prometheus().find(line) != std::string::npos);
+
     const auto dir = std::filesystem::temp_directory_path() / ("xe-observability-" + std::to_string(getpid()));
     std::filesystem::create_directory(dir);
     std::ofstream(dir / "tokenizer.json") << R"({

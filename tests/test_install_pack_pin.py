@@ -56,13 +56,27 @@ check(sha == sha.lower(), "KERNELS_SHA256 is lowercase, so the sha256sum compari
 #    minor/major bumps (e.g. 0.13.x -> 0.14.0) require a matching pack, while binary-only patch
 #    releases (e.g. 0.14.1, like 0.8.1 and 0.11.1) may reuse their same-minor kernel pack (0.14.0).
 def ver_tuple(s):
-    parts = [int(p) for p in s.split(".")]
+    core = s.split("-", 1)[0]
+    parts = [int(p) for p in core.split(".")]
     return tuple(parts) if len(parts) == 3 else ()
+
+def pre_num(s):
+    if "-" not in s:
+        return None
+    m = re.search(r"-(rc|alpha|beta)\.(\d+)$", s)
+    return (m.group(1), int(m.group(2))) if m else None
 
 v_tup = ver_tuple(version)
 p_tup = ver_tuple(pack)
-check(bool(v_tup) and bool(p_tup) and p_tup[:2] == v_tup[:2] and p_tup <= v_tup,
-      "KERNEL_PACK_VERSION (%s) is same major.minor and <= XE_SERVE_VERSION (%s)" % (pack, version))
+v_pre = pre_num(version)
+p_pre = pre_num(pack)
+same_or_prior = (
+    (pack == version)
+    or (("-" not in pack) and p_tup <= v_tup)
+    or (p_tup == v_tup and p_pre is not None and v_pre is not None and p_pre[0] == v_pre[0] and p_pre[1] <= v_pre[1])
+)
+check(bool(v_tup) and bool(p_tup) and p_tup[:2] == v_tup[:2] and same_or_prior,
+      "KERNEL_PACK_VERSION (%s) is same major.minor and compatible with XE_SERVE_VERSION (%s)" % (pack, version))
 
 # 3. Same version in the three files audit_static already ties together, re-checked here because the
 #    tarball URL embeds it and a mismatch only shows up as a 404 at install time.
@@ -71,11 +85,11 @@ m_pack_hpp = re.search(r'#define\s+XE_SERVE_KERNEL_PACK_VERSION\s+"v?([^"]+)"', 
 m_cm = re.search(r"project\s*\(\s*xe_serve\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", cmake)
 check(m_hpp is not None and m_hpp.group(1) == version, "src/version.hpp matches install.sh")
 check(m_pack_hpp is not None and m_pack_hpp.group(1) == pack, "src/version.hpp kernel pack matches install.sh")
-check(m_cm is not None and m_cm.group(1) == version, "CMakeLists.txt matches install.sh")
+check(m_cm is not None and m_cm.group(1) == version.split("-", 1)[0], "CMakeLists.txt matches install.sh core version")
 
 # 4. The stamp string carries the kernel pack version, so binary-only patch upgrades reuse local
 #    kernels cleanly while a new pack invalidates stale builds.
-m_src = re.search(r'^SRC_SHA="v([0-9.]+)-abi\d+:', inst, re.M)
+m_src = re.search(r'^SRC_SHA="v([0-9.]+(?:-[A-Za-z0-9.]+)?)-abi\d+:', inst, re.M)
 check(m_src is not None and m_src.group(1) == pack,
       "SRC_SHA version prefix matches KERNEL_PACK_VERSION (got %s, want %s)" % (m_src.group(1) if m_src else "none", pack))
 

@@ -215,8 +215,23 @@ std::string discover_vision_weights_path(const std::string& model_dir,
 // Opens a vision weights file or directory into a SafetensorsStore.
 void open_vision_safetensors(SafetensorsStore& st, const std::string& vision_path);
 
-// Fail-closed validation of all 333 BF16 model.visual.* tensors and exact shapes.
+// Fail-closed validation of all 333 logical model.visual.* tensors and shapes.
+// Accepts native BF16, F16/F32 dense weights, and EXL3 mul1 trellis linear projections
+// (including 128-padded MLP intermediate dims and split attn.{q,k,v}_proj fallback).
 bool validate_vision_safetensors(const SafetensorsStore& st, const Qwen4VisionConfig& cfg, std::string& err);
+
+// Returns the logical BF16 byte size of a named model.visual.* tensor for `cfg` (0 if unknown).
+size_t vision_tensor_bf16_bytes(const Qwen4VisionConfig& cfg, const std::string& name);
+
+// Materializes a validated model.visual.* tensor into `dst[0..expected_elems-1]` as BF16
+// (copying native BF16, converting F16/F32 RTNE, or unpacking EXL3 mul1 trellis + cropping
+// 128-aligned padding). Sets `*out_converted = true` when any conversion/unpack ran.
+void materialize_vision_tensor_bf16(const SafetensorsStore& st,
+                                    const Qwen4VisionConfig& cfg,
+                                    const std::string& name,
+                                    uint16_t* dst,
+                                    size_t expected_elems,
+                                    bool* out_converted = nullptr);
 
 } // namespace vision
 
@@ -315,6 +330,7 @@ private:
     vision::HostWeightLayout host_layout_;
     uint8_t* host_weights_ = nullptr;
     bool host_weights_imported_ = false; // alloc_imported_host() memory, released through free_imported_host()
+    bool converted_weights_ = false;     // true when any F16/F32/EXL3 vision tensor was converted to BF16 at load
     std::vector<float> inv_freq_;
     void* d_arena_ = nullptr;
     size_t arena_bytes_ = 0;

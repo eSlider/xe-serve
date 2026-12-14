@@ -12,6 +12,8 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <vector>
 
 struct JsonVal {
@@ -23,6 +25,13 @@ struct JsonVal {
     std::string str;
     std::vector<JsonVal> arr;
     std::map<std::string, JsonVal> obj;
+    // Order of the keys of an Object. JsonParser records each key once, at its first occurrence, and only when asked
+    // (JsonParser::Order); the XML tool-call branch of parse_tool_call_body fills it by hand and may list a repeated
+    // parameter again, which json_stringify_ordered emits once; other objects leave it empty.
+    // `obj` stays the source of truth: json_stringify() still emits sorted keys, and the order is read by
+    // json_stringify_ordered() and by the Qwen4 render in tokenizer.cpp (tool-call `arguments`, where the key order
+    // the model generated must survive a client round trip so the re-rendered prompt matches).
+    std::vector<std::string> key_order;
 
     bool has(const std::string& k) const { return type == Object && obj.count(k) > 0; }
     const JsonVal& at(const std::string& k) const {
@@ -100,10 +109,19 @@ inline std::string json_escape(const std::string& s) {
 class JsonParser {
     static constexpr int kMaxDepth = 128;
 
+public:
+    // Which objects record their key order in JsonVal::key_order. Default None: nothing is recorded (headers,
+    // configs, ...). All: every object (a string holding one tool call's `arguments`). Arguments: only the
+    // objects below an `arguments` key or below an `input` key whose value is an object (a request body or a
+    // `{"name":...,"arguments":{...}}` tool call that carries tool-call arguments).
+    enum class Order { None, All, Arguments };
+
+private:
     JsonParser(const char* s, size_t n) : s_(s), n_(n), p_(0) {}
     const char* s_;
     size_t n_, p_ = 0;
     bool unique_fields_ = false;
+    Order order_ = Order::None;
 
     void skip_ws() {
         while (p_ < n_ && (s_[p_] == ' ' || s_[p_] == '\n' || s_[p_] == '\r' || s_[p_] == '\t')) ++p_;
@@ -171,7 +189,7 @@ class JsonParser {
         return out;
     }
 
-    JsonVal parse_val(int depth) {
+    JsonVal parse_val(int depth, bool rec = false) {
         if (depth > kMaxDepth) throw std::runtime_error("JSON maximum nesting depth exceeded");
         char c = peek();
         if (c == '"') { JsonVal v; v.type = JsonVal::String; v.str = parse_str(); return v; }
@@ -183,8 +201,14 @@ class JsonParser {
                 std::string k = parse_str();
                 if (peek() != ':') throw std::runtime_error("JSON expected :");
                 ++p_;
-                const bool new_field = v.obj.emplace(std::move(k), parse_val(depth + 1)).second;
+                bool child_rec = rec;
+                if (order_ == Order::Arguments && (k == "arguments" || (k == "input" && peek() == '{'))) child_rec = true;
+                // Duplicate key: the first value wins, as before (emplace never overwrote).
+                auto [it, new_field] = v.obj.try_emplace(std::move(k));
                 if (unique_fields_ && !new_field) throw std::runtime_error("JSON duplicate object key");
+                if (new_field && rec) v.key_order.push_back(it->first);
+                JsonVal val = parse_val(depth + 1, child_rec);
+                if (new_field) it->second = std::move(val);
                 char sep = peek();
                 if (sep == ',') { ++p_; continue; }
                 if (sep == '}') { ++p_; break; }
@@ -197,7 +221,7 @@ class JsonParser {
             JsonVal v; v.type = JsonVal::Array;
             if (peek() == ']') { ++p_; return v; }
             while (true) {
-                v.arr.push_back(parse_val(depth + 1));
+                v.arr.push_back(parse_val(depth + 1, rec));
                 char sep = peek();
                 if (sep == ',') { ++p_; continue; }
                 if (sep == ']') { ++p_; break; }
@@ -251,17 +275,18 @@ public:
     // Whole-document parse: throws on a syntax error and on anything after the first value.
     // parse() stops at the end of the first value and ignores the rest, which is right for embedded
     // fragments but accepts `{"a":1} garbage` as a request body.
-    static JsonVal parse_document(const std::string& s, bool unique_fields = false) {
+    static JsonVal parse_document(const std::string& s, bool unique_fields = false, Order order = Order::None) {
         JsonParser jp(s.data(), s.size());
         jp.unique_fields_ = unique_fields;
-        JsonVal v = jp.parse_val(0);
+        jp.order_ = order;
+        JsonVal v = jp.parse_val(0, order == Order::All);
         jp.skip_ws();
         if (jp.p_ != jp.n_) throw std::runtime_error("JSON unexpected data after the first value");
         return v;
     }
-    static bool try_parse_strict(const std::string& s, JsonVal& out, bool unique_fields = false) {
+    static bool try_parse_strict(const std::string& s, JsonVal& out, bool unique_fields = false, Order order = Order::None) {
         try {
-            out = parse_document(s, unique_fields);
+            out = parse_document(s, unique_fields, order);
             return true;
         } catch (...) {
             return false;
@@ -308,6 +333,51 @@ inline std::string json_stringify(const JsonVal& v) {
         }
     }
     return "null";
+}
+
+// Like json_stringify, but objects that carry a key_order are emitted in that order
+// (keys not in key_order, e.g. added after parsing, follow in sorted order;
+// recorded keys no longer in obj are skipped).
+inline std::string json_stringify_ordered(const JsonVal& v) {
+    switch (v.type) {
+        case JsonVal::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i) out.push_back(',');
+                out += json_stringify_ordered(v.arr[i]);
+            }
+            out.push_back(']');
+            return out;
+        }
+        case JsonVal::Object: {
+            std::string out = "{";
+            bool first = true;
+            size_t emitted = 0;
+            auto emit = [&](const std::string& k, const JsonVal& val) {
+                if (!first) out.push_back(',');
+                first = false;
+                out += json_escape(k);
+                out.push_back(':');
+                out += json_stringify_ordered(val);
+                ++emitted;
+            };
+            std::unordered_set<std::string_view> seen;  // a key listed twice in key_order is emitted once
+            for (const auto& k : v.key_order) {
+                auto it = v.obj.find(k);
+                if (it == v.obj.end() || !seen.insert(it->first).second) continue;
+                emit(it->first, it->second);
+            }
+            if (emitted < v.obj.size()) {
+                for (const auto& kv : v.obj) {
+                    if (!seen.count(kv.first)) emit(kv.first, kv.second);
+                }
+            }
+            out.push_back('}');
+            return out;
+        }
+        default:
+            return json_stringify(v);
+    }
 }
 
 inline std::string json_stringify_py(const JsonVal& v) {

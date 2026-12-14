@@ -85,7 +85,7 @@ inline void i8_expected_shapes(const Meta& meta, bool is_moe, int E, int K, int 
     w_exp = is_moe ? std::vector<int64_t>{E, N, K} : std::vector<int64_t>{N, K};
     if (is_moe)                s_exp = {E, N, G};
     else if (i8_is_g128(meta)) s_exp = {N, G};
-    else                       s_exp = {N};
+    else                       s_exp.assign(1, N); // Avoid GCC 12's -Warray-bounds on a one-element initializer list.
 }
 
 // Full-tensor check of one module against the tier config.json declares for it and the geometry the

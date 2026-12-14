@@ -1194,23 +1194,47 @@ kernel void hf_moe_bucket_count(global const int* Ids, volatile global int* Coun
     if (p < P) atomic_inc(&Counts[hf_moe_bucket_of(Ids[p], E)]);
 }
 
-// One work-item.  Exclusive scan in place (Counts becomes each bucket's write
-// cursor) and one (bucket, start, length) descriptor per tile.
+// Parallel 256-lane exclusive scan in place (Counts becomes each bucket's write cursor)
+// and one (bucket, start, length) descriptor per tile. Bit-identical to the 1-thread scan.
+// Grid: (1, 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void hf_moe_bucket_scan(global int* Counts, global int* Tiles, global int* NTiles,
                                const int B, const int ROWS) {
-    int offset = 0, tile = 0;
-    for (int b = 0; b < B; b++) {
-        const int count = Counts[b];
-        Counts[b] = offset;
-        for (int s = 0; s < count; s += ROWS) {
-            Tiles[3 * tile] = b;
-            Tiles[3 * tile + 1] = offset + s;
-            Tiles[3 * tile + 2] = min(ROWS, count - s);
-            tile++;
+    local int sg_c[16];
+    local int sg_t[16];
+    local int carry_c;
+    local int carry_t;
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    if (lid == 0) { carry_c = 0; carry_t = 0; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int base = 0; base < B; base += 256) {
+        const int b = base + lid;
+        const int c = (b < B) ? Counts[b] : 0;
+        const int t = (c + ROWS - 1) / ROWS;
+        const int c_in = sub_group_scan_inclusive_add(c);
+        const int t_in = sub_group_scan_inclusive_add(t);
+        if (lane == 15) { sg_c[sg] = c_in; sg_t[sg] = t_in; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        int c_pre = carry_c, t_pre = carry_t;
+        for (int i = 0; i < sg; ++i) { c_pre += sg_c[i]; t_pre += sg_t[i]; }
+        const int off   = c_pre + c_in - c;
+        const int tbase = t_pre + t_in - t;
+        if (b < B) {
+            Counts[b] = off;
+            for (int j = 0; j < t; ++j) {
+                const int s = j * ROWS;
+                Tiles[3 * (tbase + j) + 0] = b;
+                Tiles[3 * (tbase + j) + 1] = off + s;
+                Tiles[3 * (tbase + j) + 2] = min(ROWS, c - s);
+            }
         }
-        offset += count;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid == 255) { carry_c = off + c; carry_t = tbase + t; }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
-    NTiles[0] = tile;
+    if (lid == 0) NTiles[0] = carry_t;
 }
 
 kernel void hf_moe_bucket_scatter(global const int* Ids, volatile global int* Cursor, global int* Perm,

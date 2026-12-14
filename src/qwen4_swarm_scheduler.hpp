@@ -26,7 +26,7 @@ namespace xe2 {
 
 inline constexpr int kSwarmMaxSlots = 16;        // lanes per round (one bit each in RoundPlan::active_mask)
 inline constexpr int kMaxMultiSlotVerifyM = 32;  // packed verify rows per round (== Qwen4Engine::kMsRows)
-inline constexpr int kSwarmMaxDraftK = 7;        // per-lane draft rows (DFlash-2 K domain)
+inline constexpr int kSwarmMaxDraftK = 15;       // per-lane draft rows (DFlash-2 K=7 / Glimpse B=16 K=15)
 inline constexpr int kSwarmLegacyMaxSlots = 4;   // C <= 4: uniform cap only (pre-swarm behaviour)
 
 struct SwarmCaps {

@@ -51,6 +51,11 @@ public:
     void accept(int token);
     bool prefix_is_valid(std::string_view text);
     bool complete() const;
+    bool is_thinking() const;
+    // Returns true when thinking is active AND none of the top-k candidate tokens are blocked by
+    // EOS or an invalid post-delimiter JSON suffix. When true, sampling directly from GPU top-k
+    // is mathematically identical to masking the full vocabulary first.
+    bool thinking_topk_unblocked(const float* vals, const int* ids, int k, const std::set<int>& eos);
 
     // Agentic Turbo jump-forward. A row is forced when mask() would leave exactly one finite logit and that
     // token is not in `eos` (|A| == 1, EOS not in A): masked greedy and masked sampling both emit it with

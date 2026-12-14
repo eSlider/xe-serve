@@ -2,7 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "exl3_dense_prefill.hpp"
 #include "gemma4_config.hpp"
+#include "gemma4_exl3.hpp"
 #include "gemma4_prefix_cache.hpp"
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
@@ -24,17 +26,23 @@ struct PackedLinear {
     int K = 0;
     int N = 0;
     int had_block = 128;      // 128 or 64
+    bool is_exl3 = false;
+    std::vector<Q4Exl3Part> exl3_parts; // native EXL3 (mul1) parts (1..3)
 };
 
 struct PackedMoE {
-    void* q_pack = nullptr;   // [E, K/8, N] int32
+    void* q_pack = nullptr;   // [E, K/8, N] int32 (XeBit4) or [E, (K/128)*(2*bits2), N] uint32 (EXL3)
     void* u_pack = nullptr;   // [E, K/64, N] int16
     void* d_row = nullptr;    // [E, N] fp32
     void* bias_corr = nullptr;// [E, N] fp32 or nullptr
+    void* suh = nullptr;      // [E, K] fp16 (EXL3)
+    void* svh = nullptr;      // [E, N] fp16 (EXL3)
     int E = 0;
     int K = 0;
     int N = 0;
     int had_block = 128;
+    bool is_exl3 = false;
+    int exl3_bits2 = 0;
 };
 
 struct Gemma4LayerWeights {
@@ -69,7 +77,8 @@ struct Gemma4LayerWeights {
     void* router_proj = nullptr;              // [E, H] bf16
     void* router_per_expert_scale = nullptr;  // [E] bf16
 
-    PackedMoE exp_gate_up;                    // [E, H/8, 2*I_moe]
+    PackedMoE exp_gate_up;                    // [E, H/8, 2*I_moe] (XeBit4) or gate_proj (EXL3)
+    PackedMoE exp_exl3_up;                    // up_proj (EXL3 MoE)
     PackedMoE exp_down;                       // [E, I_moe/8, H]
     int moe_cache_idx = -1;                  // index into Gemma4Engine::moe_caches_ when cached, else -1
 
@@ -94,9 +103,37 @@ public:
     int max_decode_batch_ = 8;
 
     // Loaded zebin modules & cached kernels
+    std::string kernel_dir_;
     ze_module_handle_t mod_ops_ = nullptr;
     ze_module_handle_t mod_dec_ = nullptr;
     ze_module_handle_t mod_dpas_ = nullptr;
+    ze_module_handle_t mod_exl3_ = nullptr;
+    ze_module_handle_t mod_exl3_128_ = nullptr;
+
+    bool is_exl3_ = false;
+    bool exl3_loaded_ = false;
+    bool has_drafter_ = false;
+    Exl3PrefillDtype exl3_prefill_dtype_ = Exl3PrefillDtype::Auto;
+    bool exl3_dp_enabled_ = false;
+    bool exl3_dp_int8_ = false;
+    Exl3DpKernels exl3_dp_{};
+    Exl3DpScratch exl3_dp_scratch_{};
+    int mlp_inter_stride_ = 0;
+    int moe_inter_stride_ = 0;
+
+    ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
+    ze_kernel_handle_t k_exl3_in_i8_ = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_f16_ = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_gu_f16_ = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_i8_ = nullptr;
+    ze_kernel_handle_t k_exl3_dense_dec_[kExl3NumAllBitrates] = {};
+    ze_kernel_handle_t k_exl3_lmhead_dec_[kExl3NumAllBitrates] = {};
+    ze_kernel_handle_t k_exl3_dense_pre_i8_[kExl3NumI8Bitrates] = {};
+    ze_kernel_handle_t k_exl3_dense_pre_f16_[kExl3NumAllBitrates] = {};
+    ze_kernel_handle_t k_exl3_moe_dec_[kExl3NumMoeBitrates] = {};
+    ze_kernel_handle_t k_exl3_moe_pre_i8_[kExl3NumI8Bitrates] = {};
+    ze_kernel_handle_t k_exl3_moe_pre_f16_[kExl3NumMoeBitrates] = {};
+    ze_kernel_handle_t k_exl3_moe_pre32_f16_[kExl3NumMoeBitrates] = {};
 
     ze_kernel_handle_t k_embed_ = nullptr;
     ze_kernel_handle_t k_rmsnorm_ = nullptr;
@@ -113,6 +150,8 @@ public:
     ze_kernel_handle_t k_attn_su_int8_ = nullptr;
     ze_kernel_handle_t k_attn_pre_su_bf16_ = nullptr;
     ze_kernel_handle_t k_attn_pre_su_int8_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_xmx_su_bf16_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_xmx_su_int8_ = nullptr;
     ze_kernel_handle_t k_gelu_mul_ = nullptr;
     ze_kernel_handle_t k_pre_ffn_triple_ = nullptr;
     ze_kernel_handle_t k_router_gemv_ = nullptr;
@@ -178,7 +217,9 @@ public:
     void* ple_embeddings_[2] = {}; // token table split at vocab_size / 2
     void* ple_model_projection_ = nullptr;
     void* ple_projection_norm_ = nullptr;
-    void* embed_tokens_ = nullptr; // [V, H] bf16 (also tied lm_head!)
+    void* embed_tokens_ = nullptr; // [V, H] bf16 (GPU tied lm_head / DFlash, or nullptr when host-resident EXL3)
+    PackedLinear lm_head_exl3_;    // native EXL3 lm_head when present in checkpoint (bits2 in {8,10,12,16})
+    std::vector<uint16_t> h_embed_tokens_; // host-resident [V, H] BF16 when embed_tokens_ == nullptr
     void* final_norm_ = nullptr;   // [H] bf16
     std::unordered_map<int, void*> signs_by_k_; // K -> int8[K] on device
     std::vector<Gemma4LayerWeights> layers_;
@@ -232,11 +273,28 @@ public:
     void* d_moe_xi8_ = nullptr;      // int8[2 * max_batch * top_k, H]
     void* d_moe_sx_ = nullptr;       // fp32[max_batch * top_k]
 
+    // Native EXL3 static scratch buffers (allocated only when is_exl3_)
+    void* d_exl3_strip_ = nullptr;     // exl3_dp_scratch_bytes() L2-resident dequantized weight strip
+    void* d_exl3_a_f16_ = nullptr;     // fp16[max_batch, max_k]
+    void* d_exl3_sx_ = nullptr;        // fp32[(max_k/128) * max_batch]
+    void* d_exl3_xhat_ = nullptr;      // fp32[max_batch]
+    void* d_exl3_part_out_ = nullptr;  // bf16[max_batch, max_part_n]
+    void* d_exl3_zero_id_ = nullptr;   // int32[16] all zeros for fused single-expert EXL3 decode
+    void* d_exl3_grp_table_ = nullptr; // int32[17 * 4] constant group descriptors for M=1..16 fused EXL3 decode
+    void* d_exl3_moe_a_f16_ = nullptr; // fp16[2 * P_max, max(H, moe_inter_stride_)]
+    void* d_exl3_moe_sx_ = nullptr;    // fp32[(max_k_moe/128) * P_max]
+    void* d_exl3_moe_xhat_ = nullptr;  // fp32[P_max]
+    void* d_exl3_moe_g_ = nullptr;     // bf16[P_max, moe_inter_stride_]
+    void* d_exl3_moe_u_ = nullptr;     // bf16[P_max, moe_inter_stride_]
+
     // Pinned host staging for zero-overhead step I/O
     int* h_tok_ids_ = nullptr;
     int* h_positions_ = nullptr;
     int* h_out_tok_ = nullptr;
     int host_ring_idx_ = 0;
+    uint16_t* h_graph_embed_ = nullptr;   // pinned [max_decode_batch, H] BF16 for host-embed graph replay
+    uint16_t* h_prefill_embed_ = nullptr; // pinned [8 * max_batch, H] BF16 ring for host-embed prefill
+    int embed_ring_idx_ = 0;
     // Pre-recorded M=1 decode Graph Replay command lists for 6 split-KV buckets:
     // bucket 0: 0..127 (ns_sliding=1, ns_full=1); bucket 1: 128..2047 (16/8);
     // bucket 2: 2048..8191 (16/16); bucket 3: 8192..32767 (16/32);
@@ -339,6 +397,9 @@ public:
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
+        if (lm_head_exl3_.is_exl3 && cfg_.final_logit_softcapping > 0.0f) {
+            gemma4_apply_logit_softcap(dst, (size_t)rows * (size_t)cfg_.vocab_size, cfg_.final_logit_softcapping);
+        }
     }
     // Scores rows [row0, row0 + rows) of the latest non-verify prefill forward.
     void read_prefill_logits_rows(int row0, int rows, float* dst);
@@ -346,11 +407,16 @@ public:
 private:
     int eval_prefill_rows_ = 0; // rows in d_hidden_ from the latest successful non-verify forward
     void load_kernels(const std::string& kernel_dir);
+    void load_exl3_kernels();
     void load_config_and_weights(const std::string& model_dir);
     void alloc_scratch_and_kv();
     void init_t2_cache(const std::string& model_dir, bool allow_t2_default, bool has_drafter);
     std::vector<std::array<void*, kGemma4T2Planes>> t2_planes_; // device K / V / scale buffer per t2 owner
+    void fill_host_embed_rows(const int* tok_ids, int M, uint16_t* dst_bf16) const;
     void launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8 = false, bool m_inv = false);
+    void launch_exl3_linear(const PackedLinear& lin, void* x, void* out, int M, bool m_inv);
+    void launch_exl3_lm_head(void* h_norm, void* logits_out, int M);
+    void launch_exl3_moe(const Gemma4LayerWeights& lw, int M, bool force_prefill);
     void init_moe_cache();
     bool moe_cache_route(const Gemma4LayerWeights& lw, int M);
     bool moe_cache_route_range(const Gemma4LayerWeights& lw, int pair0, int pairs, bool count_stats, bool via_bcs);

@@ -233,6 +233,9 @@ Qwen3DFlash2Drafter::Qwen3DFlash2Drafter(Qwen3HybridEngine& target,
     if (has_c_lmhead_) {
         head_kind_ = HeadKind::CompactCInt4;
         head_v_ = c_lmhead_.N;
+    } else if (target_.is_exl3_) {
+        throw std::runtime_error("Fail-closed: a native EXL3 target has no BF16/INT8 lm_head to share: pass --dflash2-lmhead "
+                                 "(compact C-INT4 head) with --dflash on an EXL3 Qwen3 checkpoint");
     } else if (target_.ensure_lm_head_i8()) {
         const bool want_compact = env_flag_q3df("XE_DFLASH_COMPACT",
                                                 cfg_.vocab_size > 65536 || !vocab_map_path.empty());

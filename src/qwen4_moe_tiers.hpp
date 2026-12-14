@@ -442,21 +442,43 @@ public:
     MoeTierStore(int E, std::vector<std::vector<MoeColdRow>> cold, const std::vector<std::string>& shard_paths,
                  int host_slots, int ring_slots, const AllocHost& alloc, const uint8_t* probe_expect,
                  int threads = 8, const char* force_mode = nullptr,
-                 const AllocHost& alloc_imported = nullptr, const FreeHost& free_imported = nullptr)
-        : E_(E), cold_(std::move(cold)), host_(E * (int)cold_.size(), host_slots), ring_slots_(ring_slots), pool_(threads),
+                 const AllocHost& alloc_imported = nullptr, const FreeHost& free_imported = nullptr,
+                 std::vector<std::vector<size_t>> packed_sub_off = {})
+        : E_(E), cold_(std::move(cold)), packed_sub_off_(std::move(packed_sub_off)),
+          host_(E * (int)cold_.size(), host_slots), ring_slots_(ring_slots), pool_(threads),
           free_imported_(free_imported) {
         try {
         if (E_ <= 0 || cold_.empty() || ring_slots_ < 2 || ring_slots_ % 2 != 0) throw std::invalid_argument("MoeTierStore: bad geometry");
         size_t max_slot = 0;
         roff_.resize(cold_.size());
-        for (size_t l = 0; l < cold_.size(); ++l) {
-            size_t off = 0;
-            for (const auto& row : cold_[l]) {
-                if (row.per_expert == 0) throw std::invalid_argument("MoeTierStore: zero-byte cold row");
-                roff_[l].push_back(off);
-                off += moe_row_region_bytes(row.per_expert);
+        if (!packed_sub_off_.empty()) {
+            if (packed_sub_off_.size() != cold_.size()) throw std::invalid_argument("MoeTierStore: packed_sub_off layer count mismatch");
+            for (size_t l = 0; l < cold_.size(); ++l) {
+                if (cold_[l].size() != 1 || cold_[l][0].per_expert == 0) {
+                    throw std::invalid_argument("MoeTierStore: packed mode needs 1 non-empty cold record per layer");
+                }
+                if ((cold_[l][0].base_off % kMoeIoAlign) != 0 || (cold_[l][0].per_expert % kMoeIoAlign) != 0) {
+                    throw std::invalid_argument("MoeTierStore: packed record must be 4 KiB aligned");
+                }
+                if (packed_sub_off_[l].empty()) {
+                    throw std::invalid_argument("MoeTierStore: empty packed_sub_off for layer");
+                }
+                for (size_t so : packed_sub_off_[l]) {
+                    if (so >= cold_[l][0].per_expert) throw std::invalid_argument("MoeTierStore: packed sub-offset out of bounds");
+                }
+                roff_[l].push_back(0);
+                max_slot = std::max(max_slot, cold_[l][0].per_expert);
             }
-            max_slot = std::max(max_slot, off);
+        } else {
+            for (size_t l = 0; l < cold_.size(); ++l) {
+                size_t off = 0;
+                for (const auto& row : cold_[l]) {
+                    if (row.per_expert == 0) throw std::invalid_argument("MoeTierStore: zero-byte cold row");
+                    roff_[l].push_back(off);
+                    off += moe_row_region_bytes(row.per_expert);
+                }
+                max_slot = std::max(max_slot, off);
+            }
         }
         slot_bytes_ = moe_align_up(max_slot);
         for (const auto& path : shard_paths) {
@@ -564,7 +586,9 @@ public:
     size_t slot_bytes() const { return slot_bytes_; }
     bool using_imported_host() const { return using_imported_host_; }
     int host_slots() const { return host_.slots(); }
-    int tensors(int layer) const { return (int)cold_.at(layer).size(); }
+    int tensors(int layer) const {
+        return !packed_sub_off_.empty() ? (int)packed_sub_off_.at(layer).size() : (int)cold_.at(layer).size();
+    }
     const MoeHostTier& host() const { return host_; }
     const MoeTierStats& stats_decode() const { return dec_; }
     const MoeTierStats& stats_prefill() const { return pre_; }
@@ -800,6 +824,7 @@ private:
     static constexpr int kChunk = 256;
     int E_;
     std::vector<std::vector<MoeColdRow>> cold_;
+    std::vector<std::vector<size_t>> packed_sub_off_;
     std::vector<std::vector<size_t>> roff_;
     MoeHostTier host_;
     int ring_slots_;
@@ -824,7 +849,12 @@ private:
     uint64_t offset_of(int layer, int e, int t) const { return cold_[layer][t].base_off + (uint64_t)e * cold_[layer][t].per_expert; }
     size_t skew_of(int layer, int e, int t) const { return (size_t)(offset_of(layer, e, t) % kMoeIoAlign); }
     void fill_out(int layer, int e, uint8_t* base, const uint8_t** out) const {
-        for (int t = 0; t < tensors(layer); ++t) out[t] = base + roff_[layer][t] + skew_of(layer, e, t);
+        if (!packed_sub_off_.empty()) {
+            const auto& subs = packed_sub_off_[layer];
+            for (size_t t = 0; t < subs.size(); ++t) out[t] = base + subs[t];
+            return;
+        }
+        for (size_t t = 0; t < cold_[layer].size(); ++t) out[t] = base + roff_[layer][t] + skew_of(layer, e, (int)t);
     }
     void add_job(std::vector<MoePreadPool::Job>& jobs, MoeIoMode mode, const MoeColdRow& row, uint64_t off, size_t skew, uint8_t* region) const {
         MoePreadPool::Job j;
@@ -849,8 +879,8 @@ private:
         jobs.push_back(j);
     }
     void add_jobs(std::vector<MoePreadPool::Job>& jobs, int layer, int e, uint8_t* base) const {
-        for (int t = 0; t < tensors(layer); ++t)
-            add_job(jobs, mode_, cold_[layer][t], offset_of(layer, e, t), skew_of(layer, e, t), base + roff_[layer][t]);
+        for (size_t t = 0; t < cold_[layer].size(); ++t)
+            add_job(jobs, mode_, cold_[layer][t], offset_of(layer, e, (int)t), skew_of(layer, e, (int)t), base + roff_[layer][t]);
     }
     bool start_io_slice(const MoeIoPlan& io, int first, int last, MoeTierStats& st) {
         const int n = (int)io.ready.size();

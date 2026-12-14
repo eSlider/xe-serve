@@ -37,6 +37,17 @@ Apply these silicon-proven priorities on Day 0 instead of rediscovering them:
   2. Tier drafting by card VRAM: **MTP (`K=2..3`) + Suffix** on `10–16 GB` cards (zero extra drafter VRAM, maximizing MoE cache slots); **DFlash-2 / XeDraft (`5L` W8A16, independent drafter graph replay, engine-as-teacher)** + `C=16` Swarm on `24–32 GB` & `2× TP=2`. Skip GDN tree drafting (adaptive chains beat 16-row GDN trees by `12–37%`).
   3. Qualify with `--eval-prefill-logits` full-vocab KL + `--nc2-known-bad` (`tests/quality_gate_suite.py`) and cross-release real-sampling benchmarks (`tools/xe_release_bench.py`).
 
+### EXL3 (`mul1`) checkpoints (`v0.15.0`)
+
+A model that ships as an open EXL3 checkpoint needs no converter: wire the loader (`src/*_exl3.hpp`) and keep these gates.
+
+- **`mul1` only.** Reject any other codebook, an expert bitrate outside `2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 5.0 / 6.0`, and mixed `q/k/v` storage with a message that names the tensor. Never read the format from a filename or shape.
+- **Load-time spill gate.** Every new EXL3 kernel passes the build-time 0-spill check on `bmg_g21` and `bmg_g31`, plus `zeKernelGetProperties().spillMemSize == 0` when the module loads. Add the module to the required list in the kernel manifest (`29` required modules, `87` files in `v0.15.0`).
+- **L2-Strip dense prefill.** Dense prefill goes through `exl3_dense_prefill_l2` (dequantize once into L2, one XMX GEMM). Pick the dtype per engine and register it in `--exl3-prefill-dtype auto`: INT8 on Qwen3.8-27B and Llama-3.1 8B, exact FP16 on Gemma-4 12B (its `48`-layer residual + softcap amplifies INT8 noise). Gate any new engine on a KL check against the FP16 path before choosing INT8.
+- **Vision.** Embedded non-BF16 `model.visual.*` tensors auto-disable vision (`[Vision] Auto-disabled ...`); a BF16 sidecar re-enables it.
+- **`--tp 2`** stays Qwen4-only; other engines reject it at CLI validation.
+- Add the family to `docs/EXL3-CONVERSION-GUIDE.md` (ready checkpoint, launch recipe, prefill dtype row).
+
 ## 1. Fail-closed `config.json` / `model_type` detection
 
 `src/main.cpp` owns CLI model detection. Current behavior:
@@ -109,6 +120,13 @@ When wiring an engine, document and test:
 9. support or explicit rejection of TP, PP, prefix cache, MTP, DFlash, structured output, vision, and multi-slot batching.
 
 Unsupported combinations must fail at CLI/config validation time where possible. “Silently ignored” is not acceptable.
+
+## 4b. Quantization format priority: EXL3-first (`v0.15.0+`)
+
+**Every new model family added to `xe-serve` should target native `EXL3 (mul1)` first** (not a bespoke scalar converter):
+- Reuse `qwen4_exl3` / `qwen4_exl3_decode128` (`0 B` spill) for decode and `src/exl3_dense_prefill.hpp` (`exl3_dense_prefill_l2`) for L2-Strip dense prefill (`auto` INT8 strips for `<= 5 bpw` when `3 × 2048` KL vs exact FP16 is `<= 2.0e-3`; keep exact FP16 on `auto` if deep BF16 residual + logit softcap amplifies INT8 noise, as on Gemma-4 12B).
+- Enforce fail-closed checks: `mul1` codebook only, supported bitrates (`2.0/2.5/3.0/3.5/4.0/5.0/6.0`), matched `q/k/v` storage, load-time `spillMemSize == 0`, and clean auto-disable of incompatible embedded vision/MTP sidecars when not explicitly requested.
+- See `skills/xe-serve-quantization-and-moe-offload/SKILL.md` for the full EXL3-first rationale (27-checkpoint Pareto across 6 formats) and measured dead ends to avoid.
 
 ## 5. Kernels and static gates
 

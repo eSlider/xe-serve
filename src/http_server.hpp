@@ -4,6 +4,7 @@
 #pragma once
 #include "qwen4_image_cache.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "queue_wait_stats.hpp"
 #include "response_history.hpp"
 #include "sampler.hpp"
 #include "structured_output.hpp"
@@ -13,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -29,6 +31,7 @@ struct GenerateRequest {
     std::vector<int32_t> prompt_ids;
     std::vector<RequestImage> images;
     int max_tokens = 512;
+    bool max_tokens_defaulted = false; // the client sent no max_tokens / max_completion_tokens (observability only)
     xe2::SamplingParams sampling;
     std::shared_ptr<xe2::StructuredOutput> structured;
     std::vector<std::string> stop_strings;
@@ -131,6 +134,7 @@ struct HttpServerConfig {
     std::function<xe2::Q4CaptureRefusalStats()> prefix_cache_refusals;
     // Unified KV pool scheduler counter. Null when the backend has no unified paged KV pool.
     std::function<uint64_t()> kv_pool_exhausted;
+    std::shared_ptr<const xe2::QueueWaitStats> queue_wait; // scheduler queue gauges/histogram for /metrics; null = not exported
     // Largest prompt+generation (tokens) the backend's unified KV pool can hold for one request; 0 or a null
     // function = no limit beyond max_seq. A prompt that cannot fit is the client's input, so it is refused
     // with HTTP 400 before any response header is sent, and max_tokens is clamped to what remains.

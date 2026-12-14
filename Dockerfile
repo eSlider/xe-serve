@@ -55,7 +55,7 @@ RUN set -eux; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
     case ",${KERNEL_DEVS}," in \
         *,acm_g10,*) test "${count}" -ge 1 ;; \
-        *)           test "${count}" -ge 78 ;; \
+        *)           test "${count}" -ge 87 ;; \
     esac
 
 FROM ubuntu:26.04 AS runtime

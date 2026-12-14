@@ -17,7 +17,7 @@ namespace xe2 {
 
 struct SamplingParams {
     float temperature = 0.0f; // 0.0 => greedy argmax (exactness checks only)
-    float top_p = 1.0f;       // (0, 1]
+    float top_p = 1.0f;       // HTTP [0, 1] (0 keeps the best token), CLI (0, 1]
     int   top_k = 0;          // 0 => disabled
     uint64_t seed = 42;
     float min_p = 0.0f;

@@ -171,6 +171,24 @@ def main():
               and minfo["quantization"]["declared_groups"] == 1
               and minfo["quantization"]["shape_fallback_groups"] == 0)
 
+
+        mtp_dir, mtp_base = packed_dir(tmp, "mtp_sidecar", bits=4, k=64,
+                                       base="mtp.hyper_connection_mixer.proj")
+        mtp_cfg = json.loads((mtp_dir / "config.json").read_text())
+        mtp_cfg["quantization_config"] = {
+            "quant_method": "xebit_mixed",
+            "group_size": 16,
+            "dense_bits": {"hc": 16, "qsa": 8, "gdn": 4, "shared": 4},
+        }
+        (mtp_dir / "config.json").write_text(json.dumps(mtp_cfg))
+        mtp_info = xe_census.parse_safetensors_dir(mtp_dir)
+        check("packed MTP sidecars ignore main dense_bits and accept 4-bit shape ratio",
+              mtp_info["warnings"] == []
+              and mtp_info["quantization"]["shape_fallback_groups"] == 0
+              and mtp_info["quantization"]["declared_groups"] == 1)
+        check("main decoder dense_bits remain strict",
+              xe_census.declared_xebit_bits("model.layers.0.self_attn.q_proj", mtp_cfg["quantization_config"]) == 8)
+
         cli = subprocess.run([sys.executable, str(REPO / "tools" / "xe_census.py"), str(moe), "--json"],
                              capture_output=True, text=True)
         payload = json.loads(cli.stdout) if cli.returncode == 0 else {}

@@ -145,6 +145,7 @@ int main() {
         dur("1h30", 0.0, false, "a trailing number with no unit is rejected");
     }
 
+    check(cli_value("log-requests") == CliValue::Flag, "log-requests is a boolean flag, so --config accepts it");
     check(cli_value("default-max-tokens") == CliValue::Integer,
           "default-max-tokens is registered as an Integer option for --config");
 

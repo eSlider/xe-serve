@@ -10,13 +10,17 @@
 #include "json_mini.hpp"
 #include "qwen4_prefix_cache.hpp" // Q4PrefixCache::select_budget_bytes: one host-RAM budget rule for both Tier-2 caches
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace xe2 {
 
@@ -218,9 +222,11 @@ PackedMoE load_moe_experts(L0Runtime& l0, const SafetensorsStore& st, StagingBuf
     out.u_pack = l0.alloc_device(u_bytes, 64);
     out.d_row  = l0.alloc_device(d_bytes, 64);
 
-    // Stage in chunks of 16 experts to keep pinned RAM bounded (~32 MiB)
-    const int CHUNK = 16;
+    // Stage in chunks of 32 experts packed in parallel across CPU workers to hide unpack latency.
+    const int CHUNK = 32;
     stage.ensure((size_t)CHUNK * (per_e_q + per_e_u + per_e_d));
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int max_workers = std::max(1, std::min(16, hw ? (int)hw : 4));
 
     for (int e0 = 0; e0 < E; e0 += CHUNK) {
         int ec = std::min(CHUNK, E - e0);
@@ -228,13 +234,41 @@ PackedMoE load_moe_experts(L0Runtime& l0, const SafetensorsStore& st, StagingBuf
         uint8_t* su_base = sq_base + (size_t)ec * per_e_q;
         uint8_t* sd_base = su_base + (size_t)ec * per_e_u;
 
-        for (int j = 0; j < ec; ++j) {
-            int e = e0 + j;
-            int32_t* qd = reinterpret_cast<int32_t*>(sq_base + (size_t)j * per_e_q);
-            int16_t* ud = reinterpret_cast<int16_t*>(su_base + (size_t)j * per_e_u);
-            float*   dd = reinterpret_cast<float*>(sd_base + (size_t)j * per_e_d);
-
-            pack_gemma4_moe_expert(st, layer_pfx, e, K, N_single, fuse_gate_up, qd, ud, dd);
+        const int nt = std::min(max_workers, ec);
+        if (nt <= 1) {
+            for (int j = 0; j < ec; ++j) {
+                int e = e0 + j;
+                int32_t* qd = reinterpret_cast<int32_t*>(sq_base + (size_t)j * per_e_q);
+                int16_t* ud = reinterpret_cast<int16_t*>(su_base + (size_t)j * per_e_u);
+                float*   dd = reinterpret_cast<float*>(sd_base + (size_t)j * per_e_d);
+                pack_gemma4_moe_expert(st, layer_pfx, e, K, N_single, fuse_gate_up, qd, ud, dd);
+            }
+        } else {
+            std::atomic<int> next_j{0};
+            std::mutex err_mu;
+            std::exception_ptr first_err;
+            std::vector<std::thread> workers;
+            workers.reserve((size_t)nt);
+            for (int t = 0; t < nt; ++t) {
+                workers.emplace_back([&]() {
+                    try {
+                        for (;;) {
+                            int j = next_j.fetch_add(1, std::memory_order_relaxed);
+                            if (j >= ec) break;
+                            int e = e0 + j;
+                            int32_t* qd = reinterpret_cast<int32_t*>(sq_base + (size_t)j * per_e_q);
+                            int16_t* ud = reinterpret_cast<int16_t*>(su_base + (size_t)j * per_e_u);
+                            float*   dd = reinterpret_cast<float*>(sd_base + (size_t)j * per_e_d);
+                            pack_gemma4_moe_expert(st, layer_pfx, e, K, N_single, fuse_gate_up, qd, ud, dd);
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!first_err) first_err = std::current_exception();
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+            if (first_err) std::rethrow_exception(first_err);
         }
         l0.h2d(static_cast<uint8_t*>(out.q_pack) + (size_t)e0 * per_e_q, sq_base, (size_t)ec * per_e_q);
         l0.h2d(static_cast<uint8_t*>(out.u_pack) + (size_t)e0 * per_e_u, su_base, (size_t)ec * per_e_u);
@@ -265,13 +299,256 @@ void* upload_raw(L0Runtime& l0, const SafetensorsStore& st, const std::string& n
     return dev;
 }
 
+std::vector<uint16_t> read_bf16_vec_flex(const SafetensorsStore& st, const std::string& name, size_t expected_elems) {
+    const auto& tv = st.get(name);
+    size_t elems = 1;
+    for (int64_t s : tv.shape) elems *= (size_t)s;
+    if (expected_elems > 0 && elems != expected_elems) {
+        throw std::runtime_error("Fail-closed element count mismatch for " + name +
+                                 ": expected " + std::to_string(expected_elems) +
+                                 ", got " + std::to_string(elems));
+    }
+    std::vector<uint16_t> out(elems);
+    if (tv.dtype == "BF16") {
+        std::memcpy(out.data(), tv.data, elems * sizeof(uint16_t));
+    } else if (tv.dtype == "F16") {
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data);
+        for (size_t i = 0; i < elems; ++i) out[i] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(src[i]));
+    } else if (tv.dtype == "F32") {
+        const float* src = reinterpret_cast<const float*>(tv.data);
+        for (size_t i = 0; i < elems; ++i) out[i] = exl3_f32_to_bf16_rtne(src[i]);
+    } else {
+        throw std::runtime_error("Fail-closed dtype mismatch for " + name + ": expected BF16/F16/F32, got " + tv.dtype);
+    }
+    return out;
+}
+
+void* upload_raw_bf16_flex(L0Runtime& l0, const SafetensorsStore& st, const std::string& name, size_t expected_elems) {
+    const auto& tv = st.get(name);
+    if (tv.dtype == "BF16") {
+        return upload_raw(l0, st, name, "BF16", expected_elems);
+    }
+    std::vector<uint16_t> buf = read_bf16_vec_flex(st, name, expected_elems);
+    void* dev = l0.alloc_device(buf.size() * sizeof(uint16_t), 64);
+    l0.h2d(dev, buf.data(), buf.size() * sizeof(uint16_t));
+    l0.sync(); // Sync before host conversion buffer is destroyed.
+    return dev;
+}
+
+std::vector<uint16_t> exl3_read_f16_vec_g4(const SafetensorsStore& st, const std::string& key,
+                                           size_t expected_elems, size_t logical_elems) {
+    const auto& tv = st.get(key);
+    size_t elems = 1;
+    for (int64_t s : tv.shape) elems *= (size_t)s;
+    if (elems != expected_elems) {
+        throw std::runtime_error("Fail-closed EXL3 scale shape mismatch for " + key +
+                                 ": expected " + std::to_string(expected_elems) + ", got " + std::to_string(elems));
+    }
+    std::vector<uint16_t> out(expected_elems);
+    if (tv.dtype == "F16") {
+        std::memcpy(out.data(), tv.data, expected_elems * sizeof(uint16_t));
+    } else if (tv.dtype == "BF16") {
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data);
+        for (size_t i = 0; i < expected_elems; ++i) out[i] = exl3_f32_to_f16(exl3_bf16_to_f32(src[i]));
+    } else if (tv.dtype == "F32") {
+        const float* src = reinterpret_cast<const float*>(tv.data);
+        for (size_t i = 0; i < expected_elems; ++i) out[i] = exl3_f32_to_f16(src[i]);
+    } else {
+        throw std::runtime_error("Fail-closed EXL3 scale dtype for " + key + ": " + tv.dtype);
+    }
+    // Zero any padded lanes beyond the logical Gemma-4 dimension so padded channels contribute exact 0.
+    for (size_t i = logical_elems; i < expected_elems; ++i) out[i] = 0u;
+    return out;
+}
+
+PackedLinear load_exl3_linear_g4(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                 const std::vector<std::string>& prefixes,
+                                 int logical_K, const std::vector<int>& logical_Ns) {
+    if (prefixes.empty() || prefixes.size() != logical_Ns.size()) {
+        throw std::runtime_error("Fail-closed: load_exl3_linear_g4 prefix/N count mismatch");
+    }
+    struct HostPart {
+        int bits2 = 0;
+        int K = 0;
+        int N = 0;
+        std::vector<uint16_t> suh;
+        std::vector<uint16_t> svh;
+        std::vector<uint32_t> w_pack;
+    };
+    std::vector<HostPart> hparts;
+    hparts.reserve(prefixes.size());
+
+    int padded_K = 0;
+    int total_N = 0;
+    for (size_t i = 0; i < prefixes.size(); ++i) {
+        const std::string& p = prefixes[i];
+        const auto& meta = ecfg.require_exl3_mul1(p);
+        const auto& tv_tr = st.get(p + ".trellis");
+        if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3) {
+            throw std::runtime_error("Fail-closed EXL3 trellis shape/dtype for " + p);
+        }
+        const int full_K = (int)tv_tr.shape[0] * 16;
+        const int full_N = (int)tv_tr.shape[1] * 16;
+        const int words_per_tile = (int)tv_tr.shape[2];
+        gemma4_exl3_check_dims(p, full_K, full_N, logical_K, logical_Ns[i]);
+        if (words_per_tile != 8 * meta.bits2) {
+            throw std::runtime_error("Fail-closed EXL3 trellis width mismatch for " + p +
+                                     ": got " + std::to_string(words_per_tile) + ", expected " + std::to_string(8 * meta.bits2));
+        }
+        if (padded_K == 0) padded_K = full_K;
+        else if (padded_K != full_K) throw std::runtime_error("Fail-closed EXL3 K mismatch across fused parts at " + p);
+
+        HostPart hp;
+        hp.bits2 = meta.bits2;
+        hp.K = full_K;
+        hp.N = full_N;
+        hp.suh = exl3_read_f16_vec_g4(st, p + ".suh", (size_t)full_K, (size_t)logical_K);
+        hp.svh = exl3_read_f16_vec_g4(st, p + ".svh", (size_t)full_N, (size_t)logical_Ns[i]);
+        exl3_pack_supertile(reinterpret_cast<const uint16_t*>(tv_tr.data), full_K, full_N, meta.bits2, hp.w_pack);
+        total_N += full_N;
+        hparts.push_back(std::move(hp));
+    }
+
+    // Opportunistic lossless fusion: when consecutive parts share identical bits2 and bitwise-identical suh,
+    // concatenate w_pack and svh along N into one single-launch Q4Exl3Part (zero d2d_2d, single H128 pass).
+    std::vector<HostPart> merged;
+    merged.reserve(hparts.size());
+    for (auto& hp : hparts) {
+        if (!merged.empty() && merged.back().bits2 == hp.bits2 && merged.back().suh == hp.suh) {
+            auto& dst = merged.back();
+            const int rows = (dst.K / 128) * exl3_rows_per_blk(dst.bits2);
+            const int n0 = dst.N;
+            const int n1 = hp.N;
+            const int n_new = n0 + n1;
+            std::vector<uint32_t> cat((size_t)rows * (size_t)n_new);
+            for (int r = 0; r < rows; ++r) {
+                std::memcpy(cat.data() + (size_t)r * n_new,      dst.w_pack.data() + (size_t)r * n0, (size_t)n0 * sizeof(uint32_t));
+                std::memcpy(cat.data() + (size_t)r * n_new + n0, hp.w_pack.data()  + (size_t)r * n1, (size_t)n1 * sizeof(uint32_t));
+            }
+            dst.w_pack = std::move(cat);
+            dst.svh.insert(dst.svh.end(), hp.svh.begin(), hp.svh.end());
+            dst.N = n_new;
+        } else {
+            merged.push_back(std::move(hp));
+        }
+    }
+
+    PackedLinear lin;
+    lin.is_exl3 = true;
+    lin.K = padded_K;
+    lin.N = total_N;
+    lin.had_block = 128;
+    lin.exl3_parts.reserve(merged.size());
+    int col_off = 0;
+    for (const auto& mp : merged) {
+        Q4Exl3Part part;
+        part.bits2 = mp.bits2;
+        part.K = mp.K;
+        part.N = mp.N;
+        part.col_offset = col_off;
+        part.suh = l0.alloc_device(mp.suh.size() * sizeof(uint16_t), 64);
+        part.svh = l0.alloc_device(mp.svh.size() * sizeof(uint16_t), 64);
+        part.w_pack = l0.alloc_device(mp.w_pack.size() * sizeof(uint32_t), 64);
+        l0.h2d(part.suh, mp.suh.data(), mp.suh.size() * sizeof(uint16_t));
+        l0.h2d(part.svh, mp.svh.data(), mp.svh.size() * sizeof(uint16_t));
+        l0.h2d(part.w_pack, mp.w_pack.data(), mp.w_pack.size() * sizeof(uint32_t));
+        l0.sync(); // Sync before host vectors are destroyed.
+        col_off += part.N;
+        lin.exl3_parts.push_back(part);
+    }
+    return lin;
+}
+
+PackedMoE load_exl3_moe_proj_g4(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                StagingBuf& stage, const std::string& layer_pfx,
+                                const std::string& proj_name, int E,
+                                int logical_K, int logical_N) {
+    const int bits2 = gemma4_exl3_validate_uniform_moe_layer(ecfg, layer_pfx, proj_name, E);
+    const int K = gemma4_exl3_pad128(logical_K);
+    const int N = gemma4_exl3_pad128(logical_N);
+    const size_t w_words = exl3_supertile_words(K, N, bits2);
+    const size_t per_e_w = w_words * sizeof(uint32_t);
+    const size_t per_e_su = (size_t)K * sizeof(uint16_t);
+    const size_t per_e_sv = (size_t)N * sizeof(uint16_t);
+
+    PackedMoE out;
+    out.is_exl3 = true;
+    out.exl3_bits2 = bits2;
+    out.E = E;
+    out.K = K;
+    out.N = N;
+    out.had_block = 128;
+    out.q_pack = l0.alloc_device((size_t)E * per_e_w, 64);
+    out.suh    = l0.alloc_device((size_t)E * per_e_su, 64);
+    out.svh    = l0.alloc_device((size_t)E * per_e_sv, 64);
+
+    const int CHUNK = 32;
+    stage.ensure((size_t)CHUNK * (per_e_w + per_e_su + per_e_sv));
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int max_workers = std::max(1, std::min(16, hw ? (int)hw : 4));
+    for (int e0 = 0; e0 < E; e0 += CHUNK) {
+        const int ec = std::min(CHUNK, E - e0);
+        uint8_t* sw_base = stage.ptr;
+        uint8_t* su_base = sw_base + (size_t)ec * per_e_w;
+        uint8_t* sv_base = su_base + (size_t)ec * per_e_su;
+        auto pack_one = [&](int j) {
+            const int e = e0 + j;
+            const std::string ep = layer_pfx + ".experts." + std::to_string(e) + "." + proj_name;
+            const auto& tv_tr = st.get(ep + ".trellis");
+            if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3 ||
+                (int)tv_tr.shape[0] * 16 != K || (int)tv_tr.shape[1] * 16 != N ||
+                (int)tv_tr.shape[2] != 8 * bits2) {
+                throw std::runtime_error("Fail-closed EXL3 MoE trellis mismatch at " + ep);
+            }
+            exl3_pack_supertile_into(reinterpret_cast<const uint16_t*>(tv_tr.data), K, N, bits2,
+                                     reinterpret_cast<uint32_t*>(sw_base + (size_t)j * per_e_w), 1);
+            auto su = exl3_read_f16_vec_g4(st, ep + ".suh", (size_t)K, (size_t)logical_K);
+            auto sv = exl3_read_f16_vec_g4(st, ep + ".svh", (size_t)N, (size_t)logical_N);
+            std::memcpy(su_base + (size_t)j * per_e_su, su.data(), per_e_su);
+            std::memcpy(sv_base + (size_t)j * per_e_sv, sv.data(), per_e_sv);
+        };
+        const int nt = std::min(max_workers, ec);
+        if (nt <= 1) {
+            for (int j = 0; j < ec; ++j) pack_one(j);
+        } else {
+            std::atomic<int> next_j{0};
+            std::mutex err_mu;
+            std::exception_ptr first_err;
+            std::vector<std::thread> workers;
+            workers.reserve((size_t)nt);
+            for (int t = 0; t < nt; ++t) {
+                workers.emplace_back([&]() {
+                    try {
+                        for (;;) {
+                            int j = next_j.fetch_add(1, std::memory_order_relaxed);
+                            if (j >= ec) break;
+                            pack_one(j);
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!first_err) first_err = std::current_exception();
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+            if (first_err) std::rethrow_exception(first_err);
+        }
+        l0.h2d(static_cast<uint8_t*>(out.q_pack) + (size_t)e0 * per_e_w,  sw_base, (size_t)ec * per_e_w);
+        l0.h2d(static_cast<uint8_t*>(out.suh)    + (size_t)e0 * per_e_su, su_base, (size_t)ec * per_e_su);
+        l0.h2d(static_cast<uint8_t*>(out.svh)    + (size_t)e0 * per_e_sv, sv_base, (size_t)ec * per_e_sv);
+        l0.sync();
+    }
+    return out;
+}
+
 } // namespace
 
 Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
                            const std::string& model_dir, int max_seq, KvDtype kv_dtype,
                            const MoeCacheOptions& moe_cache, int prefill_chunk,
                            bool allow_t2_default, bool has_drafter)
-    : l0_(l0), max_seq_(max_seq), kv_dtype_(kv_dtype), moe_opt_(moe_cache) {
+    : l0_(l0), max_seq_(max_seq), kv_dtype_(kv_dtype), kernel_dir_(kernel_dir),
+      has_drafter_(has_drafter), moe_opt_(moe_cache) {
     requested_prefill_chunk_ = prefill_chunk;
     auto t0 = std::chrono::steady_clock::now();
     load_kernels(kernel_dir);
@@ -284,8 +561,8 @@ Gemma4Engine::Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir,
     l0_.sync();
     auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    std::printf("[xe2-serve] %s loaded in %.2f s | VRAM allocated: %.2f GiB / %.2f GiB (max_seq=%d)\n",
-                gemma4_model_label(cfg_).c_str(), ms / 1000.0,
+    std::printf("[xe2-serve] %s%s loaded in %.2f s | VRAM allocated: %.2f GiB / %.2f GiB (max_seq=%d)\n",
+                gemma4_model_label(cfg_).c_str(), is_exl3_ ? " [EXL3 mul1]" : "", ms / 1000.0,
                 l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0),
                 l0_.total_vram_bytes_ / (1024.0 * 1024.0 * 1024.0),
                 max_seq_);
@@ -429,6 +706,8 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_attn_su_int8_     = l0_.get_kernel(mod_ops_, "attn_gqa_int8_shared_u_d512");
     k_attn_pre_su_bf16_ = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_shared_u_d512");
     k_attn_pre_su_int8_ = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_int8_shared_u_d512");
+    k_attn_pre_xmx_su_bf16_ = l0_.get_kernel(mod_ops_, "gemma4_attn_prefill_xmx_su_bf16_d512");
+    k_attn_pre_xmx_su_int8_ = l0_.get_kernel(mod_ops_, "gemma4_attn_prefill_xmx_su_int8_d512");
     k_gelu_mul_    = l0_.get_kernel(mod_ops_, "gelu_tanh_mul_bf16");
     k_pre_ffn_triple_ = l0_.get_kernel(mod_ops_, "gemma4_pre_ffn_triple_norm_bf16");
     k_router_gemv_    = l0_.get_kernel(mod_ops_, "gemma4_router_gemv_bf16");
@@ -473,16 +752,148 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_moe_dpas_bf16_      = l0_.get_kernel(mod_dpas_, "hf_moe_dpas_tile_bf16");
 }
 
+void Gemma4Engine::load_exl3_kernels() {
+    if (exl3_loaded_) return;
+    mod_exl3_     = l0_.load_module(kernel_dir_, "qwen4_exl3",
+                                    "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
+    mod_exl3_128_ = l0_.load_module(kernel_dir_, "qwen4_exl3_decode128",
+                                    "-cl-std=CL3.0 -cl-mad-enable");
+    auto assert_zero_spill = [](ze_kernel_handle_t k, const char* name) -> ze_kernel_handle_t {
+        ze_kernel_properties_t zp{};
+        zp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+        ze_check(zeKernelGetProperties(k, &zp), name);
+        if (zp.spillMemSize != 0) {
+            throw std::runtime_error(std::string("Fail-closed: EXL3 kernel ") + name +
+                                     " violated 0-spill gate (spillMemSize=" + std::to_string(zp.spillMemSize) + ")");
+        }
+        return k;
+    };
+
+    // Input Hadamard prep kernels (128-GRF)
+    k_exl3_in_f16_ = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_bf16"), "exl3_input_had128_bf16");
+    k_exl3_in_i8_  = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_actq_g128"), "exl3_input_had128_actq_g128");
+
+    // 9 dense decode kernels (128-GRF, exact FP16 DPAS, M=1..16 strictly M-invariant)
+    k_exl3_dense_dec_[0] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b4"),  "exl3_mul1_dense_dec_b4");
+    k_exl3_dense_dec_[1] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b5"),  "exl3_mul1_dense_dec_b5");
+    k_exl3_dense_dec_[2] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b6"),  "exl3_mul1_dense_dec_b6");
+    k_exl3_dense_dec_[3] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b7"),  "exl3_mul1_dense_dec_b7");
+    k_exl3_dense_dec_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b8"),  "exl3_mul1_dense_dec_b8");
+    k_exl3_dense_dec_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b10"), "exl3_mul1_dense_dec_b10");
+    k_exl3_dense_dec_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b12"), "exl3_mul1_dense_dec_b12");
+    k_exl3_dense_dec_[7] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b14"), "exl3_mul1_dense_dec_b14");
+    k_exl3_dense_dec_[8] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b16"), "exl3_mul1_dense_dec_b16");
+
+    // 4 lm_head FP32 decode kernels (128-GRF, exact FP16 DPAS, M=1..16 strictly M-invariant)
+    k_exl3_lmhead_dec_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_lmhead_dec_b8"),  "exl3_mul1_lmhead_dec_b8");
+    k_exl3_lmhead_dec_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_lmhead_dec_b10"), "exl3_mul1_lmhead_dec_b10");
+    k_exl3_lmhead_dec_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_lmhead_dec_b12"), "exl3_mul1_lmhead_dec_b12");
+    k_exl3_lmhead_dec_[8] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_lmhead_dec_b16"), "exl3_mul1_lmhead_dec_b16");
+
+    // 6 dense Zero-Bias W8 x g128 A8 prefill kernels (256-GRF, 367 TOPS XMX)
+    k_exl3_dense_pre_i8_[0] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_i8_b4"),  "exl3_mul1_dense_pre_i8_b4");
+    k_exl3_dense_pre_i8_[1] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_i8_b5"),  "exl3_mul1_dense_pre_i8_b5");
+    k_exl3_dense_pre_i8_[2] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_i8_b6"),  "exl3_mul1_dense_pre_i8_b6");
+    k_exl3_dense_pre_i8_[3] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_i8_b7"),  "exl3_mul1_dense_pre_i8_b7");
+    k_exl3_dense_pre_i8_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_i8_b8"),  "exl3_mul1_dense_pre_i8_b8");
+    k_exl3_dense_pre_i8_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_i8_b10"), "exl3_mul1_dense_pre_i8_b10");
+
+    // 9 dense exact FP16 prefill kernels (256-GRF)
+    k_exl3_dense_pre_f16_[0] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b4"),  "exl3_mul1_dense_pre_f16_b4");
+    k_exl3_dense_pre_f16_[1] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b5"),  "exl3_mul1_dense_pre_f16_b5");
+    k_exl3_dense_pre_f16_[2] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b6"),  "exl3_mul1_dense_pre_f16_b6");
+    k_exl3_dense_pre_f16_[3] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b7"),  "exl3_mul1_dense_pre_f16_b7");
+    k_exl3_dense_pre_f16_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b8"),  "exl3_mul1_dense_pre_f16_b8");
+    k_exl3_dense_pre_f16_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b10"), "exl3_mul1_dense_pre_f16_b10");
+    k_exl3_dense_pre_f16_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b12"), "exl3_mul1_dense_pre_f16_b12");
+    k_exl3_dense_pre_f16_[7] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b14"), "exl3_mul1_dense_pre_f16_b14");
+    k_exl3_dense_pre_f16_[8] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b16"), "exl3_mul1_dense_pre_f16_b16");
+
+    // Load 2D-prefetched dual-projection decode kernels (128-GRF, 0 B spill) for both dense (E=1) and MoE.
+    k_exl3_moe_in_gu_f16_ = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_gu_bf16"), "exl3_moe_input_had128_gu_bf16");
+    k_exl3_moe_dec_[0] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b4"),  "exl3_mul1_moe_dec_b4");
+    k_exl3_moe_dec_[1] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b5"),  "exl3_mul1_moe_dec_b5");
+    k_exl3_moe_dec_[2] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b6"),  "exl3_mul1_moe_dec_b6");
+    k_exl3_moe_dec_[3] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b7"),  "exl3_mul1_moe_dec_b7");
+    k_exl3_moe_dec_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b8"),  "exl3_mul1_moe_dec_b8");
+    k_exl3_moe_dec_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b10"), "exl3_mul1_moe_dec_b10");
+    k_exl3_moe_dec_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b12"), "exl3_mul1_moe_dec_b12");
+
+    if (cfg_.enable_moe) {
+        k_exl3_moe_in_f16_    = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_bf16"), "exl3_moe_input_had128_bf16");
+        k_exl3_moe_in_i8_     = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_actq_g128"), "exl3_moe_input_had128_actq_g128");
+
+        k_exl3_moe_pre_i8_[0] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_i8_b4"),  "exl3_mul1_moe_pre_i8_b4");
+        k_exl3_moe_pre_i8_[1] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_i8_b5"),  "exl3_mul1_moe_pre_i8_b5");
+        k_exl3_moe_pre_i8_[2] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_i8_b6"),  "exl3_mul1_moe_pre_i8_b6");
+        k_exl3_moe_pre_i8_[3] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_i8_b7"),  "exl3_mul1_moe_pre_i8_b7");
+        k_exl3_moe_pre_i8_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_i8_b8"),  "exl3_mul1_moe_pre_i8_b8");
+        k_exl3_moe_pre_i8_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_i8_b10"), "exl3_mul1_moe_pre_i8_b10");
+
+        k_exl3_moe_pre_f16_[0] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_f16_b4"),  "exl3_mul1_moe_pre_f16_b4");
+        k_exl3_moe_pre_f16_[1] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_f16_b5"),  "exl3_mul1_moe_pre_f16_b5");
+        k_exl3_moe_pre_f16_[2] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_f16_b6"),  "exl3_mul1_moe_pre_f16_b6");
+        k_exl3_moe_pre_f16_[3] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_f16_b7"),  "exl3_mul1_moe_pre_f16_b7");
+        k_exl3_moe_pre_f16_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_f16_b8"),  "exl3_mul1_moe_pre_f16_b8");
+        k_exl3_moe_pre_f16_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_f16_b10"), "exl3_mul1_moe_pre_f16_b10");
+        k_exl3_moe_pre_f16_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_moe_pre_f16_b12"), "exl3_mul1_moe_pre_f16_b12");
+
+        k_exl3_moe_pre32_f16_[0] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b4"),  "exl3_mul1_moe_pre32_f16_b4");
+        k_exl3_moe_pre32_f16_[1] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b5"),  "exl3_mul1_moe_pre32_f16_b5");
+        k_exl3_moe_pre32_f16_[2] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b6"),  "exl3_mul1_moe_pre32_f16_b6");
+        k_exl3_moe_pre32_f16_[3] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b7"),  "exl3_mul1_moe_pre32_f16_b7");
+        k_exl3_moe_pre32_f16_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b8"),  "exl3_mul1_moe_pre32_f16_b8");
+        k_exl3_moe_pre32_f16_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b10"), "exl3_mul1_moe_pre32_f16_b10");
+        k_exl3_moe_pre32_f16_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b12"), "exl3_mul1_moe_pre32_f16_b12");
+    }
+
+    // L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): M >= exl3_dp_min_rows(path).
+    // XE_EXL3_DENSE_STRIP=0 keeps every prefill projection on the per-tile kernels (same-binary A/B control).
+    exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
+    exl3_dp_int8_ = (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8) ||
+                    (exl3_prefill_dtype_ == Exl3PrefillDtype::Auto && kGemma4Exl3DpAutoInt8);
+    if (exl3_dp_enabled_) {
+        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir_, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
+    }
+
+    exl3_loaded_ = true;
+}
+
 void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     JsonVal root_cfg = JsonParser::parse(read_file_str(model_dir + "/config.json"));
     const JsonVal& tc = root_cfg.has("text_config") ? root_cfg.at("text_config") : root_cfg;
     cfg_ = parse_gemma4_text_config(tc);
-    max_batch_ = gemma4_prefill_max_batch(cfg_, requested_prefill_chunk_, max_batch_);
-    if (dec_w4a8_ && cfg_.enable_moe) {
-        throw std::runtime_error("XE_G4_DEC_W4A8=1 requires dense Gemma-4 (fail-closed)");
+    is_exl3_ = Exl3Config::is_exl3_dir(model_dir);
+    if (is_exl3_ && !cfg_.enable_moe && !cfg_.per_layer_input) {
+        constexpr int kExl3DenseDefaultChunk = 512;
+        if (requested_prefill_chunk_ == 0) {
+            max_batch_ = kExl3DenseDefaultChunk;
+        } else if (requested_prefill_chunk_ >= 1 && requested_prefill_chunk_ <= 2048) {
+            max_batch_ = std::max(128, requested_prefill_chunk_);
+        } else {
+            throw std::runtime_error("Fail-closed: Gemma-4 EXL3 --prefill-chunk must be in [1, 2048]");
+        }
+    } else {
+        max_batch_ = gemma4_prefill_max_batch(cfg_, requested_prefill_chunk_, max_batch_);
     }
-    if (!dec_w4a8_forced_ && gemma4_default_decode_w4a16_dpas(cfg_, attn_dec_xmx_)) {
-        dec_w4a8_ = true;
+    mlp_inter_stride_ = is_exl3_ ? gemma4_exl3_pad128(cfg_.intermediate_size) : cfg_.intermediate_size;
+    moe_inter_stride_ = is_exl3_ ? gemma4_exl3_pad128(cfg_.moe_intermediate_size) : cfg_.moe_intermediate_size;
+
+    if (is_exl3_) {
+        exl3_prefill_dtype_ = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+        if (moe_opt_.enabled) {
+            throw std::runtime_error("Fail-closed: --moe-cache-slots is not yet supported on Gemma-4 EXL3 checkpoints");
+        }
+        // EXL3 uses native 128-GRF qwen4_exl3_decode128 kernels instead of XeBit4 W4A16 digit-split fusions.
+        dec_w4a8_ = false;
+        dec_fuse_ = false;
+    } else {
+        if (dec_w4a8_ && cfg_.enable_moe) {
+            throw std::runtime_error("XE_G4_DEC_W4A8=1 requires dense Gemma-4 (fail-closed)");
+        }
+        if (!dec_w4a8_forced_ && gemma4_default_decode_w4a16_dpas(cfg_, attn_dec_xmx_)) {
+            dec_w4a8_ = true;
+        }
     }
     if (cfg_.per_layer_input) {
         if (kv_dtype_ != KvDtype::BF16) {
@@ -496,6 +907,197 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     if (moe_opt_.enabled && !cfg_.enable_moe) {
         throw std::runtime_error("Fail-closed: --moe-cache-slots / --moe-host-gb need Gemma-4 MoE; " +
                                  gemma4_model_label(cfg_) + " has no routed experts");
+    }
+
+    auto estimate_kv_bytes = [&]() -> size_t {
+        int sliding_ring = gemma4_sliding_ring_cap(cfg_.sliding_window, max_batch_);
+        size_t est_kv = 0;
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            if (cfg_.kv_source[l] != l) continue;
+            if (cfg_.is_sliding[l]) {
+                est_kv += 2ULL * (size_t)sliding_ring * cfg_.num_kv_heads_sliding * cfg_.head_dim_sliding * 2ULL;
+            } else if (cfg_.attention_k_eq_v && kv_dtype_ == KvDtype::BF16_SHARED) {
+                est_kv += (size_t)max_seq_ * cfg_.num_kv_heads_full * cfg_.head_dim_full * 2ULL;
+            } else if (cfg_.attention_k_eq_v && kv_dtype_ == KvDtype::INT8_SHARED) {
+                est_kv += (size_t)max_seq_ * cfg_.num_kv_heads_full * (cfg_.head_dim_full + 4ULL);
+            } else {
+                est_kv += 2ULL * (size_t)max_seq_ * cfg_.num_kv_heads_full * cfg_.head_dim_full * 2ULL;
+            }
+        }
+        return est_kv;
+    };
+
+    if (is_exl3_) {
+        Exl3Config exl3_cfg = Exl3Config::load_dir(model_dir);
+        load_exl3_kernels();
+
+        SafetensorsStore st;
+        st.open_dir(model_dir);
+
+        const std::string pfx = (st.has("model.language_model.embed_tokens.weight") ||
+                                 st.has("model.language_model.embed_tokens.trellis"))
+                                    ? "model.language_model"
+                                    : "model";
+        {
+            const size_t est_weights = (size_t)gemma4_exl3_weight_bytes(cfg_, exl3_cfg, pfx, has_drafter_);
+            const size_t extra_chunk_scratch = (max_batch_ > 512) ? (size_t)(max_batch_ - 512) * 262144ULL : 0ULL;
+            const std::string what = gemma4_model_label(cfg_) + " EXL3 (weights + KV + scratch)";
+            l0_.check_vram_budget(est_weights + estimate_kv_bytes() + (384ULL << 20) + extra_chunk_scratch, what.c_str());
+        }
+
+        // Load embed_tokens: supports BOTH BF16/F16/F32 .weight AND EXL3 ring (.trellis + .signs).
+        const size_t emb_elems = (size_t)cfg_.vocab_size * (size_t)cfg_.hidden_size;
+        if (st.has(pfx + ".embed_tokens.trellis")) {
+            const auto& tr = st.get(pfx + ".embed_tokens.trellis");
+            if (tr.dtype != "I16" || tr.shape.size() != 2 || tr.shape[0] != cfg_.vocab_size) {
+                throw std::runtime_error("Fail-closed EXL3 embed_tokens.trellis shape/dtype mismatch");
+            }
+            const auto& sg = st.get(pfx + ".embed_tokens.signs");
+            size_t sg_elems = 1;
+            for (int64_t s : sg.shape) sg_elems *= (size_t)s;
+            if (sg_elems != (size_t)cfg_.hidden_size) {
+                throw std::runtime_error("Fail-closed EXL3 embed_tokens.signs element count mismatch");
+            }
+            std::vector<float> signs_f32((size_t)cfg_.hidden_size);
+            if (sg.dtype == "F16") {
+                const uint16_t* src = reinterpret_cast<const uint16_t*>(sg.data);
+                for (int i = 0; i < cfg_.hidden_size; ++i) signs_f32[(size_t)i] = exl3_f16_to_f32(src[i]);
+            } else if (sg.dtype == "BF16") {
+                const uint16_t* src = reinterpret_cast<const uint16_t*>(sg.data);
+                for (int i = 0; i < cfg_.hidden_size; ++i) signs_f32[(size_t)i] = exl3_bf16_to_f32(src[i]);
+            } else if (sg.dtype == "F32") {
+                std::memcpy(signs_f32.data(), sg.data, signs_f32.size() * sizeof(float));
+            } else {
+                throw std::runtime_error("Fail-closed EXL3 embed_tokens.signs dtype: " + sg.dtype);
+            }
+            h_embed_tokens_.resize(emb_elems);
+            exl3_unpack_embed_tokens_bf16(reinterpret_cast<const uint16_t*>(tr.data),
+                                          cfg_.vocab_size, (int)tr.shape[1],
+                                          signs_f32.data(), cfg_.hidden_size,
+                                          h_embed_tokens_.data());
+        } else {
+            h_embed_tokens_ = read_bf16_vec_flex(st, pfx + ".embed_tokens.weight", emb_elems);
+        }
+
+        // Load native EXL3 lm_head when present (2.67x less decode bandwidth than BF16 tied head);
+        // keep embed_tokens on host RAM when no drafter needs GPU embed_tokens_ (saves ~1.88 GiB VRAM on 12B).
+        const std::string lm_key = gemma4_exl3_resolve_lm_head_key(exl3_cfg, pfx);
+        int lm_bits2 = 0;
+        if (!lm_key.empty()) {
+            const auto& lm_meta = exl3_cfg.require_exl3_mul1(lm_key);
+            if (exl3_lmhead_bits2_index(lm_meta.bits2) < 0) {
+                throw std::runtime_error("Fail-closed: Gemma-4 EXL3 lm_head bits2=" + std::to_string(lm_meta.bits2) +
+                                         " has no native FP32 lm_head kernel (supported: b8, b10, b12, b16)");
+            }
+            lm_head_exl3_ = load_exl3_linear_g4(l0_, st, exl3_cfg, {lm_key}, cfg_.hidden_size, {cfg_.vocab_size});
+            lm_bits2 = lm_meta.bits2;
+        }
+        if (lm_key.empty() || has_drafter_) {
+            const size_t emb_bytes = h_embed_tokens_.size() * sizeof(uint16_t);
+            embed_tokens_ = l0_.alloc_device(emb_bytes, 64);
+            l0_.h2d(embed_tokens_, h_embed_tokens_.data(), emb_bytes);
+            l0_.sync();
+            h_embed_tokens_.clear();
+            h_embed_tokens_.shrink_to_fit();
+        } else {
+            embed_tokens_ = nullptr;
+        }
+
+        final_norm_ = upload_raw_bf16_flex(l0_, st, pfx + ".norm.weight", (size_t)cfg_.hidden_size);
+        const size_t P = (size_t)cfg_.per_layer_input;
+        if (P) {
+            const int width = cfg_.num_layers * cfg_.per_layer_input;
+            const auto table_bf16 = read_bf16_vec_flex(st, pfx + ".embed_tokens_per_layer.weight",
+                                                       (size_t)cfg_.vocab_size * (size_t)width);
+            const size_t half_bytes = (size_t)(cfg_.vocab_size / 2) * (size_t)width * sizeof(uint16_t);
+            for (int part = 0; part < 2; ++part) {
+                ple_embeddings_[part] = l0_.alloc_device(half_bytes, 64);
+                const auto* source = reinterpret_cast<const uint8_t*>(table_bf16.data()) + (size_t)part * half_bytes;
+                const size_t chunk_size = 64ULL << 20;
+                for (size_t offset = 0; offset < half_bytes; offset += chunk_size) {
+                    l0_.h2d(static_cast<uint8_t*>(ple_embeddings_[part]) + offset, source + offset,
+                            std::min(chunk_size, half_bytes - offset));
+                    l0_.sync();
+                }
+            }
+            ple_model_projection_ = upload_raw_bf16_flex(l0_, st, pfx + ".per_layer_model_projection.weight",
+                                                         (size_t)width * (size_t)cfg_.hidden_size);
+            ple_projection_norm_ = upload_raw_bf16_flex(l0_, st, pfx + ".per_layer_projection_norm.weight", P);
+        }
+
+        StagingBuf stage(l0_, 48ULL * 1024 * 1024);
+        layers_.resize(cfg_.num_layers);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            auto& lw = layers_[l];
+            lw.is_sliding   = cfg_.is_sliding[l];
+            lw.head_dim     = lw.is_sliding ? cfg_.head_dim_sliding : cfg_.head_dim_full;
+            lw.num_kv_heads = lw.is_sliding ? cfg_.num_kv_heads_sliding : cfg_.num_kv_heads_full;
+            lw.rope_angles  = lw.is_sliding ? (lw.head_dim / 2) : (int)(lw.head_dim * 0.25 / 2);
+            lw.rope_theta   = lw.is_sliding ? 10000.0f : 1000000.0f;
+            lw.k_eq_v       = (!lw.is_sliding) && cfg_.attention_k_eq_v;
+
+            const std::string lp = pfx + ".layers." + std::to_string(l);
+            const size_t H = (size_t)cfg_.hidden_size;
+            const size_t E = (size_t)cfg_.num_experts;
+            lw.input_layernorm          = upload_raw_bf16_flex(l0_, st, lp + ".input_layernorm.weight", H);
+            lw.post_attention_layernorm = upload_raw_bf16_flex(l0_, st, lp + ".post_attention_layernorm.weight", H);
+            lw.pre_ffn_norm             = upload_raw_bf16_flex(l0_, st, lp + ".pre_feedforward_layernorm.weight", H);
+            lw.post_ffn_norm            = upload_raw_bf16_flex(l0_, st, lp + ".post_feedforward_layernorm.weight", H);
+            lw.layer_scalar             = upload_raw_bf16_flex(l0_, st, lp + ".layer_scalar", 1);
+            lw.q_norm                   = upload_raw_bf16_flex(l0_, st, lp + ".self_attn.q_norm.weight", (size_t)lw.head_dim);
+
+            std::vector<std::string> qkv_names = {lp + ".self_attn.q_proj"};
+            std::vector<int> qkv_ns = {cfg_.num_heads * lw.head_dim};
+            if (cfg_.kv_source[l] == l) {
+                lw.k_norm = upload_raw_bf16_flex(l0_, st, lp + ".self_attn.k_norm.weight", (size_t)lw.head_dim);
+                qkv_names.push_back(lp + ".self_attn.k_proj");
+                qkv_ns.push_back(lw.num_kv_heads * lw.head_dim);
+                if (!lw.k_eq_v) {
+                    qkv_names.push_back(lp + ".self_attn.v_proj");
+                    qkv_ns.push_back(lw.num_kv_heads * lw.head_dim);
+                }
+            }
+            const int exp_o_k = cfg_.num_heads * lw.head_dim;
+            lw.qkv_proj = load_exl3_linear_g4(l0_, st, exl3_cfg, qkv_names, cfg_.hidden_size, qkv_ns);
+            lw.o_proj   = load_exl3_linear_g4(l0_, st, exl3_cfg, {lp + ".self_attn.o_proj"}, exp_o_k, {cfg_.hidden_size});
+
+            lw.mlp_gate_up = load_exl3_linear_g4(l0_, st, exl3_cfg,
+                                                 {lp + ".mlp.gate_proj", lp + ".mlp.up_proj"},
+                                                 cfg_.hidden_size, {cfg_.intermediate_size, cfg_.intermediate_size});
+            lw.mlp_down    = load_exl3_linear_g4(l0_, st, exl3_cfg,
+                                                 {lp + ".mlp.down_proj"},
+                                                 cfg_.intermediate_size, {cfg_.hidden_size});
+            if (P) {
+                lw.ple_gate = upload_raw_bf16_flex(l0_, st, lp + ".per_layer_input_gate.weight", P * H);
+                lw.ple_projection = upload_raw_bf16_flex(l0_, st, lp + ".per_layer_projection.weight", H * P);
+                lw.ple_norm = upload_raw_bf16_flex(l0_, st, lp + ".post_per_layer_input_norm.weight", H);
+            }
+            if (!cfg_.enable_moe) continue;
+
+            lw.post_ffn_norm_1          = upload_raw_bf16_flex(l0_, st, lp + ".post_feedforward_layernorm_1.weight", H);
+            lw.pre_ffn_norm_2           = upload_raw_bf16_flex(l0_, st, lp + ".pre_feedforward_layernorm_2.weight", H);
+            lw.post_ffn_norm_2          = upload_raw_bf16_flex(l0_, st, lp + ".post_feedforward_layernorm_2.weight", H);
+            lw.router_scale             = upload_raw_bf16_flex(l0_, st, lp + ".router.scale", H);
+            lw.router_proj              = upload_raw_bf16_flex(l0_, st, lp + ".router.proj.weight", E * H);
+            lw.router_per_expert_scale  = upload_raw_bf16_flex(l0_, st, lp + ".router.per_expert_scale", E);
+
+            lw.exp_gate_up = load_exl3_moe_proj_g4(l0_, st, exl3_cfg, stage, lp, "gate_proj",
+                                                   cfg_.num_experts, cfg_.hidden_size, cfg_.moe_intermediate_size);
+            lw.exp_exl3_up = load_exl3_moe_proj_g4(l0_, st, exl3_cfg, stage, lp, "up_proj",
+                                                   cfg_.num_experts, cfg_.hidden_size, cfg_.moe_intermediate_size);
+            lw.exp_down    = load_exl3_moe_proj_g4(l0_, st, exl3_cfg, stage, lp, "down_proj",
+                                                   cfg_.num_experts, cfg_.moe_intermediate_size, cfg_.hidden_size);
+        }
+        l0_.sync();
+        st.close_all();
+        std::printf("[exl3-gemma4] native mul1 %.2f bpw | lm_head=%s | embed=%s | prefill=%s | l2strip=%s | weights=%.2f GiB\n",
+                    exl3_cfg.bits,
+                    lm_head_exl3_.is_exl3 ? ("exl3-b" + std::to_string(lm_bits2)).c_str() : "tied-bf16",
+                    embed_tokens_ ? "gpu-bf16" : "host-bf16",
+                    exl3_prefill_dtype_name(exl3_prefill_dtype_),
+                    exl3_dp_enabled_ ? (exl3_dp_int8_ ? "int8" : "fp16") : "off",
+                    l0_.alloc_device_bytes_ / 1073741824.0);
+        return;
     }
 
     // Read quantization_config.json and fail-closed verify Hadamard sign SHA-256!
@@ -522,22 +1124,8 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
     {
         size_t est_weights = !cfg_.enable_moe ? (size_t)gemma4_dense_weight_bytes(cfg_)
                            : moe_opt_.enabled ? (size_t)(2.5 * 1073741824.0) : (size_t)(14.2 * 1073741824.0);
-        int sliding_ring = gemma4_sliding_ring_cap(cfg_.sliding_window, max_batch_);
-        size_t est_kv = 0;
-        for (int l = 0; l < cfg_.num_layers; ++l) {
-            if (cfg_.kv_source[l] != l) continue;
-            if (cfg_.is_sliding[l]) {
-                est_kv += 2ULL * (size_t)sliding_ring * cfg_.num_kv_heads_sliding * cfg_.head_dim_sliding * 2ULL;
-            } else if (cfg_.attention_k_eq_v && kv_dtype_ == KvDtype::BF16_SHARED) {
-                est_kv += (size_t)max_seq_ * cfg_.num_kv_heads_full * cfg_.head_dim_full * 2ULL;
-            } else if (cfg_.attention_k_eq_v && kv_dtype_ == KvDtype::INT8_SHARED) {
-                est_kv += (size_t)max_seq_ * cfg_.num_kv_heads_full * (cfg_.head_dim_full + 4ULL);
-            } else {
-                est_kv += 2ULL * (size_t)max_seq_ * cfg_.num_kv_heads_full * cfg_.head_dim_full * 2ULL;
-            }
-        }
         const std::string what = gemma4_model_label(cfg_) + " (weights + KV + scratch)";
-        l0_.check_vram_budget(est_weights + est_kv + (384ULL << 20), what.c_str());
+        l0_.check_vram_budget(est_weights + estimate_kv_bytes() + (384ULL << 20), what.c_str());
     }
     upload_hadamard_signs(l0_, qc, cfg_.had_seed, signs_by_k_);
 
@@ -632,8 +1220,12 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         lw.router_per_expert_scale  = upload_raw(l0_, st, lp + ".router.per_expert_scale", "BF16", E);
         if (moe_opt_.enabled) {
             // Routed experts are sized after alloc_scratch_and_kv() so the cache can use the true free VRAM.
-            lw.exp_gate_up = {nullptr, nullptr, nullptr, nullptr, cfg_.num_experts, cfg_.hidden_size, 2 * cfg_.moe_intermediate_size, 128};
-            lw.exp_down    = {nullptr, nullptr, nullptr, nullptr, cfg_.num_experts, cfg_.moe_intermediate_size, cfg_.hidden_size, 64};
+            lw.exp_gate_up = {};
+            lw.exp_gate_up.E = cfg_.num_experts; lw.exp_gate_up.K = cfg_.hidden_size;
+            lw.exp_gate_up.N = 2 * cfg_.moe_intermediate_size; lw.exp_gate_up.had_block = 128;
+            lw.exp_down = {};
+            lw.exp_down.E = cfg_.num_experts; lw.exp_down.K = cfg_.moe_intermediate_size;
+            lw.exp_down.N = cfg_.hidden_size; lw.exp_down.had_block = 64;
         } else {
             lw.exp_gate_up = load_moe_experts(l0_, st, stage, lp, cfg_.num_experts,
                                               cfg_.hidden_size, cfg_.moe_intermediate_size, true, 128);
@@ -669,7 +1261,8 @@ void Gemma4Engine::alloc_scratch_and_kv() {
                 est_kv += 2ULL * max_seq_ * lw.num_kv_heads * lw.head_dim * sizeof(uint16_t);
             }
         }
-        size_t est_scratch = (size_t)max_decode_batch_ * cfg_.vocab_size * sizeof(float) + (384ULL << 20);
+        size_t est_scratch = (size_t)max_decode_batch_ * cfg_.vocab_size * sizeof(float) + (384ULL << 20)
+                           + ((max_batch_ > 512) ? (size_t)(max_batch_ - 512) * 262144ULL : 0ULL);
         const std::string what = gemma4_model_label(cfg_) + " (KV + scratch)";
         l0_.check_vram_budget(est_kv + est_scratch, what.c_str());
     }
@@ -735,8 +1328,8 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     d_mid_o_     = l0_.alloc_device((size_t)max_decode_batch_ * 16 * max_splits_ * 512 * 4, 64);
     d_mid_ml_    = l0_.alloc_device((size_t)max_decode_batch_ * 16 * max_splits_ * 2 * 4, 64);
     d_o_out_     = l0_.alloc_device((size_t)M * H * 2, 64);
-    d_mlp_gu_    = l0_.alloc_device((size_t)M * 2 * cfg_.intermediate_size * 2, 64);
-    d_mlp_act_   = l0_.alloc_device((size_t)M * cfg_.intermediate_size * 2, 64);
+    d_mlp_gu_    = l0_.alloc_device((size_t)M * 2 * mlp_inter_stride_ * 2, 64);
+    d_mlp_act_   = l0_.alloc_device((size_t)M * mlp_inter_stride_ * 2, 64);
     d_mlp_out_   = l0_.alloc_device((size_t)M * H * 2, 64);
     if (cfg_.per_layer_input) {
         const size_t row = (size_t)M * cfg_.per_layer_input * sizeof(uint16_t);
@@ -750,8 +1343,8 @@ void Gemma4Engine::alloc_scratch_and_kv() {
         d_router_logits_ = l0_.alloc_device((size_t)M * cfg_.num_experts * sizeof(float), 64);
         d_topk_ids_  = l0_.alloc_device((size_t)M * cfg_.top_k * sizeof(int), 64);
         d_topk_w_    = l0_.alloc_device((size_t)M * cfg_.top_k * sizeof(float), 64);
-        d_exp_gu_    = l0_.alloc_device((size_t)M * cfg_.top_k * 2 * cfg_.moe_intermediate_size * 2, 64);
-        d_exp_act_   = l0_.alloc_device((size_t)M * cfg_.top_k * cfg_.moe_intermediate_size * 2, 64);
+        d_exp_gu_    = l0_.alloc_device((size_t)M * cfg_.top_k * 2 * moe_inter_stride_ * 2, 64);
+        d_exp_act_   = l0_.alloc_device((size_t)M * cfg_.top_k * moe_inter_stride_ * 2, 64);
         d_exp_down_  = l0_.alloc_device((size_t)M * cfg_.top_k * H * 2, 64);
         d_moe_out_   = l0_.alloc_device((size_t)M * H * 2, 64);
     }
@@ -770,7 +1363,7 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     // XMX prefill (W4A8 dense + bucketed W4A16 Digit-DPAS MoE) static scratch arena
     // Activation INT8 rows: prefill writes [M, K] and the M <= 8 digit split writes [2M, K], for every K a
     // dense projection reads (H, I, and Hq * head_dim_full = 8192 for the full-attention o_proj).
-    const size_t max_k_act = (size_t)std::max({8192, H, cfg_.intermediate_size});
+    const size_t max_k_act = (size_t)std::max({8192, H, mlp_inter_stride_});
     d_xi8_        = l0_.alloc_device((size_t)M * max_k_act, 64);
     d_sx_         = l0_.alloc_device((size_t)M * sizeof(float), 64);
     d_ci32_dummy_ = l0_.alloc_device(64, 64);
@@ -784,9 +1377,47 @@ void Gemma4Engine::alloc_scratch_and_kv() {
         d_moe_ntiles_ = l0_.alloc_device(64 * sizeof(int), 64);
         d_moe_xi8_in_ = l0_.alloc_device((size_t)2 * M * H, 64);
         d_moe_sx_in_  = l0_.alloc_device((size_t)M * sizeof(float), 64);
-        d_moe_xi8_    = l0_.alloc_device((size_t)2 * P_max * H, 64);
+        d_moe_xi8_    = l0_.alloc_device((size_t)2 * P_max * std::max(H, moe_inter_stride_), 64);
         d_moe_sx_     = l0_.alloc_device((size_t)P_max * sizeof(float), 64);
-        l0_.memset_zero(d_exp_gu_, (size_t)M * cfg_.top_k * 2 * cfg_.moe_intermediate_size * 2);
+        l0_.memset_zero(d_exp_gu_, (size_t)M * cfg_.top_k * 2 * moe_inter_stride_ * 2);
+    }
+    if (is_exl3_) {
+        const size_t max_part_n = (size_t)std::max({8192, mlp_inter_stride_, H});
+        const size_t rows_a = std::max((size_t)M, (size_t)32u);
+        d_exl3_a_f16_     = l0_.alloc_device(rows_a * max_k_act * sizeof(uint16_t), 64);
+        d_exl3_sx_        = l0_.alloc_device((max_k_act / 128u) * (size_t)M * sizeof(float), 64);
+        d_exl3_xhat_      = l0_.alloc_device((size_t)M * sizeof(float), 64);
+        d_exl3_part_out_  = l0_.alloc_device(rows_a * max_part_n * sizeof(uint16_t), 64);
+        if (exl3_dp_enabled_) {
+            d_exl3_strip_ = l0_.alloc_device(exl3_dp_scratch_bytes(), 64);
+            exl3_dp_scratch_ = Exl3DpScratch{d_exl3_strip_, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
+        }
+        d_exl3_zero_id_   = l0_.alloc_device(16u * sizeof(int), 64);
+        d_exl3_grp_table_ = l0_.alloc_device(17u * 4u * sizeof(int), 64);
+        l0_.memset_zero(d_exl3_zero_id_, 16u * sizeof(int));
+        std::vector<int> h_grp(17u * 4u, 0);
+        for (int m = 1; m <= 16; ++m) {
+            const uint32_t mask = (m == 16) ? 0xFFFFu : ((1u << m) - 1u);
+            h_grp[(size_t)m * 4u + 0u] = 0;                 // expert e = 0
+            h_grp[(size_t)m * 4u + 1u] = (int)mask;         // token mask for rows 0..m-1
+            h_grp[(size_t)m * 4u + 2u] = 0;                 // slot_lo = 0 -> pv = t
+            h_grp[(size_t)m * 4u + 3u] = 0;                 // slot_hi = 0 -> pv = t
+        }
+        l0_.h2d(d_exl3_grp_table_, h_grp.data(), h_grp.size() * sizeof(int));
+        l0_.sync();
+        if (cfg_.enable_moe) {
+            const size_t P_max = (size_t)M * (size_t)cfg_.top_k;
+            const size_t max_k_moe = (size_t)std::max(H, moe_inter_stride_);
+            d_exl3_moe_a_f16_ = l0_.alloc_device(2u * P_max * max_k_moe * sizeof(uint16_t), 64);
+            d_exl3_moe_sx_    = l0_.alloc_device((max_k_moe / 128u) * P_max * sizeof(float), 64);
+            d_exl3_moe_xhat_  = l0_.alloc_device(P_max * sizeof(float), 64);
+            d_exl3_moe_g_     = l0_.alloc_device(P_max * (size_t)moe_inter_stride_ * sizeof(uint16_t), 64);
+            d_exl3_moe_u_     = l0_.alloc_device(P_max * (size_t)moe_inter_stride_ * sizeof(uint16_t), 64);
+        }
+        if (embed_tokens_ == nullptr) {
+            h_graph_embed_   = static_cast<uint16_t*>(l0_.alloc_host((size_t)max_decode_batch_ * H * sizeof(uint16_t), 64));
+            h_prefill_embed_ = static_cast<uint16_t*>(l0_.alloc_host(8u * (size_t)M * H * sizeof(uint16_t), 64));
+        }
     }
 
     h_tok_ids_   = static_cast<int*>(l0_.alloc_host((size_t)M * 256 * sizeof(int), 64));
@@ -798,6 +1429,7 @@ void Gemma4Engine::alloc_scratch_and_kv() {
 }
 
 void Gemma4Engine::set_decode_w4a8(bool on) {
+    if (is_exl3_) return;
     if (on && cfg_.enable_moe) {
         throw std::runtime_error("Gemma-4 decode W4A8 requires dense Gemma-4 (fail-closed)");
     }
@@ -815,8 +1447,12 @@ void Gemma4Engine::set_decode_w4a8(bool on) {
 
 void Gemma4Engine::launch_full_attn_decode(const Gemma4LayerWeights& lw, void* q, void* positions, void* out,
                                            int M, int Hq, int ns_full) {
-    if (gemma4_use_xmx_decode_full(cfg_, attn_dec_xmx_, M, max_decode_batch_, lw.head_dim, lw.is_sliding,
-                                   lw.ring_cap, lw.k_eq_v, lw.v_cache != nullptr)) {
+    const bool use_xmx_full_dec =
+        gemma4_use_xmx_decode_full(cfg_, attn_dec_xmx_, M, max_decode_batch_, lw.head_dim, lw.is_sliding,
+                                   lw.ring_cap, lw.k_eq_v, lw.v_cache != nullptr) ||
+        (is_exl3_ && attn_dec_xmx_ && !cfg_.enable_moe && M >= 1 && M <= max_decode_batch_ &&
+         lw.head_dim == 512 && !lw.is_sliding && lw.ring_cap == 0 && lw.v_cache != nullptr);
+    if (use_xmx_full_dec) {
         // One grid per position bucket (graph replay): enough blocks for the bucket's last position; blocks past
         // a row's position leave an empty partial that stage 2 skips.
         const int bucket_last = ns_full <= 1 ? 127 : ns_full <= 8 ? 2047 : ns_full <= 16 ? 8191 :
@@ -863,7 +1499,328 @@ void Gemma4Engine::launch_dpas_preq(const PackedLinear& lin, void* out, int M) {
                out, d_ci32_dummy_, M2, lin.N, lin.K, dump2);
 }
 
+void Gemma4Engine::fill_host_embed_rows(const int* tok_ids, int M, uint16_t* dst_bf16) const {
+    const int H = cfg_.hidden_size;
+    const float emb_scale = round_f32_to_bf16_f32(std::sqrt((float)H));
+    for (int m = 0; m < M; ++m) {
+        const uint16_t* src = h_embed_tokens_.data() + (size_t)tok_ids[m] * (size_t)H;
+        uint16_t* dst = dst_bf16 + (size_t)m * (size_t)H;
+        for (int h = 0; h < H; ++h) {
+            dst[h] = exl3_f32_to_bf16_rtne(exl3_bf16_to_f32(src[h]) * emb_scale);
+        }
+    }
+}
+
+void Gemma4Engine::launch_exl3_linear(const PackedLinear& lin, void* x, void* out, int M, bool m_inv) {
+    if (!exl3_loaded_ || !lin.is_exl3 || lin.exl3_parts.empty()) {
+        throw std::runtime_error("Fail-closed: launch_exl3_linear called without loaded EXL3 kernels/weights");
+    }
+    const bool use_dec = (M <= 16 || m_inv);
+    if (use_dec && M > 16) {
+        for (int r0 = 0; r0 < M; r0 += 16) {
+            const int rm = std::min(16, M - r0);
+            launch_exl3_linear(lin,
+                               static_cast<uint16_t*>(x) + (size_t)r0 * (size_t)lin.K,
+                               static_cast<uint16_t*>(out) + (size_t)r0 * (size_t)lin.N,
+                               rm, true);
+        }
+        return;
+    }
+    const bool multi_part = (lin.exl3_parts.size() > 1);
+    const int apply_h128 = 1;
+
+    if (use_dec) {
+        void* null_perm = nullptr;
+        void* grp_ptr = (M == 1) ? nullptr : static_cast<void*>(static_cast<int*>(d_exl3_grp_table_) + M * 4);
+        const int E_one = 1;
+        const int topk_one = 1;
+        const int gs_val = (M == 1) ? 0 : 1;
+        const int is_m16 = (M > 8) ? 1 : 0;
+
+        for (size_t pi = 0; pi < lin.exl3_parts.size(); ) {
+            const auto& p0 = lin.exl3_parts[pi];
+            const int slot0 = exl3_bits2_index(p0.bits2);
+            if (slot0 < 0) {
+                throw std::runtime_error("Fail-closed: launch_exl3_linear invalid bits2=" + std::to_string(p0.bits2));
+            }
+            const int moe_slot0 = exl3_moe_bits2_index(p0.bits2);
+
+            // Fuse two equal-shape consecutive parts (e.g. gate+up, sliding k+v) into 1 dual input H128 +
+            // 1 dual 2D-prefetched gy=2 decode launch (bit-exact M-invariant, zero extra VRAM).
+            if (moe_slot0 >= 0 && pi + 1 < lin.exl3_parts.size()) {
+                const auto& p1 = lin.exl3_parts[pi + 1];
+                if (p1.bits2 == p0.bits2 && p1.K == p0.K && p1.N == p0.N) {
+                    void* a0 = d_exl3_a_f16_;
+                    void* a1 = static_cast<uint16_t*>(d_exl3_a_f16_) + (size_t)M * (size_t)p0.K;
+                    l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(p0.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
+                               x, p0.suh, p1.suh, d_exl3_zero_id_, null_perm, a0, a1, M, p0.K, E_one, topk_one);
+                    void* dst0 = (M == 1)
+                                     ? static_cast<void*>(static_cast<uint16_t*>(out) + p0.col_offset)
+                                     : d_exl3_part_out_;
+                    void* dst1 = (M == 1)
+                                     ? static_cast<void*>(static_cast<uint16_t*>(out) + p1.col_offset)
+                                     : static_cast<void*>(static_cast<uint16_t*>(d_exl3_part_out_) + (size_t)M * (size_t)p0.N);
+                    l0_.launch(k_exl3_moe_dec_[(size_t)moe_slot0],
+                               (uint32_t)((p0.N + 127) / 128), 2u, 1u, 512u, 1u, 1u,
+                               a0, p0.w_pack, p0.svh, dst0,
+                               a1, p1.w_pack, p1.svh, dst1,
+                               d_exl3_zero_id_, grp_ptr, M, p0.N, p0.K, E_one, topk_one, gs_val, is_m16, apply_h128);
+                    if (M > 1) {
+                        l0_.d2d_2d(out, (size_t)lin.N * 2u, (size_t)p0.col_offset * 2u,
+                                   dst0, (size_t)p0.N * 2u, (size_t)p0.N * 2u, (size_t)M);
+                        l0_.d2d_2d(out, (size_t)lin.N * 2u, (size_t)p1.col_offset * 2u,
+                                   dst1, (size_t)p1.N * 2u, (size_t)p1.N * 2u, (size_t)M);
+                    }
+                    pi += 2;
+                    continue;
+                }
+            }
+
+            void* dst = out;
+            bool need_d2d = false;
+            if (multi_part) {
+                if (M == 1) {
+                    dst = static_cast<uint16_t*>(out) + p0.col_offset;
+                } else {
+                    dst = d_exl3_part_out_;
+                    need_d2d = true;
+                }
+            }
+            l0_.launch(k_exl3_in_f16_, (uint32_t)(p0.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
+                       x, p0.suh, d_exl3_a_f16_, M, p0.K);
+            if (moe_slot0 >= 0) {
+                // Single-projection 2D-prefetched decode path (E=1) for b4..b12.
+                l0_.launch(k_exl3_moe_dec_[(size_t)moe_slot0],
+                           (uint32_t)((p0.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                           d_exl3_a_f16_, p0.w_pack, p0.svh, dst,
+                           d_exl3_a_f16_, p0.w_pack, p0.svh, dst,
+                           d_exl3_zero_id_, grp_ptr, M, p0.N, p0.K, E_one, topk_one, gs_val, is_m16, apply_h128);
+            } else {
+                l0_.launch(k_exl3_dense_dec_[(size_t)slot0], (uint32_t)((p0.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                           d_exl3_a_f16_, p0.w_pack, p0.svh, dst, M, p0.N, p0.K, apply_h128);
+            }
+            if (need_d2d) {
+                l0_.d2d_2d(out, (size_t)lin.N * 2u, (size_t)p0.col_offset * 2u,
+                           d_exl3_part_out_, (size_t)p0.N * 2u, (size_t)p0.N * 2u, (size_t)M);
+            }
+            pi += 1;
+        }
+        return;
+    }
+
+    for (const auto& part : lin.exl3_parts) {
+        const int slot = exl3_bits2_index(part.bits2);
+        if (slot < 0) {
+            throw std::runtime_error("Fail-closed: launch_exl3_linear invalid bits2=" + std::to_string(part.bits2));
+        }
+        // L2-strip dequant-once prefill: decode each N-strip once into L2 scratch and write BF16 straight into
+        // the fused output row (ldc = lin.N, col_off = part.col_offset), eliminating part d2d_2d staging copies.
+        if (exl3_dp_enabled_) {
+            const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype_, kGemma4Exl3DpAutoInt8,
+                                                 part.bits2, M, part.N, part.K);
+            if (dp != Exl3DpPath::Legacy) {
+                Exl3DpPart dpp;
+                dpp.x = x; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = out;
+                dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
+                dpp.ldc = lin.N; dpp.col_off = part.col_offset; dpp.apply_h128 = apply_h128;
+                exl3_dp_launch_part(l0_, exl3_dp_, exl3_dp_scratch_, dp, dpp);
+                continue;
+            }
+        }
+        void* dst = out;
+        bool need_d2d = false;
+        if (multi_part) {
+            if (M == 1) {
+                dst = static_cast<uint16_t*>(out) + part.col_offset;
+            } else {
+                dst = d_exl3_part_out_;
+                need_d2d = true;
+            }
+        }
+        if (gemma4_exl3_dense_prefill_uses_int8(exl3_prefill_dtype_, part.bits2)) {
+            l0_.launch(k_exl3_in_i8_, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                       x, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, part.K);
+            l0_.launch(k_exl3_dense_pre_i8_[(size_t)slot],
+                       (uint32_t)((part.N + 127) / 128), (uint32_t)((M + 127) / 128), 1u, 128u, 1u, 1u,
+                       d_xi8_, d_exl3_sx_, d_exl3_xhat_, part.w_pack, part.svh, dst,
+                       M, part.N, part.K, apply_h128);
+        } else {
+            l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
+                       x, part.suh, d_exl3_a_f16_, M, part.K);
+            l0_.launch(k_exl3_dense_pre_f16_[(size_t)slot],
+                       (uint32_t)((part.N + 127) / 128), (uint32_t)((M + 127) / 128), 1u, 128u, 1u, 1u,
+                       d_exl3_a_f16_, part.w_pack, part.svh, dst, M, part.N, part.K, apply_h128);
+        }
+        if (need_d2d) {
+            l0_.d2d_2d(out, (size_t)lin.N * 2u, (size_t)part.col_offset * 2u,
+                       d_exl3_part_out_, (size_t)part.N * 2u, (size_t)part.N * 2u, (size_t)M);
+        }
+    }
+}
+
+void Gemma4Engine::launch_exl3_lm_head(void* h_norm, void* logits_out, int M) {
+    if (!exl3_loaded_ || !lm_head_exl3_.is_exl3 || lm_head_exl3_.exl3_parts.size() != 1) {
+        throw std::runtime_error("Fail-closed: launch_exl3_lm_head without loaded EXL3 lm_head");
+    }
+    const Q4Exl3Part& part = lm_head_exl3_.exl3_parts[0];
+    const int slot = exl3_bits2_index(part.bits2);
+    if (slot < 0 || k_exl3_lmhead_dec_[(size_t)slot] == nullptr) {
+        throw std::runtime_error("Fail-closed: EXL3 lm_head bits2=" + std::to_string(part.bits2) + " has no FP32 kernel");
+    }
+    const int apply_h128 = 1;
+    for (int r0 = 0; r0 < M; r0 += 16) {
+        const int rm = std::min(16, M - r0);
+        void* xr = static_cast<uint16_t*>(h_norm) + (size_t)r0 * (size_t)part.K;
+        void* yr = static_cast<float*>(logits_out) + (size_t)r0 * (size_t)part.N;
+        l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)rm, 1u, 16u, 1u, 1u,
+                   xr, part.suh, d_exl3_a_f16_, rm, part.K);
+        l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                   d_exl3_a_f16_, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
+    }
+}
+
+void Gemma4Engine::launch_exl3_moe(const Gemma4LayerWeights& lw, int M, bool force_prefill) {
+    const auto& eg = lw.exp_gate_up;
+    const auto& eu = lw.exp_exl3_up;
+    const auto& ed = lw.exp_down;
+    const int E = eg.E;
+    const int I = moe_inter_stride_;
+    const int P = M * cfg_.top_k;
+    const int sg_slot = exl3_moe_bits2_index(eg.exl3_bits2);
+    const int su_slot = exl3_moe_bits2_index(eu.exl3_bits2);
+    const int sd_slot = exl3_moe_bits2_index(ed.exl3_bits2);
+    if (sg_slot < 0 || su_slot < 0 || sd_slot < 0) {
+        throw std::runtime_error("Fail-closed: launch_exl3_moe unsupported bits2");
+    }
+    const int apply_h128 = 1;
+    void* null_perm = nullptr;
+    void* null_grp  = nullptr;
+
+    if (M <= max_decode_batch_ && !force_prefill) {
+        void* a_gate = d_exl3_moe_a_f16_;
+        void* a_up   = static_cast<uint16_t*>(d_exl3_moe_a_f16_) + (size_t)P * (size_t)eg.K;
+        if (sg_slot == su_slot && eg.K == eu.K && eg.N == eu.N) {
+            l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(eg.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                       d_moe_in_, eg.suh, eu.suh, d_topk_ids_, null_perm, a_gate, a_up, P, eg.K, E, cfg_.top_k);
+            l0_.launch(k_exl3_moe_dec_[(size_t)sg_slot], (uint32_t)((eg.N + 127) / 128), 2u, (uint32_t)P, 512u, 1u, 1u,
+                       a_gate, eg.q_pack, eg.svh, d_exl3_moe_g_,
+                       a_up,   eu.q_pack, eu.svh, d_exl3_moe_u_,
+                       d_topk_ids_, null_grp, P, eg.N, eg.K, E, cfg_.top_k, 0, 0, apply_h128);
+        } else {
+            l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eg.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                       d_moe_in_, eg.suh, d_topk_ids_, null_perm, a_gate, P, eg.K, E, cfg_.top_k);
+            l0_.launch(k_exl3_moe_dec_[(size_t)sg_slot], (uint32_t)((eg.N + 127) / 128), 1u, (uint32_t)P, 512u, 1u, 1u,
+                       a_gate, eg.q_pack, eg.svh, d_exl3_moe_g_,
+                       a_gate, eg.q_pack, eg.svh, d_exl3_moe_g_,
+                       d_topk_ids_, null_grp, P, eg.N, eg.K, E, cfg_.top_k, 0, 0, apply_h128);
+            l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eu.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                       d_moe_in_, eu.suh, d_topk_ids_, null_perm, a_up, P, eu.K, E, cfg_.top_k);
+            l0_.launch(k_exl3_moe_dec_[(size_t)su_slot], (uint32_t)((eu.N + 127) / 128), 1u, (uint32_t)P, 512u, 1u, 1u,
+                       a_up, eu.q_pack, eu.svh, d_exl3_moe_u_,
+                       a_up, eu.q_pack, eu.svh, d_exl3_moe_u_,
+                       d_topk_ids_, null_grp, P, eu.N, eu.K, E, cfg_.top_k, 0, 0, apply_h128);
+        }
+        l0_.d2d_2d(d_exp_gu_, (size_t)2 * (size_t)I * 2u, 0u,
+                   d_exl3_moe_g_, (size_t)I * 2u, (size_t)I * 2u, (size_t)P);
+        l0_.d2d_2d(d_exp_gu_, (size_t)2 * (size_t)I * 2u, (size_t)I * 2u,
+                   d_exl3_moe_u_, (size_t)I * 2u, (size_t)I * 2u, (size_t)P);
+        l0_.launch(k_gelu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)P, 1u, 256u, 1u, 1u,
+                   d_exp_gu_, d_exp_act_, I);
+        const int in_div_1 = 1;
+        l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(ed.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                   d_exp_act_, ed.suh, d_topk_ids_, null_perm, a_gate, P, ed.K, E, in_div_1);
+        l0_.launch(k_exl3_moe_dec_[(size_t)sd_slot], (uint32_t)((ed.N + 127) / 128), 1u, (uint32_t)P, 512u, 1u, 1u,
+                   a_gate, ed.q_pack, ed.svh, d_exp_down_,
+                   a_gate, ed.q_pack, ed.svh, d_exp_down_,
+                   d_topk_ids_, null_grp, P, ed.N, ed.K, E, in_div_1, 0, 0, apply_h128);
+        return;
+    }
+
+    // Grouped MoE prefill (M > max_decode_batch_ || force_prefill)
+    const bool g_i8 = exl3_prefill_uses_int8(exl3_prefill_dtype_, eg.exl3_bits2, /*is_routed_moe=*/true, false);
+    const bool u_i8 = exl3_prefill_uses_int8(exl3_prefill_dtype_, eu.exl3_bits2, /*is_routed_moe=*/true, false);
+    const bool d_i8 = exl3_prefill_uses_int8(exl3_prefill_dtype_, ed.exl3_bits2, /*is_routed_moe=*/true, false);
+    const bool use_t32 = (!g_i8 && !u_i8 && !d_i8 && P <= 8 * E);
+    const int tile_sz = use_t32 ? 32 : 128;
+    const int B = E + 1;
+    const int max_tiles = std::min(P, P / tile_sz + std::min(B, P));
+    l0_.launch(k_moe_bzero_, (uint32_t)((B + 15) / 16), 1u, 1u, 16u, 1u, 1u, d_moe_counts_, B);
+    l0_.launch(k_moe_bcount_, (uint32_t)((P + 15) / 16), 1u, 1u, 16u, 1u, 1u, d_topk_ids_, d_moe_counts_, E, P);
+    l0_.launch(k_moe_bscan_, 1u, 1u, 1u, 256u, 1u, 1u, d_moe_counts_, d_moe_tiles_, d_moe_ntiles_, B, tile_sz);
+    l0_.launch(k_moe_bscatter_, (uint32_t)((P + 15) / 16), 1u, 1u, 16u, 1u, 1u,
+               d_topk_ids_, d_moe_counts_, d_moe_perm_, E, P);
+
+    auto& pre_f16_tbl = use_t32 ? k_exl3_moe_pre32_f16_ : k_exl3_moe_pre_f16_;
+    void* a_gate = d_exl3_moe_a_f16_;
+    void* a_up   = static_cast<uint16_t*>(d_exl3_moe_a_f16_) + (size_t)P * (size_t)eg.K;
+    if (!g_i8 && !u_i8 && eg.K == eu.K) {
+        l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(eg.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                   d_moe_in_, eg.suh, eu.suh, d_topk_ids_, d_moe_perm_, a_gate, a_up, P, eg.K, E, cfg_.top_k);
+        l0_.launch(pre_f16_tbl[(size_t)sg_slot], (uint32_t)(max_tiles * ((eg.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
+                   a_gate, eg.q_pack, eg.svh, d_moe_perm_, d_moe_tiles_, d_moe_ntiles_,
+                   d_exl3_moe_g_, P, eg.N, eg.K, E, apply_h128);
+        l0_.launch(pre_f16_tbl[(size_t)su_slot], (uint32_t)(max_tiles * ((eu.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
+                   a_up, eu.q_pack, eu.svh, d_moe_perm_, d_moe_tiles_, d_moe_ntiles_,
+                   d_exl3_moe_u_, P, eu.N, eu.K, E, apply_h128);
+    } else {
+        if (g_i8) {
+            l0_.launch(k_exl3_moe_in_i8_, (uint32_t)P, 1u, 1u, 128u, 1u, 1u,
+                       d_moe_in_, eg.suh, d_topk_ids_, d_moe_perm_, d_moe_xi8_, d_exl3_moe_sx_, d_exl3_moe_xhat_,
+                       P, eg.K, E, cfg_.top_k);
+            l0_.launch(k_exl3_moe_pre_i8_[(size_t)sg_slot], (uint32_t)(max_tiles * ((eg.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
+                       d_moe_xi8_, d_exl3_moe_sx_, d_exl3_moe_xhat_, eg.q_pack, eg.svh, d_moe_perm_,
+                       d_moe_tiles_, d_moe_ntiles_, d_exl3_moe_g_, P, eg.N, eg.K, E, apply_h128);
+        } else {
+            l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eg.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                       d_moe_in_, eg.suh, d_topk_ids_, d_moe_perm_, a_gate, P, eg.K, E, cfg_.top_k);
+            l0_.launch(pre_f16_tbl[(size_t)sg_slot], (uint32_t)(max_tiles * ((eg.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
+                       a_gate, eg.q_pack, eg.svh, d_moe_perm_, d_moe_tiles_, d_moe_ntiles_,
+                       d_exl3_moe_g_, P, eg.N, eg.K, E, apply_h128);
+        }
+        if (u_i8) {
+            l0_.launch(k_exl3_moe_in_i8_, (uint32_t)P, 1u, 1u, 128u, 1u, 1u,
+                       d_moe_in_, eu.suh, d_topk_ids_, d_moe_perm_, d_moe_xi8_, d_exl3_moe_sx_, d_exl3_moe_xhat_,
+                       P, eu.K, E, cfg_.top_k);
+            l0_.launch(k_exl3_moe_pre_i8_[(size_t)su_slot], (uint32_t)(max_tiles * ((eu.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
+                       d_moe_xi8_, d_exl3_moe_sx_, d_exl3_moe_xhat_, eu.q_pack, eu.svh, d_moe_perm_,
+                       d_moe_tiles_, d_moe_ntiles_, d_exl3_moe_u_, P, eu.N, eu.K, E, apply_h128);
+        } else {
+            l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eu.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                       d_moe_in_, eu.suh, d_topk_ids_, d_moe_perm_, a_up, P, eu.K, E, cfg_.top_k);
+            l0_.launch(pre_f16_tbl[(size_t)su_slot], (uint32_t)(max_tiles * ((eu.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
+                       a_up, eu.q_pack, eu.svh, d_moe_perm_, d_moe_tiles_, d_moe_ntiles_,
+                       d_exl3_moe_u_, P, eu.N, eu.K, E, apply_h128);
+        }
+    }
+    l0_.d2d_2d(d_exp_gu_, (size_t)2 * (size_t)I * 2u, 0u,
+               d_exl3_moe_g_, (size_t)I * 2u, (size_t)I * 2u, (size_t)P);
+    l0_.d2d_2d(d_exp_gu_, (size_t)2 * (size_t)I * 2u, (size_t)I * 2u,
+               d_exl3_moe_u_, (size_t)I * 2u, (size_t)I * 2u, (size_t)P);
+    l0_.launch(k_gelu_mul_, (uint32_t)((I + 255) / 256), (uint32_t)P, 1u, 256u, 1u, 1u,
+               d_exp_gu_, d_exp_act_, I);
+
+    const int in_div_1 = 1;
+    if (d_i8) {
+        l0_.launch(k_exl3_moe_in_i8_, (uint32_t)P, 1u, 1u, 128u, 1u, 1u,
+                   d_exp_act_, ed.suh, d_topk_ids_, d_moe_perm_, d_moe_xi8_, d_exl3_moe_sx_, d_exl3_moe_xhat_,
+                   P, ed.K, E, in_div_1);
+        l0_.launch(k_exl3_moe_pre_i8_[(size_t)sd_slot], (uint32_t)(max_tiles * ((ed.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
+                   d_moe_xi8_, d_exl3_moe_sx_, d_exl3_moe_xhat_, ed.q_pack, ed.svh, d_moe_perm_,
+                   d_moe_tiles_, d_moe_ntiles_, d_exp_down_, P, ed.N, ed.K, E, apply_h128);
+    } else {
+        l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(ed.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                   d_exp_act_, ed.suh, d_topk_ids_, d_moe_perm_, a_gate, P, ed.K, E, in_div_1);
+        l0_.launch(pre_f16_tbl[(size_t)sd_slot], (uint32_t)(max_tiles * ((ed.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
+                   a_gate, ed.q_pack, ed.svh, d_moe_perm_, d_moe_tiles_, d_moe_ntiles_,
+                   d_exp_down_, P, ed.N, ed.K, E, apply_h128);
+    }
+}
+
 void Gemma4Engine::launch_dense_linear(const PackedLinear& lin, void* x, void* out, int M, bool force_w4a8, bool m_inv) {
+    if (lin.is_exl3) {
+        launch_exl3_linear(lin, x, out, M, m_inv);
+        return;
+    }
     void* signs = signs_by_k_.at(lin.K);
     if (!cfg_.enable_moe && dec_w4a8_ && M <= max_decode_batch_ && !force_w4a8) {
         // Dense Gemma-4 decode / verify (12B & E4B): 16-bit balanced digit activations + 128-GRF W4A16 DPAS
@@ -1326,9 +2283,11 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                                      bool compute_lm_head, void* logits_ptr, bool force_w4a8, bool m_inv) {
     m_inv = m_inv && M <= max_decode_batch_ && !force_w4a8;
     int H = cfg_.hidden_size;
-    float emb_scale = round_f32_to_bf16_f32(std::sqrt((float)H)); // P1-1: BF16 53.0 matching HF/vLLM!
-    l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-               embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
+    if (embed_tokens_ != nullptr) {
+        float emb_scale = round_f32_to_bf16_f32(std::sqrt((float)H)); // P1-1: BF16 53.0 matching HF/vLLM!
+        l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                   embed_tokens_, d_tok_ids_, d_hidden_, H, emb_scale);
+    }
     const int P = cfg_.per_layer_input;
     if (P) {
         const int width = cfg_.num_layers * P;
@@ -1352,7 +2311,7 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
     // quantization of the next linear (same rounding as the separate kernels).
     const bool fuse_dec = gemma4_use_decode_fusions(cfg_, dec_fuse_, dec_w4a8_, M, max_decode_batch_, force_w4a8);
     auto fusable = [&](const Gemma4LayerWeights& w) {
-        return fuse_dec && w.qkv_proj.had_block == 128 && w.mlp_gate_up.had_block == 128 &&
+        return !is_exl3_ && fuse_dec && w.qkv_proj.had_block == 128 && w.mlp_gate_up.had_block == 128 &&
                w.mlp_down.had_block == 128 && w.qkv_proj.K == H && w.mlp_gate_up.K == H &&
                w.mlp_down.K == cfg_.intermediate_size;
     };
@@ -1389,10 +2348,18 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                        d_qkv_, lw.q_norm, d_positions_, d_q_, lw.k_cache,
                        cfg_.num_heads, lw.num_kv_heads, lw.head_dim, lw.rope_angles, d_full_inv_freq_, cfg_.rms_norm_eps);
             if (M > max_decode_batch_) {
-                uint32_t gx = (uint32_t)((M + 7) / 8);
-                l0_.launch(k_attn_pre_su_bf16_, gx, (uint32_t)cfg_.num_heads, 1, 128, 1, 1,
-                           d_q_, lw.k_cache, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
-                           M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                if (attn_pre_xmx_ && lw.head_dim == 512 && k_attn_pre_xmx_su_bf16_) {
+                    const int gqa = cfg_.num_heads / lw.num_kv_heads;
+                    l0_.launch(k_attn_pre_xmx_su_bf16_, (uint32_t)((M + 15) / 16), (uint32_t)lw.num_kv_heads,
+                               (uint32_t)((gqa + 3) / 4), 512, 1, 1,
+                               d_q_, lw.k_cache, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
+                               M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                } else {
+                    uint32_t gx = (uint32_t)((M + 7) / 8);
+                    l0_.launch(k_attn_pre_su_bf16_, gx, (uint32_t)cfg_.num_heads, 1, 128, 1, 1,
+                               d_q_, lw.k_cache, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
+                               M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                }
             } else {
                 uint32_t attn_lx = (uint32_t)((cfg_.num_heads / lw.num_kv_heads) * 16);
                 l0_.launch(k_attn_su_bf16_, (uint32_t)ns_full, (uint32_t)lw.num_kv_heads, (uint32_t)M, attn_lx, 1, 1,
@@ -1408,10 +2375,18 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                        d_qkv_, lw.q_norm, d_positions_, d_q_, lw.k_cache, lw.u_scales,
                        cfg_.num_heads, lw.num_kv_heads, lw.head_dim, lw.rope_angles, d_full_inv_freq_, cfg_.rms_norm_eps);
             if (M > max_decode_batch_) {
-                uint32_t gx = (uint32_t)((M + 7) / 8);
-                l0_.launch(k_attn_pre_su_int8_, gx, (uint32_t)cfg_.num_heads, 1, 128, 1, 1,
-                           d_q_, lw.k_cache, lw.u_scales, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
-                           M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                if (attn_pre_xmx_ && lw.head_dim == 512 && k_attn_pre_xmx_su_int8_) {
+                    const int gqa = cfg_.num_heads / lw.num_kv_heads;
+                    l0_.launch(k_attn_pre_xmx_su_int8_, (uint32_t)((M + 15) / 16), (uint32_t)lw.num_kv_heads,
+                               (uint32_t)((gqa + 3) / 4), 512, 1, 1,
+                               d_q_, lw.k_cache, lw.u_scales, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
+                               M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                } else {
+                    uint32_t gx = (uint32_t)((M + 7) / 8);
+                    l0_.launch(k_attn_pre_su_int8_, gx, (uint32_t)cfg_.num_heads, 1, 128, 1, 1,
+                               d_q_, lw.k_cache, lw.u_scales, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
+                               M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                }
             } else {
                 uint32_t attn_lx = (uint32_t)((cfg_.num_heads / lw.num_kv_heads) * 16);
                 l0_.launch(k_attn_su_int8_, (uint32_t)ns_full, (uint32_t)lw.num_kv_heads, (uint32_t)M, attn_lx, 1, 1,
@@ -1431,14 +2406,22 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                        cfg_.num_heads, projected_kv_heads, lw.head_dim, k_eq_v_i,
                        lw.rope_angles, lw.rope_theta, cfg_.rms_norm_eps, lw.ring_cap);
             int sw = lw.is_sliding ? cfg_.sliding_window : 0;
-            if (gemma4_use_xmx_prefill_full(cfg_, attn_pre_xmx_, M, max_decode_batch_, lw.head_dim, lw.is_sliding,
-                                            lw.ring_cap, lw.k_eq_v, lw.v_cache != nullptr)) {
+            const bool use_xmx_pre_full =
+                gemma4_use_xmx_prefill_full(cfg_, attn_pre_xmx_, M, max_decode_batch_, lw.head_dim, lw.is_sliding,
+                                            lw.ring_cap, lw.k_eq_v, lw.v_cache != nullptr) ||
+                (is_exl3_ && attn_pre_xmx_ && !cfg_.enable_moe && M > max_decode_batch_ &&
+                 lw.head_dim == 512 && !lw.is_sliding && lw.ring_cap == 0 && lw.v_cache != nullptr);
+            const bool use_xmx_pre_swa =
+                gemma4_use_xmx_prefill_swa(cfg_, attn_pre_xmx_, M, max_decode_batch_, lw.head_dim, lw.is_sliding,
+                                           lw.ring_cap, lw.k_eq_v, lw.v_cache != nullptr) ||
+                (is_exl3_ && attn_pre_xmx_ && !cfg_.enable_moe && M > max_decode_batch_ &&
+                 lw.head_dim == 256 && lw.is_sliding && lw.ring_cap > 0 && !lw.k_eq_v && lw.v_cache != nullptr);
+            if (use_xmx_pre_full) {
                 const int gqa = cfg_.num_heads / lw.num_kv_heads;
                 l0_.launch(k_attn_pre_xmx_d512_, (uint32_t)((M + 15) / 16), (uint32_t)lw.num_kv_heads, (uint32_t)((gqa + 3) / 4),
                            512, 1, 1, d_q_, lw.k_cache, lw.v_cache, d_positions_, d_attn_out_,
                            M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
-            } else if (gemma4_use_xmx_prefill_swa(cfg_, attn_pre_xmx_, M, max_decode_batch_, lw.head_dim, lw.is_sliding,
-                                                  lw.ring_cap, lw.k_eq_v, lw.v_cache != nullptr)) {
+            } else if (use_xmx_pre_swa) {
                 const int gqa = cfg_.num_heads / lw.num_kv_heads;
                 l0_.launch(k_attn_pre_swa_xmx_d256_, (uint32_t)((M + 15) / 16), (uint32_t)lw.num_kv_heads, (uint32_t)((gqa + 3) / 4),
                            512, 1, 1, d_q_, lw.k_cache, lw.v_cache, d_positions_, d_attn_out_,
@@ -1485,8 +2468,8 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_hidden_, lw.pre_ffn_norm, d_norm_, H, cfg_.rms_norm_eps);
             launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M, force_w4a8, m_inv);
-            l0_.launch(k_gelu_mul_, (uint32_t)((cfg_.intermediate_size + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-                       d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
+            l0_.launch(k_gelu_mul_, (uint32_t)((mlp_inter_stride_ + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                       d_mlp_gu_, d_mlp_act_, mlp_inter_stride_);
             launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8, m_inv);
             }
             void* norm = lw.post_ffn_norm;
@@ -1536,8 +2519,8 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
         }
 
         launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M, force_w4a8, m_inv);
-        l0_.launch(k_gelu_mul_, (uint32_t)((cfg_.intermediate_size + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-                   d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
+        l0_.launch(k_gelu_mul_, (uint32_t)((mlp_inter_stride_ + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                   d_mlp_gu_, d_mlp_act_, mlp_inter_stride_);
         launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, force_w4a8, m_inv);
 
         if (!cache_decode) {
@@ -1548,7 +2531,9 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
         }
 
         int P = M * cfg_.top_k;
-        if (cache_decode) {
+        if (lw.exp_gate_up.is_exl3) {
+            launch_exl3_moe(lw, M, force_w4a8);
+        } else if (cache_decode) {
             if (single_pass) {
                 moe_cache_wait_loads();
                 const auto& eg = lw.exp_gate_up;
@@ -1591,7 +2576,7 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             int max_tiles = std::min(P, P / 16 + std::min(B, P));
             l0_.launch(k_moe_bzero_, (uint32_t)((B + 15) / 16), 1, 1, 16, 1, 1, d_moe_counts_, B);
             l0_.launch(k_moe_bcount_, (uint32_t)((P + 15) / 16), 1, 1, 16, 1, 1, d_topk_ids_, d_moe_counts_, E, P);
-            l0_.launch(k_moe_bscan_, 1, 1, 1, 1, 1, 1, d_moe_counts_, d_moe_tiles_, d_moe_ntiles_, B, rows32);
+            l0_.launch(k_moe_bscan_, 1, 1, 1, 256, 1, 1, d_moe_counts_, d_moe_tiles_, d_moe_ntiles_, B, rows32);
             l0_.launch(k_moe_bscatter_, (uint32_t)((P + 15) / 16), 1, 1, 16, 1, 1,
                        d_topk_ids_, d_moe_counts_, d_moe_perm_, E, P);
 
@@ -1635,7 +2620,14 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                lm_hidden, final_norm_, d_norm_, H, cfg_.rms_norm_eps);
     // E4B decode / verify: the XMX LM head for every M (rows are independent, so M = 1 and verify rows match).
     const bool lm_xmx_small = gemma4_use_xmx_lm_head(cfg_, attn_dec_xmx_, logits_ptr == nullptr || logits_ptr == d_logits_);
-    if ((lm_M == 1 || m_inv) && !lm_xmx_small) {
+    if (lm_head_exl3_.is_exl3) {
+        void* lp = logits_ptr ? logits_ptr : d_logits_;
+        launch_exl3_lm_head(d_norm_, lp, lm_M);
+        l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_xmx_, (uint32_t)lm_M, 1, 256, 1, 1,
+                   lp, d_wg_max_val_, d_wg_max_idx_, cfg_.vocab_size, num_lm_wg_xmx_);
+        l0_.launch(k_argmax_s2_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
+                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, num_lm_wg_xmx_);
+    } else if ((lm_M == 1 || m_inv) && !lm_xmx_small) {
         void* lp = logits_ptr ? logits_ptr : d_logits_;
         l0_.launch(k_lm_head_, (uint32_t)num_lm_wg_, 1, 1, 128, 1, 1,
                    d_norm_, embed_tokens_, lp, d_wg_max_val_, d_wg_max_idx_,
@@ -1658,6 +2650,16 @@ void Gemma4Engine::enable_dflash_taps(const std::vector<int>& layer_ids) {
     if (n_taps_ > 0) throw std::runtime_error("Gemma4 enable_dflash_taps called twice");
     if (moe_slots_ > 0) throw std::runtime_error("Fail-closed: DFlash taps cannot run with the Gemma-4 MoE expert cache");
     if (layer_ids.empty()) throw std::runtime_error("Gemma4 enable_dflash_taps needs at least one layer");
+    if (embed_tokens_ == nullptr && !h_embed_tokens_.empty()) {
+        // Upload host-resident embed_tokens on demand so DFlash can read target_.embed_tokens_.
+        const size_t emb_bytes = h_embed_tokens_.size() * sizeof(uint16_t);
+        l0_.check_vram_budget(emb_bytes, "Gemma4 EXL3 GPU embed_tokens for DFlash");
+        embed_tokens_ = l0_.alloc_device(emb_bytes, 64);
+        l0_.h2d(embed_tokens_, h_embed_tokens_.data(), emb_bytes);
+        l0_.sync();
+        h_embed_tokens_.clear();
+        h_embed_tokens_.shrink_to_fit();
+    }
     tap_slot_.assign(cfg_.num_layers, -1);
     for (size_t i = 0; i < layer_ids.size(); ++i) {
         const int L = layer_ids[i];
@@ -1684,7 +2686,12 @@ void Gemma4Engine::record_m1_graphs() {
     for (int b = 0; b < 6; ++b) {
         const auto shape = gemma4_decode_split_shape_for_bucket(b);
         auto cl = l0_.begin_record();
-        l0_.h2d(d_tok_ids_,   h_graph_tok_, sizeof(int));
+        if (embed_tokens_ == nullptr) {
+            l0_.h2d(d_hidden_, h_graph_embed_, (size_t)cfg_.hidden_size * sizeof(uint16_t));
+            if (cfg_.per_layer_input) l0_.h2d(d_tok_ids_, h_graph_tok_, sizeof(int));
+        } else {
+            l0_.h2d(d_tok_ids_, h_graph_tok_, sizeof(int));
+        }
         l0_.h2d(d_positions_, h_graph_pos_, sizeof(int));
         enqueue_step_body(1, shape.ns_sliding, shape.ns_full, true, d_logits_, false);
         l0_.d2h(h_graph_out_, d_out_tok_, sizeof(int));
@@ -1714,21 +2721,26 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
     }
 
     // ULTRA-FAST PATH: M=1 decode via pre-recorded Level-Zero Graph Replay (ZERO CPU kernel dispatch!)
-    if (use_graph_replay_ && M == 1 && compute_lm_head && !force_prefill_w4a8) {
+    const bool bypass_graph_for_ts = (l0_.ts_enabled_ && ts_decode_);
+    if (use_graph_replay_ && !bypass_graph_for_ts && M == 1 && compute_lm_head && !force_prefill_w4a8) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         int p = positions[0];
         int b = decode_bucket(p);
         h_graph_tok_[0] = tok_ids[0];
         h_graph_pos_[0] = p;
+        if (embed_tokens_ == nullptr) fill_host_embed_rows(tok_ids, 1, h_graph_embed_);
         l0_.execute_recorded(graph_m1_[b]);
         if (out_next_tokens) out_next_tokens[0] = h_graph_out_[0];
         if (dump_last_logits != nullptr) {
             l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
             l0_.sync();
+            if (lm_head_exl3_.is_exl3 && cfg_.final_logit_softcapping > 0.0f) {
+                gemma4_apply_logit_softcap(dump_last_logits, (size_t)cfg_.vocab_size, cfg_.final_logit_softcapping);
+            }
         }
         return;
     }
-    if (use_graph_replay_ && M >= 2 && M <= max_decode_batch_ && compute_lm_head && !force_prefill_w4a8) {
+    if (use_graph_replay_ && !bypass_graph_for_ts && M >= 2 && M <= max_decode_batch_ && compute_lm_head && !force_prefill_w4a8) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         int pmax = positions[M - 1];
         int b = decode_bucket(pmax);
@@ -1737,6 +2749,7 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
             h_graph_tok_[i] = tok_ids[i];
             h_graph_pos_[i] = positions[i];
         }
+        if (embed_tokens_ == nullptr) fill_host_embed_rows(tok_ids, M, h_graph_embed_);
         l0_.execute_recorded(cl);
         if (out_next_tokens) {
             for (int i = 0; i < M; ++i) out_next_tokens[i] = h_graph_out_[i];
@@ -1746,6 +2759,9 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
                     static_cast<float*>(d_logits_) + (size_t)(M - 1) * cfg_.vocab_size,
                     (size_t)cfg_.vocab_size * sizeof(float));
             l0_.sync();
+            if (lm_head_exl3_.is_exl3 && cfg_.final_logit_softcapping > 0.0f) {
+                gemma4_apply_logit_softcap(dump_last_logits, (size_t)cfg_.vocab_size, cfg_.final_logit_softcapping);
+            }
         }
         return;
     }
@@ -1760,7 +2776,16 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
         hp[i] = positions[i];
     }
 
-    l0_.h2d(d_tok_ids_,   ht, (size_t)M * sizeof(int));
+    if (embed_tokens_ == nullptr) {
+        const int eslot = embed_ring_idx_++ & 7;
+        if (embed_ring_idx_ % 8 == 0) l0_.sync();
+        uint16_t* he = h_prefill_embed_ + (size_t)eslot * (size_t)max_batch_ * (size_t)cfg_.hidden_size;
+        fill_host_embed_rows(tok_ids, M, he);
+        l0_.h2d(d_hidden_, he, (size_t)M * (size_t)cfg_.hidden_size * sizeof(uint16_t));
+        if (cfg_.per_layer_input) l0_.h2d(d_tok_ids_, ht, (size_t)M * sizeof(int));
+    } else {
+        l0_.h2d(d_tok_ids_, ht, (size_t)M * sizeof(int));
+    }
     l0_.h2d(d_positions_, hp, (size_t)M * sizeof(int));
 
     const auto split_shape = gemma4_decode_split_shape(max_pos);
@@ -1798,6 +2823,9 @@ void Gemma4Engine::forward_batch(const int* tok_ids, const int* positions, int M
     }
     l0_.sync();
     imm_dirty_ = false;
+    if (dump_last_logits != nullptr && lm_head_exl3_.is_exl3 && cfg_.final_logit_softcapping > 0.0f) {
+        gemma4_apply_logit_softcap(dump_last_logits, (size_t)cfg_.vocab_size, cfg_.final_logit_softcapping);
+    }
     if (out_next_tokens) {
         if (M <= max_decode_batch_) {
             for (int i = 0; i < M; ++i) out_next_tokens[i] = h_out_tok_[i];
@@ -1818,7 +2846,9 @@ void Gemma4Engine::read_prefill_logits_rows(int row0, int rows, float* dst) {
     void* hid = static_cast<uint16_t*>(d_hidden_) + (size_t)row0 * H;
     l0_.launch(k_rmsnorm_, (uint32_t)rows, 1, 1, 256, 1, 1,
                hid, final_norm_, d_norm_, H, cfg_.rms_norm_eps);
-    if (rows == 1 && !gemma4_use_xmx_lm_head(cfg_, attn_dec_xmx_, true)) {
+    if (lm_head_exl3_.is_exl3) {
+        launch_exl3_lm_head(d_norm_, d_logits_, rows);
+    } else if (rows == 1 && !gemma4_use_xmx_lm_head(cfg_, attn_dec_xmx_, true)) {
         l0_.launch(k_lm_head_, (uint32_t)num_lm_wg_, 1, 1, 128, 1, 1,
                    d_norm_, embed_tokens_, d_logits_, d_wg_max_val_, d_wg_max_idx_,
                    rows, cfg_.vocab_size, H, cfg_.final_logit_softcapping);
@@ -1831,6 +2861,9 @@ void Gemma4Engine::read_prefill_logits_rows(int row0, int rows, float* dst) {
     l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
     l0_.sync();
     imm_dirty_ = false;
+    if (lm_head_exl3_.is_exl3 && cfg_.final_logit_softcapping > 0.0f) {
+        gemma4_apply_logit_softcap(dst, (size_t)rows * (size_t)cfg_.vocab_size, cfg_.final_logit_softcapping);
+    }
 }
 
 ze_command_list_handle_t Gemma4Engine::get_or_record_verify_graph(int M, int bucket, bool m_inv) {
@@ -1838,7 +2871,12 @@ ze_command_list_handle_t Gemma4Engine::get_or_record_verify_graph(int M, int buc
     if (slot != nullptr) return slot;
     const auto shape = gemma4_decode_split_shape_for_bucket(bucket);
     auto cl = l0_.begin_record();
-    l0_.h2d(d_tok_ids_,   h_graph_tok_, (size_t)M * sizeof(int));
+    if (embed_tokens_ == nullptr) {
+        l0_.h2d(d_hidden_, h_graph_embed_, (size_t)M * (size_t)cfg_.hidden_size * sizeof(uint16_t));
+        if (cfg_.per_layer_input) l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)M * sizeof(int));
+    } else {
+        l0_.h2d(d_tok_ids_, h_graph_tok_, (size_t)M * sizeof(int));
+    }
     l0_.h2d(d_positions_, h_graph_pos_, (size_t)M * sizeof(int));
     enqueue_step_body(M, shape.ns_sliding, shape.ns_full, true, d_logits_, false, m_inv);
     l0_.d2h(h_graph_out_, d_out_tok_, (size_t)M * sizeof(int));
@@ -1864,6 +2902,9 @@ void Gemma4Engine::read_topk_logits(int rows, int K, float* out_val, int* out_id
     l0_.d2h(out_val, d_topk_val_, (size_t)rows * K * sizeof(float));
     l0_.d2h(out_idx, d_topk_idx_, (size_t)rows * K * sizeof(int));
     l0_.sync();
+    if (lm_head_exl3_.is_exl3 && cfg_.final_logit_softcapping > 0.0f) {
+        gemma4_apply_logit_softcap(out_val, (size_t)rows * (size_t)K, cfg_.final_logit_softcapping);
+    }
 }
 
 } // namespace xe2

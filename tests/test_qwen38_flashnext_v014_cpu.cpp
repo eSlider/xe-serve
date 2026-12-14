@@ -434,6 +434,13 @@ void test_dflash2_flashnext_config() {
         const auto c_b16 = parse_qwen4_dflash2_config_json(
             make_flashnext_dflash2_json("", "", true, false, true, /*block_size=*/16), fn_b16);
         check("DFlash-2 Flash-Next: block_size=16 accepted", c_b16.block_size == 16);
+        check("DFlash-2: a full 16-row block needs no chain at K=15",
+              !q4_dflash2_needs_chain(15, c_b16.block_size, 16) &&
+              !q4_dflash2_needs_chain(8, c_b16.block_size, 32));
+        check("DFlash-2: only a usable second block needs chain buffers",
+              !q4_dflash2_needs_chain(7, 8, 16) && q4_dflash2_needs_chain(8, 8, 16) &&
+              q4_dflash2_needs_chain(15, 8, 16) && !q4_dflash2_needs_chain(15, 8, 8) &&
+              !q4_dflash2_needs_chain(7, 8, 6));
     }
 
     // 1x B70 --moe-cache-slots (max_decode_batch=6) accepts block_size=8 drafter and caps max_draft to 5.

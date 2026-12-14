@@ -69,24 +69,29 @@ public:
     }
 
     template <class Engine>
-    void save(int pos, Engine& engine, bool use_mtp) const {
+    void save(int pos, Engine& engine, bool use_mtp, int first_token = -1) const {
         if (position_ == 0 || pos != position_ || !q4_image_prefix_boundary(images_, pos, use_mtp)) return;
+        const int next = pos < (int)prompt_.size() ? prompt_[pos] : first_token;
         if constexpr (requires { engine.prefix_snapshot_bytes(position_, use_mtp); }) {
             if (engine.prefix_snapshot_bytes(position_, use_mtp) > cache_->max_bytes()) return;
         }
         if constexpr (requires {
-            engine.enqueue_async_prefix_entry(*cache_, std::vector<int32_t>{}, use_mtp, 0, std::vector<Qwen4ImageKey>{});
+            engine.enqueue_async_prefix_entry(*cache_, std::vector<int32_t>{}, use_mtp, 0, std::vector<Qwen4ImageKey>{}, next);
         }) {
             try {
                 std::vector<int32_t> prefix(prompt_.begin(), prompt_.begin() + position_);
                 const auto prefix_images = q4_prefix_images(images_, pos);
                 std::vector<Qwen4ImageKey> imgs(prefix_images.begin(), prefix_images.end());
-                engine.enqueue_async_prefix_entry(*cache_, std::move(prefix), use_mtp, 0, std::move(imgs));
+                engine.enqueue_async_prefix_entry(*cache_, std::move(prefix), use_mtp, 0, std::move(imgs), next);
             } catch (...) {
                 // Snapshotting is opportunistic; the live request can still finish.
             }
         } else {
-            maybe_save(pos, use_mtp, [&](const auto& prefix) { return engine.capture_prefix_entry(prefix, use_mtp); });
+            maybe_save(pos, use_mtp, [&](const auto& prefix) {
+                auto entry = engine.capture_prefix_entry(prefix, use_mtp);
+                if (use_mtp) entry->mtp_next_token = next;
+                return entry;
+            });
         }
     }
 

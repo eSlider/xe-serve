@@ -40,8 +40,11 @@ enum class NemotronHQuant : uint8_t {
                    // zero point 8, routed experts stacked [E, ...] (docs/QUANTIZING-MODELS.md 1.5)
     Nvfp4ModelOpt, // nvfp4_modelopt: the unmodified ModelOpt MIXED_PRECISION release. NVFP4 W4A16 g16 routed and
                    // shared experts and lm_head, FP8 Mamba in/out_proj, BF16 attention (docs/QUANTIZING-MODELS.md 1.6)
-    XeBit4Mixed    // xe-serve xebit4_mixed: routed experts XeBit4 (Hadamard-128, G16, stacked, down_proj input padded to
+    XeBit4Mixed,   // xe-serve xebit4_mixed: routed experts XeBit4 (Hadamard-128, G16, stacked, down_proj input padded to
                    // routed_down_k_pad), every other linear int8_had128 (docs/QUANTIZING-MODELS.md 1.7)
+    Exl3Mul1       // unmodified exllamav3 EXL3 checkpoint, mul1 codebook: every linear (lm_head included) stored as a
+                   // trellis + suh/svh, padded to multiples of 128 (src/nemotron_h_exl3.hpp); per-tensor bitrates live
+                   // in quantization_config.json and are attached by nemotron_h_attach_exl3
 };
 
 inline const char* quant_name(NemotronHQuant q) {
@@ -51,6 +54,7 @@ inline const char* quant_name(NemotronHQuant q) {
     case NemotronHQuant::GptqSym4G64: return "gptq_sym4_g64";
     case NemotronHQuant::Nvfp4ModelOpt: return "nvfp4_modelopt";
     case NemotronHQuant::XeBit4Mixed: return "xebit4_mixed";
+    case NemotronHQuant::Exl3Mul1: return "exl3_mul1";
     }
     return "?";
 }
@@ -89,8 +93,10 @@ struct NemotronHConfig {
 
     NemotronHQuant quant = NemotronHQuant::None;
     int quant_group_size = 0;  // quantization group along K (64 for GptqSym4G64, 16 for Nvfp4ModelOpt and XeBit4Mixed)
-    int routed_down_k_pad = 0;  // XeBit4Mixed: stored routed down_proj input width (moe_intermediate_size rounded up to 128)
+    int routed_down_k_pad = 0;  // XeBit4Mixed / Exl3Mul1: stored routed down_proj input width (moe_intermediate_size
+                                // rounded up to 128)
     std::map<int, std::string> hadamard_sign_sha256;  // XeBit4Mixed: K -> SHA-256 of the int8 sign vector
+    std::map<std::string, int> exl3_bits2;  // Exl3Mul1: module name -> 2 * bits_per_weight (nemotron_h_attach_exl3)
 
     int mamba_inner() const { return mamba_num_heads * mamba_head_dim; }
     int mamba_conv_dim() const { return mamba_inner() + 2 * mamba_n_groups * ssm_state_size; }
@@ -419,8 +425,29 @@ inline void parse_quant_nvfp4_modelopt(const JsonVal& q, NemotronHConfig& c) {
     c.quant = NemotronHQuant::Nvfp4ModelOpt;
 }
 
+// exl3 (exllamav3): config.json carries only a summary; the per-tensor formats and bitrates are in
+// quantization_config.json (Exl3Config, attached later). Only the mul1 codebook with output scales is implemented.
+inline void parse_quant_exl3(const JsonVal& q, NemotronHConfig& c) {
+    static const std::set<std::string> keys = {"quant_method", "version", "bits", "head_bits", "calibration", "out_scales",
+                                                "codebook"};
+    for (const auto& kv : q.obj) {
+        if (!keys.count(kv.first)) fail("unknown exl3 quantization_config field '" + kv.first + "'");
+    }
+    if (q.has("codebook") && req_str(q, "codebook") != "mul1") {
+        fail("exl3 codebook '" + q.at("codebook").str + "' is not supported (only 'mul1')");
+    }
+    if (q.has("out_scales") && req_str(q, "out_scales") != "always") {
+        fail("exl3 out_scales '" + q.at("out_scales").str + "' is not supported (only 'always': every linear has svh)");
+    }
+    c.quant = NemotronHQuant::Exl3Mul1;
+}
+
 inline void parse_quant(const JsonVal& q, NemotronHConfig& c) {
     if (q.type != JsonVal::Object) fail("quantization_config must be an object");
+    if (q.has("quant_method") && q.at("quant_method").type == JsonVal::String && q.at("quant_method").str == "exl3") {
+        parse_quant_exl3(q, c);
+        return;
+    }
     if (q.has("quant_method") && q.at("quant_method").type == JsonVal::String &&
         q.at("quant_method").str == "gptq_sym4_g64") {
         parse_quant_gptq_sym4_g64(q, c);
@@ -596,6 +623,13 @@ inline NemotronHConfig parse_nemotron_h_config(const JsonVal& j) {
         for (int k : {c.hidden_size, c.moe_intermediate_size, c.shared_intermediate_size}) {
             if (k % 16 != 0) fail("NVFP4 group 16 must divide every NVFP4 linear input width");
         }
+    } else if (c.quant == NemotronHQuant::Exl3Mul1) {
+        // The dense spine is unpacked to int8_had128 (Hadamard-128 along every input width); only the routed expert
+        // width (padded by the checkpoint to a multiple of 128) and the padded output widths may be unaligned.
+        for (int k : {c.hidden_size, c.mamba_inner(), c.q_dim(), c.shared_intermediate_size}) {
+            if (k % 128 != 0) fail("exl3 needs input width " + std::to_string(k) + " to be a multiple of 128");
+        }
+        c.routed_down_k_pad = (c.moe_intermediate_size + 127) / 128 * 128;
     } else if (c.quant != NemotronHQuant::None) {
         const int g = c.quant_group_size;
         for (int k : {c.hidden_size, c.mamba_inner(), c.q_dim(), c.moe_intermediate_size, c.shared_intermediate_size}) {

@@ -2,6 +2,8 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include <stdexcept>
+
 // Row budget of one Qwen4 target verify batch (header-only, CPU-testable: tests/test_qwen4_verify_rows_cpu.cpp).
 //
 // Greedy speculation must match serial greedy bit for bit, so every verify row has to be computed by kernels
@@ -15,6 +17,15 @@
 namespace xe2 {
 
 inline constexpr int kQ4ExactVerifyRows = 16;
+
+// Only the active draft head's output is initialized. A shadow head lives on rank 0
+// and can be wider than that rank's shard of the target vocabulary.
+inline int q4_mtp_logit_count(bool has_shadow, int shadow_rows, int local_vocab, int target_vocab) {
+    const int count = has_shadow ? shadow_rows : local_vocab;
+    if (target_vocab <= 0 || count <= 0 || count > target_vocab)
+        throw std::invalid_argument("Qwen4 MTP logit count outside the target vocabulary");
+    return count;
+}
 
 // Rows [begin, begin + rows) of a batch that one exact kernel launch covers.
 struct Q4RowSlice {
@@ -52,6 +63,18 @@ constexpr int q4_spec_draft_cap(int max_decode_batch, int slots, int drafting_sl
     const int budget = max_decode_batch < kQ4ExactVerifyRows ? max_decode_batch : kQ4ExactVerifyRows;
     const int room = budget - slots;
     return room > 0 ? room / drafting_slots : 0;
+}
+
+// Classify the original span before shortening either draft. Keep K unchanged
+// if a verify would cross into sparse attention, even on just one slot.
+constexpr bool q4_mtp_dense_draft(int pos, int proposals, int first_sparse_pos) {
+    return proposals > 0 && pos < first_sparse_pos - proposals;
+}
+
+// Two dense K=3 drafters share at most six verify rows. The exact row budget
+// and request-specific limits still apply.
+constexpr int q4_mtp_round_k(int configured_k, int slots, int dense_drafters, bool adaptive) {
+    return adaptive && configured_k == 3 && slots == 2 && dense_drafters == 2 ? 2 : configured_k;
 }
 
 // Rows the serial engine (`--max-concurrent 1`, no drafter) runs with the decode kernels: the floor of max_decode_batch.

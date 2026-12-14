@@ -20,7 +20,7 @@ inline CliValue cli_value(std::string_view flag) {
         "dflash2", "dflash2-lmhead", "dflash-vocab-map",
         "ngram-table", "ngram-residency", "kv-dtype", "kv-quant", "prompt-ids", "prompt-file",
         "prompt", "system", "dump-logits", "api-key", "idle-exit", "reasoning-effort", "moe-cache-slots", "moe-cache-policy", "moe-host-gb", "moe-kv-lend", "moe-hot-profile", "pp-split",
-        "vision-residency", "prefix-cache-nvme-dir"
+        "vision-residency", "prefix-cache-nvme-dir", "exl3-prefill-dtype"
     };
     // Switches that take an optional value: a bare `--dflash` / `--vision` / `--loop`, or one followed by a path.
     constexpr std::string_view optional_strings[]{"dflash", "dflash-model", "vision", "loop", "loop-adapter"};
@@ -35,7 +35,7 @@ inline CliValue cli_value(std::string_view flag) {
         "serve", "repl", "verify-w4a8", "dpas-m1", "bf16-head", "bf16-hc", "bf16-lmh",
         "no-bf16-hc", "no-bf16-lmh", "prefix-cache", "no-prefix-cache", "update-check",
         "no-update-check", "think", "no-think", "greedy", "no-greedy", "no-graph",
-        "force-spirv", "stop-on-eos", "no-mtp", "no-vision", "print-tokens"
+        "force-spirv", "stop-on-eos", "no-mtp", "no-vision", "print-tokens", "log-requests"
     };
     if (flag == "chat") return CliValue::Chat;
     if (std::ranges::find(optional_strings, flag) != std::end(optional_strings)) return CliValue::OptionalString;

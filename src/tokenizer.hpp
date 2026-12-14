@@ -14,7 +14,10 @@
 struct ChatToolCall {
     std::string id;
     std::string name;
-    std::string arguments_json; // canonical JSON object string, e.g. "{"city":"Madrid"}"
+    std::string arguments_json; // JSON object string, e.g. "{"city":"Madrid"}", in the key order the request carries
+                                // (the client's, or the stored response's with previous_response_id);
+                                // parse_message_tool_calls rejects anything else and maps a missing, null or blank
+                                // value to "{}".
 };
 
 struct ChatContentPart {
@@ -117,6 +120,16 @@ public:
         const std::string& model_family,
         const std::vector<ChatMessage>& messages,
         const ChatTemplateOptions& opt) const;
+    // Encodes `messages` once and also computes the exact token prefix length of the leading
+    // `prefix_msg_count` messages (when `prefix_msg_count > 0 && prefix_msg_count < messages.size()`)
+    // without re-tokenizing shared spans. Sets `*out_prefix_tokens = 0` when the prefix template does
+    // not match an exact token prefix of the full rendered chat.
+    std::vector<int32_t> encode_chat_with_prefix(
+        const std::string& model_family,
+        const std::vector<ChatMessage>& messages,
+        const ChatTemplateOptions& opt,
+        size_t prefix_msg_count,
+        int* out_prefix_tokens) const;
     // Legacy convenience overload: thinking on at the default (high) effort, or off.
     std::vector<int32_t> encode_chat(
         const std::string& model_family,
@@ -207,16 +220,26 @@ private:
         bool rstrip = false;
     };
 
+    struct MergeEntry {
+        uint32_t rank = 0;
+        int32_t merged_id = -1;
+    };
+    struct BpeWorkspace;
+
     bool loaded_ = false;
     Mode mode_ = Mode::ByteLevelQwen2;
     bool byte_fallback_ = false;
     bool strip_leading_space_ = false;
     bool gemma4_native_thinking_ = false;
+    bool can_split_before_metaspace_ = false;
     int32_t bos_id_ = -1;
 
     std::vector<std::string> id_to_token_;
     std::unordered_map<std::string, int32_t> vocab_;
-    std::unordered_map<uint64_t, uint32_t> merges_; // (id_a << 32) | id_b -> rank
+    std::unordered_map<uint64_t, MergeEntry> merges_; // (id_a << 32) | id_b -> {rank, merged_id}
+    std::array<int32_t, 128> ascii_char_id_{};
+    std::array<int32_t, 256> byte_level_id_{};
+    std::array<int32_t, 256> byte_fallback_id_{};
     std::unordered_set<int32_t> special_ids_;
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<size_t>, 256> added_by_first_byte_;
@@ -244,8 +267,11 @@ private:
     std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
 
     void init_byte_level_tables();
-    void bpe_encode_piece(const std::string& piece, std::vector<int32_t>& out) const;
-    void encode_segment_bytelevel(const std::string& seg, std::vector<int32_t>& out) const;
-    void encode_segment_metaspace(const std::string& seg, bool prepend_space, std::vector<int32_t>& out) const;
+    void run_bpe_nodes(BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void bpe_encode_piece(std::string_view piece, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void bpe_encode_bytelevel_piece(std::string_view raw_piece, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void encode_segment_bytelevel(std::string_view seg, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void encode_segment_metaspace(std::string_view seg, bool prepend_space, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void encode_into(std::string_view text, bool add_bos, bool allow_special, BpeWorkspace& ws, std::vector<int32_t>& out) const;
     std::string decode_token_bytes(int32_t id, bool skip_special) const;
 };

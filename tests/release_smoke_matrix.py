@@ -93,15 +93,16 @@ def wait_health(port, timeout=90):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True, help="Path to Qwen4 XeBit checkpoint")
+    ap.add_argument("--model", required=True, help="Path to Qwen4 XeBit or EXL3 checkpoint")
     ap.add_argument("--dflash", default="", help="Optional DFlash-2 drafter path")
+    ap.add_argument("--mtp-weights", default="", help="Optional external 1207 MTP sidecar safetensors path (e.g. for EXL3 checkpoints)")
     ap.add_argument("--loop-t3", default="", help="Optional Looped-Qwen4 T=3 adapter dir")
     ap.add_argument("--device", type=int, default=0, help="GPU device index for single-GPU scenarios")
     ap.add_argument("--tp2", action="store_true", help="Run 2x GPU TP=2 scenarios")
     ap.add_argument("--max-needle-ctx", type=int, default=131072, help="Max needle context (e.g. 131072 or 262144)")
     ap.add_argument("--port", type=int, default=18942)
     ap.add_argument("--low-vram-model", default="", help="Optional low-VRAM model (e.g. XeBit4.3) for S8 3-tier MoE + NVMe PLE gate")
-    ap.add_argument("--ngram-table", default="", help="Optional external PLE n-gram table (.bin) for S8 NVMe gate")
+    ap.add_argument("--ngram-table", default="", help="Optional external PLE n-gram table (.bin) passed to Qwen4 runs and S8 NVMe gate")
     ap.add_argument("--baseline-bin", default="", help="Optional previous-release xe-serve binary for S9 cross-release regression gate")
     ap.add_argument("--baseline-kernels", default="", help="Optional previous-release kernel dir/.tar.gz for S9 kernel-pack diff & baseline runs")
     ap.add_argument("--allow-changed-kernels", default="", help="Comma-separated module:kernel patterns allowed to change vs --baseline-kernels")
@@ -109,6 +110,20 @@ def main():
     ap.add_argument("--out-json", default="/tmp/xe_release_smoke_receipt.json")
     args = ap.parse_args()
     dev_args = ["--device", str(args.device)]
+    model_extra_args = []
+    if args.ngram_table:
+        model_extra_args += ["--ngram-table", args.ngram_table]
+    mtp_extra_args = ["--mtp-weights", args.mtp_weights] if args.mtp_weights else []
+    is_exl3_model = False
+    qcfg_path = Path(args.model) / "quantization_config.json"
+    if qcfg_path.is_file():
+        try:
+            qcfg_head = qcfg_path.read_text(errors="ignore")[:4096]
+            is_exl3_model = ('"quant_method"' in qcfg_head or '"quant_format"' in qcfg_head) and '"exl3"' in qcfg_head
+        except Exception:
+            is_exl3_model = False
+    if is_exl3_model:
+        model_extra_args += ["--no-vision"]
 
     results = []
     def record(name, ok, detail, dt=0.0):
@@ -129,7 +144,7 @@ def main():
     prompt = "Explain how a ring buffer avoids modulo division when its capacity is a power of two, and write a 10-line C++20 example."
 
     # S2: 1x GPU greedy parity (Serial == MTP K=2 == DFlash-2) + --bf16-head
-    rc1, o1, e1, dt1 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
+    rc1, o1, e1, dt1 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, *model_extra_args,
                                 "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "0", "--print-tokens"])
     g1 = extract_token_ids(o1 + "\n" + e1); tps1 = extract_decode_tps(o1 + "\n" + e1); pre1 = extract_prefill_tps(o1 + "\n" + e1)
     record("S2a.1x_serial", rc1 == 0 and len(g1) > 20, f"pre={pre1:.1f} dec={tps1:.2f} tok/s ({len(g1)} toks)", dt1)
@@ -139,7 +154,7 @@ def main():
     prof_env = {"XE_SERVE_HOST_PROFILE": "1"}
     rec_detail, rec_ok = [], True
     for arm, arm_flags in (("greedy", ["--temp", "0"]), ("topk_sampled", ["--temp", "0.7", "--top-k", "40", "--seed", "7"])):
-        rc_r, o_r, e_r, dt_r = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
+        rc_r, o_r, e_r, dt_r = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, *model_extra_args,
                                         "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "48", "--mtp-k", "0", *arm_flags],
                                        env=prof_env)
         m_r = re.search(r"\[HOST-PROFILE decode\].*?record=[0-9.]+ms/(\d+)", e_r)
@@ -148,30 +163,36 @@ def main():
         rec_detail.append(f"{arm}:record={n_rec}")
     record("S2a2.steady_decode_zero_graph_record", rec_ok, ", ".join(rec_detail), dt_r)
 
-    rc2, o2, e2, dt2 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
-                                "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "2", "--print-tokens"])
-    g2 = extract_token_ids(o2 + "\n" + e2); tps2 = extract_decode_tps(o2 + "\n" + e2)
-    record("S2b.1x_mtp_k2_parity", rc2 == 0 and g2 == g1, f"bit_exact={g2 == g1}, {tps2:.2f} tok/s", dt2)
+    if is_exl3_model and not args.mtp_weights:
+        record("S2b.1x_mtp_k2_parity", True, "EXL3 checkpoint without --mtp-weights (skipped)", 0.0)
+    else:
+        rc2, o2, e2, dt2 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, *model_extra_args, *mtp_extra_args,
+                                    "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "2", "--print-tokens"])
+        g2 = extract_token_ids(o2 + "\n" + e2); tps2 = extract_decode_tps(o2 + "\n" + e2)
+        record("S2b.1x_mtp_k2_parity", rc2 == 0 and g2 == g1, f"bit_exact={g2 == g1}, {tps2:.2f} tok/s", dt2)
 
     if args.dflash:
-        rc3, o3, e3, dt3 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
+        rc3, o3, e3, dt3 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, *model_extra_args,
                                     "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--dflash", args.dflash, "--print-tokens"])
         g3 = extract_token_ids(o3 + "\n" + e3); tps3 = extract_decode_tps(o3 + "\n" + e3)
         record("S2c.1x_dflash2_parity", rc3 == 0 and g3 == g1, f"bit_exact={g3 == g1}, {tps3:.2f} tok/s", dt3)
 
-    rc4, o4, e4, dt4 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
+    rc4, o4, e4, dt4 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, *model_extra_args,
                                 "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "48", "--temp", "0", "--mtp-k", "0", "--bf16-head"])
-    tps4 = extract_decode_tps(o4 + "\n" + e4)
-    record("S2d.1x_bf16_head", rc4 == 0 and len(extract_gen(o4)) > 10, f"{tps4:.2f} tok/s", dt4)
+    if is_exl3_model:
+        record("S2d.1x_bf16_head", rc4 != 0, f"EXL3 fail-closed rc={rc4}", dt4)
+    else:
+        tps4 = extract_decode_tps(o4 + "\n" + e4)
+        record("S2d.1x_bf16_head", rc4 == 0 and len(extract_gen(o4)) > 10, f"{tps4:.2f} tok/s", dt4)
 
     # S3: 2x GPU TP=2 parity
     if args.tp2:
-        r_tp1, o_tp1, e_tp1, dt_tp1 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR),
+        r_tp1, o_tp1, e_tp1, dt_tp1 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *model_extra_args,
                                                "--tp", "2", "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "0"])
         gtp1 = extract_gen(o_tp1); t_tp1 = extract_decode_tps(o_tp1 + "\n" + e_tp1)
         record("S3a.tp2_serial", r_tp1 == 0 and len(gtp1) > 20, f"{t_tp1:.2f} tok/s", dt_tp1)
         if args.dflash:
-            r_tpd, o_tpd, e_tpd, dt_tpd = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR),
+            r_tpd, o_tpd, e_tpd, dt_tpd = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *model_extra_args,
                                                    "--tp", "2", "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--dflash", args.dflash])
             gtpd = extract_gen(o_tpd); t_tpd = extract_decode_tps(o_tpd + "\n" + e_tpd)
             record("S3b.tp2_dflash2_parity", r_tpd == 0 and gtpd == gtp1, f"bit_exact={gtpd == gtp1}, {t_tpd:.2f} tok/s", dt_tpd)
@@ -179,13 +200,13 @@ def main():
         # cleanly on direct P2P and match Host-USM (XE_TP_NO_P2P=1) bit-for-bit.
         p_short = ("Explain briefly how discrete GPUs execute tensor-parallel matrix multiplications "
                    "across two PCIe cards with direct peer memory access and why alignment matters.")
-        r_i8p, o_i8p, e_i8p, dt_i8p = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR),
+        r_i8p, o_i8p, e_i8p, dt_i8p = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *model_extra_args,
                                                "--tp", "2", "--tp-collective-dtype", "int8", "--max-seq", "4096",
                                                "--prompt", p_short, "--max-tokens", "32", "--temp", "0", "--mtp-k", "0"])
         env_host = os.environ.copy()
         env_host["XE_TP_NO_P2P"] = "1"
         t0_i8h = time.time()
-        p_i8h = subprocess.run([str(BIN), "--model", args.model, "--kernels", str(KDIR),
+        p_i8h = subprocess.run([str(BIN), "--model", args.model, "--kernels", str(KDIR), *model_extra_args,
                                 "--tp", "2", "--tp-collective-dtype", "int8", "--max-seq", "4096",
                                 "--prompt", p_short, "--max-tokens", "32", "--temp", "0", "--mtp-k", "0"],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env_host)
@@ -196,9 +217,10 @@ def main():
                dt_i8p + (time.time() - t0_i8h))
 
     # S4: Serve mode (penalties, prefix cache Tier-1/Tier-2, X-Xe-Cache-* inspector, tool calling C=4)
-    srv_cmd = [str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, "--serve",
+    srv_mtp_k = "0" if (is_exl3_model and not args.mtp_weights) else "1"
+    srv_cmd = [str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, *model_extra_args, "--serve",
                "--host", "127.0.0.1", "--port", str(args.port), "--max-seq", "32768",
-               "--max-concurrent", "4", "--mtp-k", "1", "--no-update-check"]
+               "--max-concurrent", "4", "--mtp-k", srv_mtp_k, "--no-update-check"]
     srv = subprocess.Popen(srv_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         ready = wait_health(args.port, timeout=90)
@@ -246,7 +268,7 @@ def main():
     s5_port = args.port + 1
     s5_ctx = max(65536, args.max_needle_ctx)
     s5_srv = subprocess.Popen(
-        [str(BIN), "--serve", "--model", args.model, "--kernels", str(KDIR), *dev_args,
+        [str(BIN), "--serve", "--model", args.model, "--kernels", str(KDIR), *dev_args, *model_extra_args,
          "--max-seq", str(s5_ctx), "--port", str(s5_port), "--no-think", "--mtp-k", "0"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
@@ -284,7 +306,7 @@ def main():
     if hard_limit != resource.RLIM_INFINITY:
         limit = min(limit, hard_limit)
     rc_ml, o_ml, e_ml, dt_ml = run_cmd(
-        ["prlimit", f"--memlock={limit}", str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args,
+        ["prlimit", f"--memlock={limit}", str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, *model_extra_args,
          "--max-seq", "8192", "--prompt", "Say hello.", "--max-tokens", "8", "--temp", "0", "--mtp-k", "0"],
         env={"XE_NGRAM_RESIDENCY": "auto"})
     # Auto uses demand paging when locking is unavailable, or NVMe when the table cannot fit in RAM.
@@ -338,7 +360,7 @@ def main():
     if args.baseline_bin:
         bk = args.baseline_kernels if (args.baseline_kernels and Path(args.baseline_kernels).is_dir()) else str(KDIR)
         rc_b, o_b, e_b, dt_b = run_cmd([
-            args.baseline_bin, "--model", args.model, "--kernels", bk, *dev_args,
+            args.baseline_bin, "--model", args.model, "--kernels", bk, *dev_args, *model_extra_args,
             "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "0", "--print-tokens"
         ], timeout=180)
         gb = extract_token_ids(o_b + "\n" + e_b)

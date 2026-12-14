@@ -4,6 +4,8 @@
 #pragma once
 #include "l0_runtime.hpp"
 #include "qwen3_hybrid_layout.hpp"
+#include "qwen4_exl3.hpp"
+#include "exl3_dense_prefill.hpp"
 #include "safetensors.hpp"
 #include <array>
 #include <cstdint>
@@ -53,6 +55,9 @@ struct Q3PackedLinear {
     int had_block = 128;
     int bits = 4;
     void* signs = nullptr; // Hadamard signs of the K inputs (a TP rank's K slice points into the full-K table)
+    // Native EXL3 (mul1): one part per HF linear, each writing its column range of the fused output (bits == 0).
+    std::vector<Q4Exl3Part> exl3_parts;
+    bool is_exl3() const { return !exl3_parts.empty(); }
 };
 
 // Quantize BF16 row-major [N, K] to INT8 VNNI [N/16, K/32, 8, 16] + F32 scales [N]
@@ -122,6 +127,31 @@ public:
     ze_module_handle_t mod_q4_ = nullptr;     // shared Xe2 kernels: chunked GDN, XMX attention
     ze_module_handle_t mod_q4_128_ = nullptr; // shared Xe2 kernels: GDN conv/prep, TP collectives
     std::string xebit_tier_ = "XeBit4";
+
+    // Native EXL3 (mul1) dense path (kernels/qwen4_exl3*.cl, shared with Qwen4). is_exl3_ is decided from the checkpoint.
+    bool is_exl3_ = false;
+    ze_module_handle_t mod_exl3_     = nullptr; // 256-GRF prefill GEMMs
+    ze_module_handle_t mod_exl3_128_ = nullptr; // 128-GRF input prep, decode and lm_head
+    ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
+    std::array<ze_kernel_handle_t, 9> k_exl3_dense_dec_{};     // b4..b16 (128-GRF, M = 1..16)
+    std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_f16_{}; // b4..b16 (256-GRF, M > 16)
+    ze_kernel_handle_t k_exl3_in_i8_ = nullptr;                // opt-in --exl3-prefill-dtype int8: rotate + g128 A8
+    std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_i8_{};  // b4..b10 (256-GRF, zero-bias W8 x g128 A8)
+    Exl3PrefillDtype exl3_prefill_dtype_ = Exl3PrefillDtype::Auto;
+    void* d_exl3_sx_   = nullptr;     // [max_batch_ * max_K / 128] FP32 per-group activation scales (int8 prefill)
+    void* d_exl3_xhat_ = nullptr;     // [max_batch_] FP32 per-row sum of the quantized rotated activations
+    std::array<ze_kernel_handle_t, 9> k_exl3_lmhead_dec_{};    // b8, b10, b12, b16 (128-GRF, FP32 logits)
+    Q3PackedLinear lm_head_exl3_;
+    void* d_exl3_a_f16_    = nullptr; // [max(max_batch_, 16) * max_K] FP16 rotated activations
+    // L2-strip dequant-once prefill (kernels/exl3_dense_prefill_l2.cl, src/exl3_dense_prefill.hpp): M >= exl3_dp_min_rows(path).
+    // XE_EXL3_DENSE_STRIP=0 keeps every prefill projection on the per-tile decode kernels (same-binary A/B control).
+    bool exl3_dp_enabled_ = false;
+    bool exl3_dp_int8_    = false;    // INT8 strips are reachable under the active --exl3-prefill-dtype policy
+    Exl3DpKernels exl3_dp_{};
+    Exl3DpScratch exl3_dp_scratch_{};
+    void* d_exl3_strip_ = nullptr;    // exl3_dp_scratch_bytes() L2-resident dequantized weight strip
+    void* d_exl3_part_out_ = nullptr; // [max_batch_ * max_part_N] BF16 staging for multi-part projections at M > 1
+    size_t exl3_part_out_rows_ = 0;
 
     ze_kernel_handle_t k_embed_ = nullptr;
     ze_kernel_handle_t k_rmsnorm_1pw_ = nullptr;
@@ -378,12 +408,15 @@ public:
 
 private:
     int eval_prefill_rows_ = 0; // rows in d_hidden_ from the latest successful non-verify forward
+    bool mtp_full_logits_ready_ = false; // true when d_logits_ on rank 0 holds 1 full-vocab row from mtp_forward
     friend class Qwen3HybridTPGroup;
     friend class Qwen3DFlash2Drafter;
     uint16_t* h_draft_input_ = nullptr;
     float* h_logits_stage_ = nullptr;
     void* d_draft_input_ = nullptr;
     void* d_draft_logits_ = nullptr;
+
+    void sync_mtp_sharded_head(int* out_next_token);
 
     void load_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& model_dir, const std::string& kernel_dir);
@@ -396,6 +429,10 @@ private:
     void forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                           bool compute_lm_head, float* dump_last_logits, bool is_verify);
     void launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
+    void launch_exl3_linear(const Q3PackedLinear& lin, void* x, void* out, int M);
+    void launch_exl3_lm_head_logits(void* hidden, void* logits, int rows);
+    void load_exl3_kernels(const std::string& kernel_dir);
+    void load_exl3_weights(const std::string& model_dir);
     void launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M, int row_off = 0);
     void launch_row_proj_and_comm(const Q3PackedLinear& lin, void* x, void* out, int M, bool prequant, bool sp);
     void launch_mtp_linear(const Q3PackedLinear& lin, void* x, void* out, int M);

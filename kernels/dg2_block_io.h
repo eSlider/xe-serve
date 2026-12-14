@@ -172,23 +172,77 @@ DG2_FN void dg2_flat_read_u16_rows(__global const void *base, int w_m1, int h_m1
     }
 }
 
+typedef ushort dg2_ushort16 __attribute__((ext_vector_type(16)));
 typedef ushort dg2_ushort64 __attribute__((ext_vector_type(64)));
 typedef ushort dg2_ushort32 __attribute__((ext_vector_type(32)));
 
+// Layout of the u16_m{R}k16v2 flat LSC block read (same mapping as
+// intel_sub_group_2d_block_read_16b_{R}r16x2c, verified against the Xe2
+// builtin lowering): out[r] is row y+r at column coord.x+lane and
+// out[R+r] is row y+r at column coord.x+16+lane. Width/pitch arguments are
+// max byte offsets; coord.x/coord.y are element/row coordinates.
 DG2_FN dg2_ushort64 dg2_flat_u16_m32k16v2(long base, int w_m1, int h_m1, int p_m1, int2 coord) {
     dg2_ushort64 out;
     const __global uchar *b = (const __global uchar *)base;
     const int lid = (int)get_sub_group_local_id();
+    const int elems = (w_m1 + 1) >> 1;
     const size_t pitch = (size_t)p_m1 + 1;
+    const int x0 = coord.x + lid;
+    const int x1 = coord.x + 16 + lid;
     for (int r = 0; r < 32; ++r) {
-        const size_t y = (size_t)coord.y + (size_t)r;
-        const size_t byte_off = (size_t)coord.x * 2 + (size_t)lid * 4;
-        uint v = 0u;
-        if (y <= (size_t)h_m1 && byte_off + 3 <= (size_t)w_m1) {
-            v = *(__global const uint *)(b + y * pitch + byte_off);
+        const int y = coord.y + r;
+        ushort v0 = 0, v1 = 0;
+        if (y >= 0 && y <= h_m1) {
+            const __global uchar *row = b + (size_t)y * pitch;
+            if (x0 >= 0 && x0 < elems) v0 = *(__global const ushort *)(row + ((size_t)x0 << 1));
+            if (x1 >= 0 && x1 < elems) v1 = *(__global const ushort *)(row + ((size_t)x1 << 1));
         }
-        out[2 * r]     = (ushort)(v & 0xFFFFu);
-        out[2 * r + 1] = (ushort)(v >> 16);
+        out[r]      = v0;
+        out[32 + r] = v1;
+    }
+    return out;
+}
+
+DG2_FN dg2_ushort16 dg2_flat_u16_m8k16v2(long base, int w_m1, int h_m1, int p_m1, int2 coord) {
+    dg2_ushort16 out;
+    const __global uchar *b = (const __global uchar *)base;
+    const int lid = (int)get_sub_group_local_id();
+    const int elems = (w_m1 + 1) >> 1;
+    const size_t pitch = (size_t)p_m1 + 1;
+    const int x0 = coord.x + lid;
+    const int x1 = coord.x + 16 + lid;
+    for (int r = 0; r < 8; ++r) {
+        const int y = coord.y + r;
+        ushort v0 = 0, v1 = 0;
+        if (y >= 0 && y <= h_m1) {
+            const __global uchar *row = b + (size_t)y * pitch;
+            if (x0 >= 0 && x0 < elems) v0 = *(__global const ushort *)(row + ((size_t)x0 << 1));
+            if (x1 >= 0 && x1 < elems) v1 = *(__global const ushort *)(row + ((size_t)x1 << 1));
+        }
+        out[r]     = v0;
+        out[8 + r] = v1;
+    }
+    return out;
+}
+
+DG2_FN dg2_ushort32 dg2_flat_u16_m16k16v2(long base, int w_m1, int h_m1, int p_m1, int2 coord) {
+    dg2_ushort32 out;
+    const __global uchar *b = (const __global uchar *)base;
+    const int lid = (int)get_sub_group_local_id();
+    const int elems = (w_m1 + 1) >> 1;
+    const size_t pitch = (size_t)p_m1 + 1;
+    const int x0 = coord.x + lid;
+    const int x1 = coord.x + 16 + lid;
+    for (int r = 0; r < 16; ++r) {
+        const int y = coord.y + r;
+        ushort v0 = 0, v1 = 0;
+        if (y >= 0 && y <= h_m1) {
+            const __global uchar *row = b + (size_t)y * pitch;
+            if (x0 >= 0 && x0 < elems) v0 = *(__global const ushort *)(row + ((size_t)x0 << 1));
+            if (x1 >= 0 && x1 < elems) v1 = *(__global const ushort *)(row + ((size_t)x1 << 1));
+        }
+        out[r]      = v0;
+        out[16 + r] = v1;
     }
     return out;
 }
@@ -216,6 +270,23 @@ DG2_FN uint8 dg2_flat_u32_m8k16v1(long base, int w_m1, int h_m1, int p_m1, int2 
         tmp[r] = v;
     }
     return vload8(0, tmp);
+}
+
+DG2_FN uint4 dg2_flat_u32_m4k16v1(long base, int w_m1, int h_m1, int p_m1, int2 coord) {
+    __private uint tmp[4];
+    const __global uchar *b = (const __global uchar *)base;
+    const int lid = (int)get_sub_group_local_id();
+    const size_t pitch = (size_t)p_m1 + 1;
+    for (int r = 0; r < 4; ++r) {
+        const size_t y = (size_t)coord.y + (size_t)r;
+        const size_t byte_off = (size_t)coord.x * 4 + (size_t)lid * 4;
+        uint v = 0u;
+        if (y <= (size_t)h_m1 && byte_off + 3 <= (size_t)w_m1) {
+            v = *(__global const uint *)(b + y * pitch + byte_off);
+        }
+        tmp[r] = v;
+    }
+    return vload4(0, tmp);
 }
 
 // Macro shims so the kernel sources keep writing the builtin names.
@@ -251,7 +322,10 @@ DG2_FN uint8 dg2_flat_u32_m8k16v1(long base, int w_m1, int h_m1, int p_m1, int2 
 
 #define __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(b, w, h, p, c) dg2_flat_u16_m32k16v2((b), (w), (h), (p), (c))
 #define __builtin_IB_subgroup_block_read_flat_u16_m32k16v1(b, w, h, p, c) dg2_flat_u16_m32k16v1((b), (w), (h), (p), (c))
+#define __builtin_IB_subgroup_block_read_flat_u16_m16k16v2(b, w, h, p, c) dg2_flat_u16_m16k16v2((b), (w), (h), (p), (c))
+#define __builtin_IB_subgroup_block_read_flat_u16_m8k16v2(b, w, h, p, c)  dg2_flat_u16_m8k16v2((b), (w), (h), (p), (c))
 #define __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(b, w, h, p, c)  dg2_flat_u32_m8k16v1((b), (w), (h), (p), (c))
+#define __builtin_IB_subgroup_block_read_flat_u32_m4k16v1(b, w, h, p, c)  dg2_flat_u32_m4k16v1((b), (w), (h), (p), (c))
 
 #endif // XE_TARGET_DG2
 

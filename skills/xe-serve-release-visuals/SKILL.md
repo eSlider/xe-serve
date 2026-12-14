@@ -155,11 +155,12 @@ Each major/minor release (`v0.14.0+`) should assemble this compact, non-redundan
 | **6. Animated Streaming / Latency Explainer** (`.mp4` + optional `.gif`) | `1280×720` `30 fps` MP4 | Visually feel zero-stall layer-sliced prefill (`p99 TBT` drop) or instant warm-cache return side by side |
 
 ### Consumer-first release copy mapping
-Draft release copy in an untracked local directory covering four tailored channels — zero dense number-walls, scannable formatting, and explicit asset mapping for every slot:
-1. **GitHub Release Notes:** Plain-English headline summary → "Why upgrade?" bullets → reproducible `tools/xe_release_bench.py` snippet → collapsible/compact receipts & contributor credits.
-2. **5-post X / social thread:** 1 crisp takeaway + 1 visual or animated video per post, readable on mobile in under 10 seconds per post.
-3. **Community technical post (`r/LocalLLaMA`, `r/IntelArc`):** Respectful, fact-first positioning ("Why a native Level-Zero engine for Arc?"), real-world desktop RAM/VRAM fit (`10–32 GB` VRAM, `16 GB` host RAM), full context curve, honest trade-offs, and copy-paste launch commands.
-4. **Discord announcement:** Short, energetic changelog highlights, upgrade one-liner, and invitation to share native B570/B580/B50/B60/B65 `xe_release_bench.py` receipts.
+Draft release copy in an untracked local directory covering four tailored channels — **let the charts carry the detailed numbers, keep the text short, conversational, and easy to read**:
+- **Social post format rule (HARD RULE):** Every X/Twitter, Discord, or social post MUST be **plain text with ZERO Markdown** (no `**bold**`, no `` `backticks` ``, no `#` headings, no bullet walls of decimals). Write like a human talking to Intel Arc owners: explain *what changed* and *why it helps them*, and let the attached 2× DPI charts show the full tables and numbers.
+1. **GitHub Release Notes:** Plain-English headline summary → "Why upgrade?" bullets → reproducible `tools/xe_release_bench.py` snippet → compact receipts & contributor credits.
+2. **Short X / social thread (3–4 posts):** Plain text, zero Markdown, 1 clear idea + 1 visual per post, readable on mobile in 5 seconds (numbers live in the image, not crammed into the text).
+3. **Community post (`r/LocalLLaMA`, `r/IntelArc`):** Respectful, plain-English story ("Why we made this change and what you actually gain"), honest trade-offs, and simple copy-paste commands to try it.
+4. **Discord announcement:** Plain text (no Markdown clutter), friendly highlights, one-line install/Docker command, and shoutout to contributors & native testers.
 
 ---
 

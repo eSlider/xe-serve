@@ -17,8 +17,11 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -38,23 +41,45 @@ struct XeDraftSlotIn {
 
 // xedraft_config of a drafter config.json. Required core keys + optional exporter metadata keys (strictly validated;
 // any unknown or mistyped key fails closed).
+//   format_version = 1: low-rank DSpine injection (requires injection_rank; optional injection_transfer = "low_rank").
+//   format_version = 2: GConv + DSpine elementwise gate (requires conv_group_size and injection_transfer = "elementwise_gate";
+//                       injection_rank is omitted / forbidden).
 struct XeDraftConfig {
     int format_version = 0;
     int block_size = 0;          // 2..16 slots, slot 0 = anchor
-    int injection_rank = 0;      // DSpine low-rank injection, 16..512, multiple of 16 (one M = 16 DPAS tile)
+    int injection_rank = 0;      // format_version = 1 only: 16..512, multiple of 16 (one M = 16 DPAS tile)
+    int conv_group_size = 0;     // format_version = 2 only: positive GConv group size dividing hidden_size
     int compact_vocab_size = 0;  // rows of the compact head (--dflash-vocab-map)
     int hint_max_len = 0;        // 1..16: number of hint_len embedding buckets [0..hint_max_len - 1]
     bool in_place_lm_head = false; // compact head rows read from the target's lm_head by index
     std::vector<int> target_layer_ids; // tapped target layers, strictly increasing
-    // Optional metadata emitted by tools/xedraft/export_xedraft_xe2.py (validated when present).
+    // Transfer kind & exporter metadata keys (strictly validated).
     std::string injection_transfer = "low_rank";
     int target_vocab_size = 0;
     int num_target_layers = 0;
     bool other_bucket = true;
     int context_window = 0;
     std::string confidence_temperature = "per_depth";
+    std::string block_attention = "causal_open"; // "causal_open" (prefix-consistent) or "bidirectional" (v2.1 legacy)
     std::string vocab_map_file;
     std::string vocab_map_sha256;
+    // Optional v3+ selector & host-side suffix-copy calibration fields (100% backwards compatible with v2.x).
+    int selector_n_prev = 1;                 // 1..4: previous tokens conditioned on by CandidateSelector
+    float proposal_top_p = 1.0f;             // (0, 1]: nucleus filter on the 16-candidate proposal distribution
+    int min_hint_match = 0;                  // 0 = runtime default; else 1..16
+    int copy_inject_min_len = 0;             // 0 = disabled; else 1..32 min match_len to inject OOV hint into top-16
+    std::vector<float> selector_unary_scale; // [block_size - 1] per-depth alpha_unary[d] (empty -> all 1.0)
+    std::vector<float> selector_edge_scale;  // [block_size - 1] per-depth beta_edge[d] (empty -> all 1.0)
+    std::vector<float> copy_bonus;           // [hint_max_len * (block_size - 1)] host-side suffix-copy logit bonus
+    // Optional XeDraft-V1 (AR32) causal micro-decoder & 16K hash suffix ring fields (backwards compatible).
+    int selector_top_k = 16;                 // 16..64: GPU top-K candidate pool size (32 or 48 for AR32)
+    std::string ar_decoder = "none";         // "none" (legacy bilinear) or "gru_attn_v1" (XeDraft-AR32)
+    int ar_dim = 256;                        // 64..512, multiple of 32
+    int ar_ffn_dim = 384;                    // 64..1024, multiple of 32
+    int ar_heads = 4;                        // 1..16, divides ar_dim
+    int ar_cal_hidden = 64;                  // 16..256
+    int suffix_ring_cap = 4096;              // power of 2 in [64, 65536] (16384 for AR32)
+    std::string default_proj = "int8";       // "int8" (default) or "w4a16" (QAT-trained W4A16 g128)
 };
 
 [[noreturn]] inline void xedraft_config_fail(const std::string& who, const std::string& why) {
@@ -66,20 +91,6 @@ inline std::optional<XeDraftConfig> parse_xedraft_config(const JsonVal& root, co
     if (!root.has("xedraft_config")) return std::nullopt;
     const JsonVal& xc = root.at("xedraft_config");
     if (xc.type != JsonVal::Object) xedraft_config_fail(who, "must be an object");
-    static constexpr const char* kReqKeys[] = {"format_version", "block_size",   "injection_rank", "compact_vocab_size",
-                                               "hint_max_len",   "in_place_lm_head", "target_layer_ids"};
-    static constexpr const char* kOptKeys[] = {"injection_transfer", "target_vocab_size", "num_target_layers",
-                                               "other_bucket",       "context_window",    "confidence_temperature",
-                                               "vocab_map_file",     "vocab_map_sha256"};
-    for (const auto& kv : xc.obj) {
-        bool known = false;
-        for (const char* k : kReqKeys) known = known || kv.first == k;
-        for (const char* k : kOptKeys) known = known || kv.first == k;
-        if (!known) xedraft_config_fail(who, "key '" + kv.first + "' is not supported");
-    }
-    for (const char* k : kReqKeys) {
-        if (!xc.has(k)) xedraft_config_fail(who, std::string("needs ") + k);
-    }
     auto int_in = [&](const char* key, int64_t lo, int64_t hi) {
         const JsonVal& v = xc.at(key);
         if (!v.is_integral_number()) xedraft_config_fail(who, std::string(key) + " must be an integer");
@@ -89,11 +100,62 @@ inline std::optional<XeDraftConfig> parse_xedraft_config(const JsonVal& root, co
         }
         return static_cast<int>(v.i64);
     };
+    if (!xc.has("format_version")) xedraft_config_fail(who, "needs format_version");
     XeDraftConfig c;
-    c.format_version = int_in("format_version", 1, 1);
+    c.format_version = int_in("format_version", 1, 2);
+
+    static constexpr const char* kReqKeysV1[] = {"format_version", "block_size",   "injection_rank", "compact_vocab_size",
+                                                 "hint_max_len",   "in_place_lm_head", "target_layer_ids"};
+    static constexpr const char* kOptKeysV1[] = {"injection_transfer", "target_vocab_size", "num_target_layers",
+                                                 "other_bucket",       "context_window",    "confidence_temperature",
+                                                 "vocab_map_file",     "vocab_map_sha256"};
+    static constexpr const char* kReqKeysV2[] = {"format_version",   "block_size",         "conv_group_size",
+                                                 "injection_transfer", "compact_vocab_size", "hint_max_len",
+                                                 "in_place_lm_head", "target_layer_ids"};
+    static constexpr const char* kOptKeysV2[] = {"target_vocab_size",   "num_target_layers",    "other_bucket",
+                                                 "context_window",      "confidence_temperature", "block_attention",
+                                                 "vocab_map_file",      "vocab_map_sha256",     "selector_n_prev",
+                                                 "proposal_top_p",      "min_hint_match",       "copy_inject_min_len",
+                                                 "selector_unary_scale","selector_edge_scale",  "copy_bonus",
+                                                 "selector_top_k",      "ar_decoder",           "ar_dim",
+                                                 "ar_ffn_dim",          "ar_heads",             "ar_cal_hidden",
+                                                 "suffix_ring_cap",     "default_proj"};
+    const std::span<const char* const> req_keys =
+        (c.format_version == 1) ? std::span<const char* const>(kReqKeysV1) : std::span<const char* const>(kReqKeysV2);
+    const std::span<const char* const> opt_keys =
+        (c.format_version == 1) ? std::span<const char* const>(kOptKeysV1) : std::span<const char* const>(kOptKeysV2);
+
+    for (const auto& kv : xc.obj) {
+        bool known = false;
+        for (const char* k : req_keys) known = known || kv.first == k;
+        for (const char* k : opt_keys) known = known || kv.first == k;
+        if (!known) xedraft_config_fail(who, "key '" + kv.first + "' is not supported");
+    }
+    for (const char* k : req_keys) {
+        if (!xc.has(k)) xedraft_config_fail(who, std::string("needs ") + k);
+    }
+
     c.block_size = int_in("block_size", 2, kXeDraftMaxSlots);
-    c.injection_rank = int_in("injection_rank", 16, 512);
-    if (c.injection_rank % 16 != 0) xedraft_config_fail(who, "injection_rank must be a multiple of 16");
+    if (c.format_version == 1) {
+        c.injection_rank = int_in("injection_rank", 16, 512);
+        if (c.injection_rank % 16 != 0) xedraft_config_fail(who, "injection_rank must be a multiple of 16");
+        c.injection_transfer = "low_rank";
+        if (xc.has("injection_transfer")) {
+            const JsonVal& v = xc.at("injection_transfer");
+            if (v.type != JsonVal::String || v.str != "low_rank") {
+                xedraft_config_fail(who, "injection_transfer must be 'low_rank'");
+            }
+            c.injection_transfer = v.str;
+        }
+    } else {
+        c.conv_group_size = int_in("conv_group_size", 1, INT32_MAX);
+        const JsonVal& v = xc.at("injection_transfer");
+        if (v.type != JsonVal::String || v.str != "elementwise_gate") {
+            xedraft_config_fail(who, "format_version 2 requires injection_transfer = 'elementwise_gate'");
+        }
+        c.injection_transfer = v.str;
+        c.block_attention = "bidirectional"; // legacy v2.1 default when omitted; v2.2 sets "causal_open" explicitly
+    }
     c.compact_vocab_size = int_in("compact_vocab_size", 1, INT32_MAX);
     c.hint_max_len = int_in("hint_max_len", 1, kXeDraftMaxSlots);
     const JsonVal& ip = xc.at("in_place_lm_head");
@@ -110,11 +172,6 @@ inline std::optional<XeDraftConfig> parse_xedraft_config(const JsonVal& root, co
         }
         c.target_layer_ids.push_back(static_cast<int>(v.i64));
     }
-    if (xc.has("injection_transfer")) {
-        const JsonVal& v = xc.at("injection_transfer");
-        if (v.type != JsonVal::String || v.str != "low_rank") xedraft_config_fail(who, "injection_transfer must be 'low_rank'");
-        c.injection_transfer = v.str;
-    }
     if (xc.has("target_vocab_size")) c.target_vocab_size = int_in("target_vocab_size", c.compact_vocab_size, INT32_MAX);
     if (xc.has("num_target_layers")) c.num_target_layers = int_in("num_target_layers", 1, INT32_MAX);
     if (xc.has("other_bucket")) {
@@ -122,13 +179,20 @@ inline std::optional<XeDraftConfig> parse_xedraft_config(const JsonVal& root, co
         if (v.type != JsonVal::Bool) xedraft_config_fail(who, "other_bucket must be a bool");
         c.other_bucket = v.b;
     }
-    if (xc.has("context_window")) c.context_window = int_in("context_window", 1, INT32_MAX);
+    if (xc.has("context_window")) c.context_window = int_in("context_window", 1, 65536);
     if (xc.has("confidence_temperature")) {
         const JsonVal& v = xc.at("confidence_temperature");
         if (v.type != JsonVal::String || v.str != "per_depth") {
             xedraft_config_fail(who, "confidence_temperature must be 'per_depth'");
         }
         c.confidence_temperature = v.str;
+    }
+    if (xc.has("block_attention")) {
+        const JsonVal& v = xc.at("block_attention");
+        if (v.type != JsonVal::String || (v.str != "causal_open" && v.str != "bidirectional")) {
+            xedraft_config_fail(who, "block_attention must be 'causal_open' or 'bidirectional'");
+        }
+        c.block_attention = v.str;
     }
     if (xc.has("vocab_map_file")) {
         const JsonVal& v = xc.at("vocab_map_file");
@@ -142,7 +206,153 @@ inline std::optional<XeDraftConfig> parse_xedraft_config(const JsonVal& root, co
         }
         c.vocab_map_sha256 = v.str;
     }
+    auto parse_float_vec = [&](const char* key, size_t expect_n, float lo, float hi) -> std::vector<float> {
+        const JsonVal& v = xc.at(key);
+        if (v.type != JsonVal::Array || v.arr.size() != expect_n) {
+            xedraft_config_fail(who, std::string(key) + " must be an array of " + std::to_string(expect_n) + " numbers");
+        }
+        std::vector<float> out(expect_n);
+        for (size_t i = 0; i < expect_n; ++i) {
+            const JsonVal& e = v.arr[i];
+            if (e.type != JsonVal::Number) {
+                xedraft_config_fail(who, std::string(key) + "[" + std::to_string(i) + "] must be numeric");
+            }
+            const float x = static_cast<float>(e.num);
+            if (!std::isfinite(x) || x < lo || x > hi) {
+                xedraft_config_fail(who, std::string(key) + "[" + std::to_string(i) + "] out of range");
+            }
+            out[i] = x;
+        }
+        return out;
+    };
+    if (xc.has("selector_n_prev")) c.selector_n_prev = int_in("selector_n_prev", 1, 4);
+    if (xc.has("proposal_top_p")) {
+        const JsonVal& v = xc.at("proposal_top_p");
+        if (v.type != JsonVal::Number) {
+            xedraft_config_fail(who, "proposal_top_p must be numeric");
+        }
+        const float p = static_cast<float>(v.num);
+        if (!std::isfinite(p) || !(p > 0.0f) || p > 1.0f) {
+            xedraft_config_fail(who, "proposal_top_p must be in (0, 1]");
+        }
+        c.proposal_top_p = p;
+    }
+    if (xc.has("min_hint_match")) c.min_hint_match = int_in("min_hint_match", 1, kXeDraftMaxSlots);
+    if (xc.has("copy_inject_min_len")) c.copy_inject_min_len = int_in("copy_inject_min_len", 0, 32);
+    const size_t k_depths = static_cast<size_t>(c.block_size - 1);
+    if (xc.has("selector_unary_scale")) {
+        c.selector_unary_scale = parse_float_vec("selector_unary_scale", k_depths, 0.0f, 16.0f);
+    }
+    if (xc.has("selector_edge_scale")) {
+        c.selector_edge_scale = parse_float_vec("selector_edge_scale", k_depths, 0.0f, 16.0f);
+    }
+    if (xc.has("copy_bonus")) {
+        c.copy_bonus = parse_float_vec("copy_bonus", static_cast<size_t>(c.hint_max_len) * k_depths, -16.0f, 32.0f);
+    }
+    if (xc.has("selector_top_k")) c.selector_top_k = int_in("selector_top_k", 16, 64);
+    if (xc.has("ar_decoder")) {
+        const JsonVal& v = xc.at("ar_decoder");
+        if (v.type != JsonVal::String || (v.str != "none" && v.str != "gru_attn_v1")) {
+            xedraft_config_fail(who, "ar_decoder must be 'none' or 'gru_attn_v1'");
+        }
+        c.ar_decoder = v.str;
+    }
+    if (xc.has("ar_dim")) {
+        c.ar_dim = int_in("ar_dim", 64, 512);
+        if (c.ar_dim % 32 != 0) xedraft_config_fail(who, "ar_dim must be a multiple of 32");
+    }
+    if (xc.has("ar_ffn_dim")) {
+        c.ar_ffn_dim = int_in("ar_ffn_dim", 64, 1024);
+        if (c.ar_ffn_dim % 32 != 0) xedraft_config_fail(who, "ar_ffn_dim must be a multiple of 32");
+    }
+    if (xc.has("ar_heads")) c.ar_heads = int_in("ar_heads", 1, 16);
+    if (c.ar_dim % c.ar_heads != 0) xedraft_config_fail(who, "ar_heads must divide ar_dim");
+    if (xc.has("ar_cal_hidden")) c.ar_cal_hidden = int_in("ar_cal_hidden", 16, 256);
+    if (xc.has("suffix_ring_cap")) {
+        c.suffix_ring_cap = int_in("suffix_ring_cap", 64, 65536);
+        if ((c.suffix_ring_cap & (c.suffix_ring_cap - 1)) != 0) {
+            xedraft_config_fail(who, "suffix_ring_cap must be a power of 2");
+        }
+    }
+    if (xc.has("default_proj")) {
+        const JsonVal& v = xc.at("default_proj");
+        if (v.type != JsonVal::String || (v.str != "int8" && v.str != "w4a16")) {
+            xedraft_config_fail(who, "default_proj must be 'int8' or 'w4a16'");
+        }
+        c.default_proj = v.str;
+    }
     return c;
+}
+
+// Estimate GPU VRAM to reserve for a DFlash-2 / XeDraft drafter before sizing --moe-cache-slots auto.
+// Accounts for W4A16 projections and Host-RAM selector/AR32 codebooks so low-VRAM cards (B570/B580/B50)
+// convert saved drafter VRAM directly into extra GPU MoE cache slots instead of leaving it idle.
+inline uint64_t estimate_dflash_vram_reserve_bytes(const std::string& dflash_dir, int max_concurrent,
+                                                   const char* w4_env, const char* host_sel_env) {
+    std::error_code ec;
+    uint64_t safetensors_bytes = 0;
+    for (const auto& de : std::filesystem::recursive_directory_iterator(dflash_dir, ec)) {
+        if (de.is_regular_file(ec) && de.path().extension() == ".safetensors") {
+            safetensors_bytes += de.file_size(ec);
+        }
+    }
+    const uint64_t fallback = safetensors_bytes + (512ULL << 20);
+    const std::string cfg_path = (std::filesystem::path(dflash_dir) / "config.json").string();
+    std::ifstream f(cfg_path);
+    if (!f) return fallback;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    JsonVal root;
+    try {
+        root = JsonParser::parse(ss.str());
+    } catch (...) {
+        return fallback;
+    }
+    if (root.type != JsonVal::Object) return fallback;
+
+    auto env_opt = [](const char* s) -> int {
+        if (s == nullptr || s[0] == '\0') return -1;
+        if (s[0] == '0' && s[1] == '\0') return 0;
+        return 1;
+    };
+    std::optional<XeDraftConfig> xc;
+    try {
+        xc = parse_xedraft_config(root, "estimate_dflash_vram_reserve");
+    } catch (...) {
+        return fallback;
+    }
+    const bool is_v2 = xc.has_value() && xc->format_version == 2;
+    const int w4_flag = env_opt(w4_env);
+    const bool use_w4 = (w4_flag >= 0) ? (w4_flag == 1) : (is_v2 && xc->default_proj == "w4a16");
+    const int hs_flag = env_opt(host_sel_env);
+    const bool host_sel = (hs_flag >= 0) ? (hs_flag == 1) : (use_w4 || is_v2);
+    if (!host_sel) return fallback;
+
+    auto get_i = [&](const char* k, int def) -> int {
+        if (!root.has(k) || !root.at(k).is_integral_number()) return def;
+        return static_cast<int>(root.at(k).i64);
+    };
+    const int H = get_i("hidden_size", 2048);
+    const int I = get_i("intermediate_size", 6144);
+    const int L = get_i("num_hidden_layers", 5);
+    const int Hq = get_i("num_attention_heads", 16);
+    const int Hkv = get_i("num_key_value_heads", 2);
+    const int D = get_i("head_dim", 128);
+    const int W = get_i("sliding_window", xc && xc->context_window > 0 ? xc->context_window : 2048);
+    const int n_taps = (xc && !xc->target_layer_ids.empty()) ? static_cast<int>(xc->target_layer_ids.size()) : 5;
+    if (H <= 0 || I <= 0 || L <= 0 || Hq <= 0 || Hkv <= 0 || D <= 0 || W <= 0) return fallback;
+
+    const double elems_fc = (double)H * (double)(n_taps * H);
+    const double elems_layer = (double)H * (double)((Hq + 2 * Hkv) * D) +
+                               (double)H * (double)(Hq * D) +
+                               3.0 * (double)H * (double)I;
+    const double proj_bpe = use_w4 ? 0.57 : 1.08;
+    const uint64_t weight_bytes = static_cast<uint64_t>((elems_fc + (double)L * elems_layer) * proj_bpe) + (16ULL << 20);
+    const uint64_t ring_bytes_per_slot = (uint64_t)L * 2ULL * (uint64_t)W * (uint64_t)(Hkv * D) * 2ULL;
+    const uint64_t scratch_per_slot = 24ULL << 20;
+    const uint64_t slots = static_cast<uint64_t>(std::max(1, max_concurrent));
+    const uint64_t est = weight_bytes + slots * (ring_bytes_per_slot + scratch_per_slot) + (128ULL << 20);
+    return std::min(est, fallback);
 }
 
 // The block input of one draft step. Slot 0 = anchor. Then the grammar-forced tokens (known, p = 1.0) as far as the

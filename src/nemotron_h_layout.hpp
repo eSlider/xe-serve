@@ -20,6 +20,10 @@
 // nvfp4_modelopt layout (docs/QUANTIZING-MODELS.md 1.6): NVFP4 linears hold weight U8 [N, K/2], weight_scale
 // F8_E4M3 [N, K/16], weight_scale_2 F32 []; FP8 Mamba projections hold weight F8_E4M3 [N, K], weight_scale F32 [],
 // input_scale F32 [1]; attention stays BF16 with k_scale / v_scale F32 [1]; the router weight is F32.
+// exl3_mul1 layout (exllamav3, src/nemotron_h_exl3.hpp): every linear, lm_head included, holds trellis I16
+// [Kp/16, Np/16, 8 * bits2], suh F16 [Kp], svh F16 [Np] and the mul1 marker I32 [], with Kp / Np the input / output
+// width rounded up to 128 and bits2 from quantization_config.json; routed experts stay per expert (experts.E.*), the
+// router weight and score-correction bias are F16.
 // MTP: the public code has no MTP module. For BF16/GPTQ/xebit4_mixed checkpoints all-absent is accepted and reported (the engine
 // must run without MTP) and any `mtp.` tensor is rejected. The nvfp4_modelopt release ships a BF16 MTP block; its
 // names, dtypes and shapes are declared below so the inventory is complete, and the engine does not read it.
@@ -79,6 +83,19 @@ inline void add_linear(std::vector<NemotronHTensorSpec>& v, const NemotronHConfi
         add(v, name + ".weight", "BF16", {N, K}, key + ".weight");
         return;
     }
+    if (c.quant == NemotronHQuant::Exl3Mul1) {
+        auto it = c.exl3_bits2.find(name);
+        if (it == c.exl3_bits2.end()) {
+            throw std::runtime_error("NemotronH checkpoint: linear '" + name +
+                                     "' has no exl3 entry in quantization_config.json (fail-closed)");
+        }
+        const int64_t Kp = (K + 127) / 128 * 128, Np = (N + 127) / 128 * 128;
+        add(v, name + ".trellis", "I16", {Kp / 16, Np / 16, 8 * (int64_t)it->second}, key + ".trellis");
+        add(v, name + ".suh", "F16", {Kp}, key + ".suh");
+        add(v, name + ".svh", "F16", {Np}, key + ".svh");
+        add(v, name + ".mul1", "I32", {}, key + ".mul1");
+        return;
+    }
     if (c.quant == NemotronHQuant::XeBit4Mixed) {
         add(v, name + ".i8_weight", "I8", {N, K}, key + ".i8_weight");
         add(v, name + ".i8_scale", "F32", {N}, key + ".i8_scale");
@@ -111,7 +128,8 @@ inline std::vector<NemotronHTensorSpec> nemotron_h_expected_tensors(const Nemotr
     add(v, "backbone.embeddings.weight", "BF16", {V, H}, "embed");
     add(v, "backbone.norm_f.weight", "BF16", {H}, "norm_f");
     const bool nv = c.quant == NemotronHQuant::Nvfp4ModelOpt;
-    if (nv) {
+    const bool x3 = c.quant == NemotronHQuant::Exl3Mul1;
+    if (nv || x3) {
         add_linear(v, c, Role::Expert, "lm_head", "lm_head", H, V);
     } else {
         add(v, "lm_head.weight", "BF16", {V, H}, "lm_head");
@@ -148,8 +166,8 @@ inline std::vector<NemotronHTensorSpec> nemotron_h_expected_tensors(const Nemotr
         }
         case NemotronHLayer::Moe: {
             const std::string m = p + "mixer.", k = L + "moe.";
-            add(v, m + "gate.weight", nv ? "F32" : "BF16", {c.n_routed_experts, H}, k + "router");
-            add(v, m + "gate.e_score_correction_bias", "F32", {c.n_routed_experts}, k + "router_bias");
+            add(v, m + "gate.weight", nv ? "F32" : x3 ? "F16" : "BF16", {c.n_routed_experts, H}, k + "router");
+            add(v, m + "gate.e_score_correction_bias", x3 ? "F16" : "F32", {c.n_routed_experts}, k + "router_bias");
             add_linear(v, c, Role::Expert, m + "shared_experts.up_proj", k + "shared.up", H, c.shared_intermediate_size);
             add_linear(v, c, Role::Expert, m + "shared_experts.down_proj", k + "shared.down", c.shared_intermediate_size, H);
             if (c.quant == NemotronHQuant::GptqSym4G64) {
@@ -290,7 +308,7 @@ inline NemotronHLayoutReport validate_nemotron_h_tensors(const NemotronHConfig& 
     };
     auto item = [](const std::string& dt) -> uint64_t {
         if (dt == "F32" || dt == "I32") return 4;
-        if (dt == "BF16" || dt == "U16") return 2;
+        if (dt == "BF16" || dt == "U16" || dt == "F16" || dt == "I16") return 2;
         if (dt == "I8" || dt == "U8" || dt == "F8_E4M3") return 1;
         throw std::runtime_error("NemotronH checkpoint: unexpected dtype " + dt + " (fail-closed)");
     };

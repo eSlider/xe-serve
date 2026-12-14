@@ -20,13 +20,18 @@ the upstream project does not support. Work in progress.
   `ZE_DEVICE_PROPERTY_FLAG_INTEGRATED`, and `main` refuses a device with an
   empty arch tag unless `--force-spirv` is passed. An Alder Lake iGPU sitting at
   index 0 can no longer be selected by a default `--device 0`.
-- **27 of 27 kernel modules now build *and load* for `acm_g10`** (the two Xe2
-  targets are unchanged). Loading is verified per module with a bare Level Zero
-  probe (`zeModuleCreate` + `zeModuleGetKernelNames`): 27/27 `ZE_RESULT_SUCCESS`.
-  Spills remain in some big-tile kernels (`hf_decode_fused_m2..m8` up to 12 KiB,
-  `qwen4_moe_w3a8_*` ~12 KiB, `qwen4_ops` 11/144, `qwen4_moe_kernels` 12/86);
-  they cost throughput, not loading. The engine's zero-spill gate rejects them
-  unless `XE_ALLOW_KERNEL_SPILLS=1` is set (diagnostics switch).
+- **30 of 30 kernel modules build for `acm_g10`** (the two Xe2 targets are
+  unchanged and still pass their strict 0-spill/count gates). `0 [SKIP]`; the
+  build emits 90 `.bin` (30 modules x 3 targets) and 120 `.spv` files. All 30
+  `acm_g10` modules stay under the 64 KiB per-workgroup SLM limit (verified in
+  `.ze_info`), and the Qwen4 XeBit3 server loads its 14 native `acm_g10`
+  modules without SPIR-V fallback. The earlier 27-module pack passed a bare
+  Level Zero load probe (`zeModuleCreate` + `zeModuleGetKernelNames`): 27/27
+  `ZE_RESULT_SUCCESS`. Spills remain in FMA-shimmed / 2-D-shimmed kernels
+  (representative: `qwen4_ops` 18/150 worst 18 KiB, `qwen4_moe_kernels` 17/87
+  worst 24 KiB, `qwen4_exl3` 97/112 worst 21 KiB); they cost throughput, not
+  loading. The engine's zero-spill gate rejects them unless
+  `XE_ALLOW_KERNEL_SPILLS=1` is set (diagnostics switch).
 - The server boots on an A770M and serves the HTTP API:
   ```
   $ curl -s http://127.0.0.1:8000/v1/models
@@ -35,11 +40,28 @@ the upstream project does not support. Work in progress.
 
 ## What does NOT work yet
 
-**DPAS on DG2 is unusable with the current IGC** (bring-up bug 3 below): float
-DPAS is compiled away and the int8 `k32` DPAS computes half of each lane's
-accumulator in a 16-wide kernel. Every XMX kernel in the tree is 16-wide, so
-prefill and decode both return numerically wrong (though finite) values.
-`tests/dg2_dpas_m1_oracle.sh` reproduces and measures it on the device.
+Raw Xe2 SG16 DPAS on DG2 is still unusable with the current IGC (bring-up bug 3
+below): float DPAS is compiled away and the int8 `k32` builtin computes half of
+each lane's accumulator in a 16-wide kernel. The tree works around this with
+the FMA shim (`kernels/dg2_dpas.h`) for SG16 kernels and the T1 native SG8
+XeBit3 kernels (`kernels/xebit3_kernels.cl`). Unported paths stay fail-closed:
+
+- **EXL3** (`qwen4_exl3`, `qwen4_exl3_decode128`, `exl3_dense_prefill_l2`)
+  compiles for `acm_g10` through the shims, but the FMA path spills heavily
+  (`qwen4_exl3` 97/112, `qwen4_exl3_decode128` 28/38) and six
+  `exl3_mul1_moe_pre_i8u8_t512_*` kernels request 66560 B SLM (> 64 KiB) so
+  they are excluded for DG2. `Qwen4Engine::load_exl3_kernels` keeps its
+  `assert_zero_spill` check and fails closed for an EXL3 checkpoint.
+- **Gemma-4 D=512 XMX attention** exceeds the 64 KiB SLM limit and is excluded
+  from `xe2_ops` for DG2: `gemma4_attn_prefill_xmx_d512` (96 KiB),
+  `gemma4_attn_decode_xmx_d512` (80 KiB), and the new
+  `gemma4_attn_prefill_xmx_su_bf16_d512` / `_int8_d512` (both 96 KiB).
+- Direct flat-LSC kernels in `hf_int4_kernels`, `qwen4_i8_tiers`,
+  `qwen4_moe_kernels`, `qwen4_kv_manifold` and `xebit3_kernels` remain excluded
+  as before; the host uses `try_get_kernel` / fallbacks for them.
+- The long-prompt `DEVICE_LOST` is not fixed by the shim (unchanged).
+
+`tests/dg2_dpas_m1_oracle.sh` remains the raw-DPAS reproducer on the device.
 
 ## Bring-up bug 1 (fixed): SLM > 64 KiB rejects whole modules
 
@@ -416,10 +438,11 @@ Docker). Every case compares the GPU output with a CPU GEMM model in the SG16
 layout above; both exact-integer and random-bit passes are PASS for bf16/fp16
 M=1/4/8 and int8 M=8 (0/16, 0/64, 0/128, 0/128 slots wrong).
 
-All 27 kernel modules build for `bmg_g21`, `bmg_g31` and `acm_g10` (6m50s in
-the ocloc container, 0 `[SKIP]`; Xe2 0-spill gates still pass, DG2 spill gate
-relaxed). On the A770M with the shim enabled, default flags (no
-`XE_QWEN4_XMX_DENSE=0`, no `XE_NO_MOE_DEC_FAST`), prompt "Say hello in one
+All 27 kernel modules of the pre-v0.15.0 tree built for `bmg_g21`, `bmg_g31`
+and `acm_g10` (6m50s in the ocloc container, 0 `[SKIP]`; Xe2 0-spill gates
+still pass, DG2 spill gate relaxed). The current 30-module status is in the
+upstream sync section below. On the A770M with the shim enabled, default flags
+(no `XE_QWEN4_XMX_DENSE=0`, no `XE_NO_MOE_DEC_FAST`), prompt "Say hello in one
 short sentence.", `max_tokens=32`, `--kv-quant int8 --max-seq 8192
 --moe-cache-slots auto --moe-host-gb 14`:
 
@@ -437,3 +460,55 @@ The numeric result is coherent, but the long-prompt `DEVICE_LOST` is NOT fixed
 by this shim: a 2556-character prompt still fails in 15 s with
 `Level Zero error 0x70000001 in sync` and poisons the context (`0x70000003` in
 `memset_zero` on the next short request).
+
+## Upstream v0.15.0 sync (issue #65)
+
+`upstream/main` (`47007b7`, v0.15.0) is merged into `dg2`, preserving the DG2
+target/refusals, T1 SG8 XeBit3 dense kernels, existing oracles, and the FMA
+shim for non-ported kernels. The fork now builds 30 modules (new upstream
+modules: `qwen4_exl3`, `qwen4_exl3_decode128`, `exl3_dense_prefill_l2`).
+
+Changes needed for the new sources:
+
+- `kernels/dg2_dpas.h` also covers the new M=2 16-bit overload
+  (`short2`/`float2`) and the int8 x uint8 k32 overload
+  (`intel_sub_group_i8_u8_matrix_mad_k32`).
+- `kernels/dg2_block_io.h` adds the flat `u16_m8k16v2`, `u16_m16k16v2` and
+  `u32_m4k16v1` shims. The `u16_m{R}k16v2` layout matches the Xe2 builtin's
+  block-major mapping (`out[r]` = row `y+r`, column `x+lane`; `out[R+r]` = row
+  `y+r`, column `x+16+lane`, width/pitch as max byte offsets), as used by the
+  new W8G32 HC and `qwen4_gdn_conv_wy_prep_c64` kernels.
+- New modules/sources include both DG2 headers with declarations guarded by
+  `#if !defined(XE_TARGET_DG2)` around full kernel declarations (including the
+  `intel_reqd_sub_group_size` attribute): `qwen4_exl3.cl`,
+  `exl3_dense_prefill_l2.cl`, `qwen4_loop.cl`, `inkling2_dspark.cl`.
+- Four new 96 KiB-SLM Gemma-4 D=512 kernels (see above) and six 66560 B-SLM
+  EXL3 t512 kernels are excluded from `acm_g10`; Xe2 builds are unchanged.
+
+Build (`KERNEL_DEVS=bmg_g21,bmg_g31,acm_g10 KERNEL_GATE_FREE_DEVS=acm_g10
+ALLOW_MISSING_KERNELS=1 bash kernels/build_all.sh`): **30/30 modules, 0
+`[SKIP]`**, all 60 `bmg_g21`/`bmg_g31` strict passes green with 0 spills. On
+`acm_g10`, expected relaxed-gate warnings: `xe2_ops` 63/67, `hf_int4_kernels`
+74/75, `qwen4_kv_manifold` 26/27, `qwen4_moe_kernels` 87/89,
+`qwen4_i8_tiers` 42/48, `qwen4_exl3` 112/118 (kernel counts reduced only by
+the documented guards). All 30 `acm_g10` modules have max SLM <= 65536 B.
+Disassembly of `xebit3_kernels_acm_g10.bin` still shows native `dpas.8x8 (8|M0)`
+in all 10 dense SG8 kernels (counts 5/9/17/33/33/33/33 per bucket, 0 in SIMT
+decode). The four DG2 oracles pass: block IO 32/32, XeHP SG8 5/5, FMA shim
+14/14, XeBit3 dense 22/22.
+
+Qwen4 XeBit3 on the A770M (same flags, fresh hot profile, prompt "Say hello in
+one short sentence.", `max_tokens=32`): main enables the new `hc=int8_g32` path
+(`Qwen4: hc=8g32`), still coherent:
+
+| run | prompt_ms | prefill tok/s | decode tok/s (23 tok) | output |
+|---|---|---|---|---|
+| 1 (cold) | 1397.7 | 20.75 | 13.87 | "Hello! It's great to meet you." |
+| 2 (warm) | 682.9 | 42.47 | 15.66 | same |
+| 3 (warm) | 684.9 | 42.35 | 15.64 | same |
+
+Warm profile: `[PROFILE M=29 b=0] tot=682.65ms | PLE=9.93 HC=169.91 GDN=70.77
+QSA=23.86 MoE=405.81 LMH=2.37` (run 3: `684.60ms | PLE=9.97 HC=169.88
+GDN=70.72 QSA=23.80 MoE=407.85 LMH=2.39`). Warm prefill is faster than the T1
+baseline (39.4 tok/s) and decode matches (~15.6 tok/s); the gain is from main's
+W8G32 HC path plus serving optimizations.

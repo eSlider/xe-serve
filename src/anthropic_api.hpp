@@ -509,7 +509,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
                     fn.obj["name"] = jv_str(name);
                     if (!input || input->type == JsonVal::Null) fn.obj["arguments"] = jv_str("{}");
                     else if (input->type == JsonVal::String) fn.obj["arguments"] = *input;
-                    else fn.obj["arguments"] = jv_str(json_stringify(*input));
+                    else fn.obj["arguments"] = jv_str(json_stringify_ordered(*input));
                     JsonVal c = jv_obj();
                     c.obj["id"] = jv_str(id);
                     c.obj["type"] = jv_str("function");
@@ -615,8 +615,8 @@ public:
         const std::string tid = to_tool_use_id(tc.id);
         const std::string raw_args = tc.arguments_json.empty() ? "{}" : tc.arguments_json;
         JsonVal input;
-        if (!JsonParser::try_parse_strict(raw_args, input) || input.type != JsonVal::Object) input = jv_obj();
-        const std::string clean_args = json_stringify(input);
+        if (!JsonParser::try_parse_strict(raw_args, input, false, JsonParser::Order::All) || input.type != JsonVal::Object) input = jv_obj();
+        const std::string clean_args = json_stringify_ordered(input);
         out += proto::sse_event("content_block_start",
             "{\"type\":\"content_block_start\",\"index\":" + std::to_string(index_) +
             ",\"content_block\":{\"type\":\"tool_use\",\"id\":" + json_escape(tid) + ",\"name\":" + json_escape(tc.name) +

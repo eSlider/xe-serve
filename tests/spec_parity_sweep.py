@@ -147,7 +147,7 @@ def serve(args, cell, max_seq, log_path):
                 proc.wait()
 
 
-def stream(args, prompt, think, json_mode, barrier=None):
+def stream(args, prompt, think, json_mode, barrier=None, first_piece=None):
     body = {'model': 'qwen4', 'messages': [{'role': 'user', 'content': prompt}], 'temperature': 0,
             'max_tokens': args.max_tokens, 'stream': True, 'stream_options': {'include_usage': True},
             'chat_template_kwargs': {'enable_thinking': think}}
@@ -169,6 +169,8 @@ def stream(args, prompt, think, json_mode, barrier=None):
                 piece = (delta.get('reasoning_content') or '') + (delta.get('content') or '')
                 if piece:
                     pieces.append(piece)
+                    if first_piece is not None and len(pieces) == 1:
+                        first_piece.set()
     return {'pieces': pieces, 'timings': timings, 'wall_s': time.monotonic() - t0}
 
 

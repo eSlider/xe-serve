@@ -242,6 +242,9 @@ private:
     // Charge map links and string allocation conservatively, including short strings.
     static size_t allocations(const JsonVal& item) {
         size_t bytes = item.str.capacity() + 1 + vector_bytes(item.arr);
+        // The recorded key order (tool-call arguments parsed with JsonParser::Order::Arguments) is heap too.
+        bytes += item.key_order.capacity() * sizeof(std::string);
+        for (const auto& key : item.key_order) bytes += key.capacity() + 1;
         for (const auto& [key, child] : item.obj) {
             bytes += sizeof(std::pair<const std::string, JsonVal>)
                 + 4 * sizeof(void*) + key.capacity() + 1 + allocations(child);

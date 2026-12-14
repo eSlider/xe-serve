@@ -4,8 +4,8 @@ type: software
 title: "xe-serve: standalone Level-Zero inference engine with 0-spill Xe2 kernels for Intel Arc GPUs"
 abstract: >-
   xe-serve is a standalone C++20 inference engine written on Intel Level-Zero
-  with custom 0-spill Xe2 (Battlemage) OpenCL kernels for Intel Arc B570, B580
-  and Arc Pro B50, B60, B65 and B70 GPUs.
+  with custom 0-spill Xe2 (Battlemage) OpenCL kernels and native EXL3/XeBit
+  support for Intel Arc B570, B580 and Arc Pro B50, B60, B65, B65 Super, and B70 GPUs.
 authors:
   - alias: "SergiioB"
     website: "https://github.com/SergiioB"
@@ -16,6 +16,8 @@ license: Apache-2.0
 keywords:
   - inference
   - Intel Arc
+  - Arc Pro B65 Super
+  - EXL3
   - Level Zero
   - Xe2
   - Battlemage

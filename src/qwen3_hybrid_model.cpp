@@ -5,6 +5,7 @@
 #include "host_util.hpp"
 #include "loader_common.hpp"
 #include "vram_reserve.hpp"
+#include "qwen3_exl3.hpp"
 #include "qwen4_model.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
@@ -13,11 +14,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iomanip>
+#include <numeric>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -360,6 +365,80 @@ std::vector<uint16_t> read_tv_bf16_2d(const SafetensorsStore& st, const std::str
     return out;
 }
 
+// FP16 vector of `n` elements from an F16 / BF16 / F32 tensor (EXL3 stores suh/svh as FP16).
+std::vector<uint16_t> read_exl3_f16(const SafetensorsStore& st, const std::string& key, size_t n) {
+    const auto& tv = st.get(key);
+    size_t elems = 1;
+    for (int64_t d : tv.shape) elems *= (size_t)d;
+    if (elems != n) throw std::runtime_error("Fail-closed EXL3 scale shape mismatch for " + key);
+    std::vector<uint16_t> out(n);
+    if (tv.dtype == "F16") {
+        std::memcpy(out.data(), tv.data, n * 2);
+    } else if (tv.dtype == "BF16") {
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data);
+        for (size_t i = 0; i < n; ++i) out[i] = exl3_f32_to_f16(bf16_to_f32_host(src[i]));
+    } else if (tv.dtype == "F32") {
+        const float* src = reinterpret_cast<const float*>(tv.data);
+        for (size_t i = 0; i < n; ++i) out[i] = exl3_f32_to_f16(src[i]);
+    } else {
+        throw std::runtime_error("Fail-closed EXL3 scale dtype for " + key + ": " + tv.dtype);
+    }
+    return out;
+}
+
+// Uploads one packed part. The host vectors outlive the copies: l0.sync() runs before they go out of scope.
+Q4Exl3Part upload_q3_exl3_part(L0Runtime& l0, const Q3Exl3HostPart& hp) {
+    Q4Exl3Part part;
+    part.bits2 = hp.bits2;
+    part.K = hp.K;
+    part.N = hp.N;
+    part.col_offset = hp.col_offset;
+    part.suh = l0.alloc_device(hp.suh.size() * sizeof(uint16_t), 64);
+    part.svh = l0.alloc_device(hp.svh.size() * sizeof(uint16_t), 64);
+    part.w_pack = l0.alloc_device(hp.w_pack.size() * sizeof(uint32_t), 64);
+    l0.h2d(part.suh, hp.suh.data(), hp.suh.size() * sizeof(uint16_t));
+    l0.h2d(part.svh, hp.svh.data(), hp.svh.size() * sizeof(uint16_t));
+    l0.h2d(part.w_pack, hp.w_pack.data(), hp.w_pack.size() * sizeof(uint32_t));
+    l0.sync();
+    return part;
+}
+
+// Packs and uploads every part of a fused EXL3 projection; each part owns its column range of the fused output.
+Q3PackedLinear load_q3_exl3_linear(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                   const Q3Exl3LinearPlan& plan, int num_threads) {
+    Q3PackedLinear lin;
+    lin.K = plan.K;
+    lin.N = plan.N;
+    lin.had_block = 0; // no XeBit Hadamard pre-rotation: the EXL3 input kernel applies suh and the H128 itself
+    lin.bits = 0;
+    const std::vector<int> offs = q3_exl3_col_offsets(plan);
+    for (size_t i = 0; i < plan.parts.size(); ++i) {
+        const Q3Exl3PartSpec& sp = plan.parts[i];
+        const auto& tv = st.get(sp.base + ".trellis");
+        Q3Exl3TrellisView tr;
+        tr.data = reinterpret_cast<const uint16_t*>(tv.data);
+        tr.shape = tv.shape;
+        tr.dtype_i16 = (tv.dtype == "I16");
+        Q3Exl3HostPart hp = q3_exl3_pack_part(ecfg, sp, tr, read_exl3_f16(st, sp.base + ".suh", (size_t)sp.K),
+                                              read_exl3_f16(st, sp.base + ".svh", (size_t)sp.N), offs[i], num_threads);
+        lin.exl3_parts.push_back(upload_q3_exl3_part(l0, hp));
+    }
+    return lin;
+}
+
+// FP32 partial RoPE inv_freq[rotary_dim / 2], matching vLLM rotary_embedding/base.py.
+void* upload_rope_inv_freq(L0Runtime& l0, int rotary_dim, double rope_theta) {
+    const int half_rot = rotary_dim / 2;
+    std::vector<float> inv_f(half_rot);
+    for (int i = 0; i < half_rot; ++i) {
+        inv_f[i] = 1.0f / std::pow((float)rope_theta, (float)(2 * i) / (float)rotary_dim);
+    }
+    void* dev = l0.alloc_device((size_t)half_rot * sizeof(float), 64);
+    l0.h2d(dev, inv_f.data(), (size_t)half_rot * sizeof(float));
+    l0.sync();
+    return dev;
+}
+
 } // namespace
 
 Q3PackedLinear upload_q3_i8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K) {
@@ -380,6 +459,10 @@ Qwen3HybridEngine::Qwen3HybridEngine(L0Runtime& l0, const std::string& kernel_di
                                      const std::string& mtp_weights_path)
     : l0_(l0), max_seq_(max_seq), kv_quant_(kv_quant), shard_(shard), model_dir_(model_dir), mtp_weights_path_(mtp_weights_path) {
     auto t0 = std::chrono::steady_clock::now();
+    is_exl3_ = Exl3Config::is_exl3_dir(model_dir);
+    if (is_exl3_ && shard_.size != 1) {
+        throw std::runtime_error("Fail-closed: native EXL3 on Qwen3 hybrid does not support --tp yet");
+    }
     load_kernels(kernel_dir);
     load_config_and_weights(model_dir, kernel_dir);
     alloc_scratch_and_kv(prefill_chunk, auto_vram_bytes);
@@ -429,7 +512,7 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     const bool want_i8_head =
         ((i8_head && std::string(i8_head) == "1") || (i8_lmh && i8_lmh[0] != '\0' && std::strcmp(i8_lmh, "0") != 0)) &&
         !(bf16_lmh && bf16_lmh[0] != '\0' && std::strcmp(bf16_lmh, "0") != 0);
-    if (want_i8_head) {
+    if (want_i8_head && !is_exl3_) {
         auto mod = l0_.load_module(kernel_dir, "qwen4_i8_tiers_decode128",
                                    "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
         k_lm_head_i8_ = l0_.get_kernel(mod, "qwen4_i8_lm_head_row_w8a16");
@@ -538,6 +621,55 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
         k_df_i8_m8_ks16_    = l0_.get_kernel(mod_q4df_128_, "q4df_i8_dpas_m8_ks16");
         k_i8_prefill_       = l0_.get_kernel(mod_i8_tiers_, "qwen4_i8_row_w8a8_prefill");
     }
+    if (is_exl3_) load_exl3_kernels(kernel_dir);
+}
+
+// The dense EXL3 kernels are the Qwen4 ones (kernels/qwen4_exl3.cl): no Qwen3-specific kernel module exists. Every kernel
+// is checked for zero register spill on top of the L0Runtime creation-time gate, so a JIT spill on an unseen SKU fails closed.
+void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
+    mod_exl3_     = l0_.load_module(kernel_dir, "qwen4_exl3", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
+    mod_exl3_128_ = l0_.load_module(kernel_dir, "qwen4_exl3_decode128", "-cl-std=CL3.0 -cl-mad-enable");
+    auto zero_spill = [](ze_kernel_handle_t k, const std::string& name) -> ze_kernel_handle_t {
+        ze_kernel_properties_t zp{};
+        zp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+        ze_check(zeKernelGetProperties(k, &zp), name.c_str());
+        if (zp.spillMemSize != 0) {
+            throw std::runtime_error("Fail-closed: EXL3 kernel " + name + " violated the 0-spill gate (spillMemSize=" +
+                                     std::to_string(zp.spillMemSize) + ")");
+        }
+        return k;
+    };
+    k_exl3_in_f16_ = zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_bf16"), "exl3_input_had128_bf16");
+    static constexpr const char* kBitNames[9] = {"b4", "b5", "b6", "b7", "b8", "b10", "b12", "b14", "b16"};
+    for (size_t i = 0; i < 9; ++i) {
+        const std::string dec = std::string("exl3_mul1_dense_dec_") + kBitNames[i];
+        const std::string pre = std::string("exl3_mul1_dense_pre_f16_") + kBitNames[i];
+        k_exl3_dense_dec_[i]     = zero_spill(l0_.get_kernel(mod_exl3_128_, dec), dec);
+        k_exl3_dense_pre_f16_[i] = zero_spill(l0_.get_kernel(mod_exl3_, pre), pre);
+    }
+    for (int bits2 : kExl3LmHeadBits2) {
+        const size_t i = (size_t)exl3_bits2_index(bits2);
+        const std::string nm = std::string("exl3_mul1_lmhead_dec_") + kBitNames[i];
+        k_exl3_lmhead_dec_[i] = zero_spill(l0_.get_kernel(mod_exl3_128_, nm), nm);
+    }
+    // INT8 prefill kernels: only looked up when the policy can reach them (an explicit int8 policy, or auto when the
+    // quality gate made INT8 the auto choice for <= 5 bpw projections).
+    const Exl3PrefillDtype policy = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+    exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
+    exl3_dp_int8_ = policy == Exl3PrefillDtype::Int8 || (policy == Exl3PrefillDtype::Auto && kExl3DpAutoInt8);
+    if (policy == Exl3PrefillDtype::Int8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
+        k_exl3_in_i8_ = zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_actq_g128"), "exl3_input_had128_actq_g128");
+    }
+    if (policy == Exl3PrefillDtype::Int8) {
+        for (size_t i = 0; i < (size_t)kExl3NumI8Bitrates; ++i) {
+            const std::string nm = std::string("exl3_mul1_dense_pre_i8_") + kBitNames[i];
+            k_exl3_dense_pre_i8_[i] = zero_spill(l0_.get_kernel(mod_exl3_, nm), nm);
+        }
+    }
+    // L2-strip dequant-once engine (kernels/exl3_dense_prefill_l2.cl): prefill chunks of >= exl3_dp_min_rows(path) rows.
+    if (exl3_dp_enabled_) {
+        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
+    }
 }
 
 void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
@@ -635,6 +767,11 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
     if (shard_.size > 1 && vocab_.count > 128 * 2048)
         throw std::runtime_error("Qwen3 TP: local vocab exceeds the top-64 scratch capacity");
     c_qkv_ = local_.c_qkv();
+
+    if (is_exl3_) {
+        load_exl3_weights(model_dir);
+        return;
+    }
 
     // Fail-closed quantization_config validation (DNR-014 + ADR-006 + ADR-007 XeBit3/XeBit3.6m)
     const Q3QuantHeader qh = q3_validate_quant_config(root);
@@ -760,17 +897,7 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
     }
     final_norm_ = upload_bf16(l0_, st, pfx + ".norm.weight", H);
 
-    // Precompute FP32 partial RoPE inv_freq[32] matching vLLM rotary_embedding/base.py
-    {
-        int half_rot = cfg_.rotary_dim / 2; // 32
-        std::vector<float> inv_f(half_rot);
-        for (int i = 0; i < half_rot; ++i) {
-            inv_f[i] = 1.0f / std::pow((float)cfg_.rope_theta, (float)(2 * i) / (float)cfg_.rotary_dim);
-        }
-        d_inv_freq_ = l0_.alloc_device((size_t)half_rot * sizeof(float), 64);
-        l0_.h2d(d_inv_freq_, inv_f.data(), (size_t)half_rot * sizeof(float));
-        l0_.sync();
-    }
+    d_inv_freq_ = upload_rope_inv_freq(l0_, cfg_.rotary_dim, cfg_.rope_theta);
 
     const int hv_d = global_.hv_d();
     const int qkv_gate_n = global_.qkv_gate_n();
@@ -999,6 +1126,152 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
     st.close_all();
 }
 
+// Native EXL3 (mul1) checkpoint: every quantized HF linear becomes one packed part of its fused projection (see
+// qwen3_exl3.hpp). The embedding, norms, GDN conv/A_log/dt_bias and the tiny in_proj_a/in_proj_b stay plain.
+void Qwen3HybridEngine::load_exl3_weights(const std::string& model_dir) {
+    const Exl3Config ecfg = Exl3Config::load_dir(model_dir);
+    exl3_prefill_dtype_ = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+    (void)exl3_parse_dense_i8_env(std::getenv("XE_EXL3_DENSE_I8")); // validated; the spine stays native EXL3 here
+    {
+        const char* nm = std::getenv("XE_NO_MTP");
+        const bool no_mtp = (nm != nullptr && nm[0] != '\0' && std::strcmp(nm, "0") != 0);
+        if (!no_mtp && !mtp_weights_path_.empty()) {
+            throw std::runtime_error("Fail-closed: native MTP is not wired for Qwen3 hybrid EXL3 checkpoints yet "
+                                     "(drop --mtp-k / --mtp-weights, or use --dflash)");
+        }
+    }
+    std::ostringstream tier;
+    tier << "EXL3-" << std::fixed << std::setprecision(2) << ecfg.bits << "bpw";
+    xebit_tier_ = tier.str();
+
+    SafetensorsStore st;
+    st.open_dir(model_dir);
+    const std::string pfx = st.has("model.language_model.embed_tokens.weight") ? "model.language_model" : "model";
+    const int H = cfg_.hidden_size;
+    const size_t V = (size_t)cfg_.vocab_size;
+
+    // Presence + geometry gate over the whole checkpoint before any upload.
+    std::vector<Q3Exl3LayerPlan> plans;
+    plans.reserve(cfg_.num_layers);
+    size_t est_w = V * (size_t)H * 2;
+    std::array<int, 17> bits_hist{};
+    auto account = [&](const Q3Exl3LinearPlan& p) {
+        for (const auto& part : p.parts) {
+            const Exl3TensorMeta& m = ecfg.require_exl3_mul1(part.base);
+            q3_exl3_check_part_geometry(part, m.bits2);
+            if (!st.has(part.base + ".trellis") || !st.has(part.base + ".suh") || !st.has(part.base + ".svh")) {
+                throw std::runtime_error("Fail-closed: EXL3 tensors missing for " + part.base);
+            }
+            est_w += q3_exl3_part_device_bytes(part.K, part.N, m.bits2);
+            ++bits_hist[(size_t)m.bits2];
+        }
+    };
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        plans.push_back(q3_exl3_layer_plan(pfx + ".layers." + std::to_string(l), cfg_.is_linear[l], global_));
+        const Q3Exl3LayerPlan& lp = plans.back();
+        for (const Q3Exl3LinearPlan* p : {&lp.in_proj_qkvz, &lp.out_proj, &lp.qkv_gate, &lp.o_proj, &lp.gate_up, &lp.down}) {
+            account(*p);
+        }
+    }
+    const bool head_exl3 = ecfg.find_matrix("lm_head") != nullptr;
+    Q3Exl3LinearPlan head_plan;
+    if (head_exl3) {
+        head_plan = q3_exl3_make_plan({{"lm_head", H, cfg_.vocab_size}});
+        account(head_plan);
+        if (vocab_.begin != 0 || vocab_.count != cfg_.vocab_size) {
+            throw std::runtime_error("Fail-closed: native EXL3 lm_head does not support a vocab shard");
+        }
+    }
+    l0_.check_vram_budget(est_w + (384ULL << 20), "Qwen3Hybrid-EXL3 (weights)");
+
+    const int threads = [] {
+        const char* e = std::getenv("XE_EXL3_THREADS");
+        return (e && e[0] != '\0') ? std::max(1, std::atoi(e)) : 0;
+    }();
+    SafetensorsStore::H2DStream weight_stream(l0_);
+    const std::string emb_key = pfx + ".embed_tokens.weight";
+    check_tensor(st.get(emb_key), emb_key, "BF16", {cfg_.vocab_size, cfg_.hidden_size});
+    embed_tokens_ = upload_bf16(l0_, st, emb_key, V * (size_t)H, &weight_stream);
+    if (head_exl3) {
+        lm_head_exl3_ = load_q3_exl3_linear(l0_, st, ecfg, head_plan, threads);
+        if (k_exl3_lmhead_dec_[(size_t)exl3_bits2_index(lm_head_exl3_.exl3_parts[0].bits2)] == nullptr) {
+            throw std::runtime_error("Fail-closed: EXL3 lm_head bits2=" + std::to_string(lm_head_exl3_.exl3_parts[0].bits2) +
+                                     " has no native FP32 lm_head kernel (supported: 4.0, 5.0, 6.0, 8.0 bpw)");
+        }
+    } else if (cfg_.tie_word_embeddings) {
+        lm_head_ = embed_tokens_;
+    } else {
+        const std::string head_key = "lm_head.weight";
+        check_tensor(st.get(head_key), head_key, "BF16", {cfg_.vocab_size, cfg_.hidden_size});
+        lm_head_ = upload_bf16(l0_, st, head_key, V * (size_t)H, &weight_stream);
+    }
+    final_norm_ = upload_bf16(l0_, st, pfx + ".norm.weight", (size_t)H);
+    d_inv_freq_ = upload_rope_inv_freq(l0_, cfg_.rotary_dim, cfg_.rope_theta);
+
+    const int g_c_qkv = global_.c_qkv();
+    const std::vector<Q3Range> conv_rows = {{0, g_c_qkv}};
+    const Q3Range all_heads{0, cfg_.gdn_num_v_heads};
+    layers_.resize(cfg_.num_layers);
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        auto& lw = layers_[l];
+        const Q3Exl3LayerPlan& lp = plans[(size_t)l];
+        const std::string lpfx = pfx + ".layers." + std::to_string(l);
+        lw.is_linear = cfg_.is_linear[l];
+        lw.input_layernorm          = upload_bf16(l0_, st, lpfx + ".input_layernorm.weight", (size_t)H);
+        lw.post_attention_layernorm = upload_bf16(l0_, st, lpfx + ".post_attention_layernorm.weight", (size_t)H);
+        if (lw.is_linear) {
+            lw.in_proj_qkvz = load_q3_exl3_linear(l0_, st, ecfg, lp.in_proj_qkvz, threads);
+            lw.gdn_out_proj = load_q3_exl3_linear(l0_, st, ecfg, lp.out_proj, threads);
+            {
+                // a | b gates: FP16 [Hv, H] each, kept as one INT8 VNNI linear [2*Hv, H] (the INT8 MTP/head projection).
+                auto a_rows = read_tv_bf16_2d(st, lp.in_proj_a + ".weight", cfg_.gdn_num_v_heads, H);
+                auto b_rows = read_tv_bf16_2d(st, lp.in_proj_b + ".weight", cfg_.gdn_num_v_heads, H);
+                a_rows.insert(a_rows.end(), b_rows.begin(), b_rows.end());
+                lw.in_proj_ab = upload_q3_i8_vnni(l0_, a_rows.data(), 2 * cfg_.gdn_num_v_heads, H);
+                lw.ab_fused = false;
+            }
+            const auto& tc = st.get(lpfx + ".linear_attn.conv1d.weight");
+            if (tc.shape.size() != 3 || tc.shape[0] != g_c_qkv || tc.shape[1] != 1 || tc.shape[2] != 4)
+                throw std::runtime_error("Unexpected conv1d.weight shape on " + lpfx);
+            const auto& ta = st.get(lpfx + ".linear_attn.A_log");
+            const auto& td = st.get(lpfx + ".linear_attn.dt_bias");
+            if (ta.shape.size() != 1 || ta.shape[0] != cfg_.gdn_num_v_heads || td.shape.size() != 1 ||
+                td.shape[0] != cfg_.gdn_num_v_heads)
+                throw std::runtime_error("Unexpected A_log / dt_bias shape on " + lpfx);
+            lw.conv1d_w   = upload_bf16_rows(l0_, st, lpfx + ".linear_attn.conv1d.weight", (size_t)g_c_qkv, 4, conv_rows);
+            lw.A_log      = upload_f32_range(l0_, st, lpfx + ".linear_attn.A_log", (size_t)cfg_.gdn_num_v_heads, all_heads);
+            lw.dt_bias    = upload_f32_range(l0_, st, lpfx + ".linear_attn.dt_bias", (size_t)cfg_.gdn_num_v_heads, all_heads);
+            lw.gdn_norm_w = upload_as_bf16(l0_, st, lpfx + ".linear_attn.norm.weight", (size_t)cfg_.gdn_v_head_dim);
+        } else {
+            lw.q_norm = upload_bf16(l0_, st, lpfx + ".self_attn.q_norm.weight", (size_t)cfg_.head_dim);
+            lw.k_norm = upload_bf16(l0_, st, lpfx + ".self_attn.k_norm.weight", (size_t)cfg_.head_dim);
+            lw.qkv_gate_proj = load_q3_exl3_linear(l0_, st, ecfg, lp.qkv_gate, threads);
+            lw.attn_o_proj   = load_q3_exl3_linear(l0_, st, ecfg, lp.o_proj, threads);
+        }
+        lw.mlp_gate_up = load_q3_exl3_linear(l0_, st, ecfg, lp.gate_up, threads);
+        lw.mlp_down    = load_q3_exl3_linear(l0_, st, ecfg, lp.down, threads);
+    }
+    l0_.sync();
+
+    const bool has_embedded_mtp = st.has("mtp.pre_fc_norm_embedding.weight") || st.has("model.mtp.pre_fc_norm_embedding.weight");
+    const char* nm_env = std::getenv("XE_NO_MTP");
+    const bool no_mtp = (nm_env != nullptr && nm_env[0] != '\0' && std::strcmp(nm_env, "0") != 0);
+    if (has_embedded_mtp && !no_mtp) {
+        throw std::runtime_error("Fail-closed: this EXL3 checkpoint ships an MTP head, which is not wired for native EXL3 "
+                                 "yet; run without --mtp-k (the head is ignored) or use --dflash");
+    }
+    std::string hist;
+    for (int b2 : kExl3AllBits2) {
+        if (bits_hist[(size_t)b2] != 0) hist += (hist.empty() ? "" : ", ") + std::string("b") + std::to_string(b2 / 2) +
+                                                (b2 % 2 ? ".5" : "") + "x" + std::to_string(bits_hist[(size_t)b2]);
+    }
+    std::printf("[qwen3_exl3] native EXL3 mul1 (%s, codebook=%s): %zu projections [%s], lm_head=%s, est weights %.2f GiB\n",
+                xebit_tier_.c_str(), ecfg.codebook.empty() ? "mul1" : ecfg.codebook.c_str(),
+                (size_t)std::accumulate(bits_hist.begin(), bits_hist.end(), 0), hist.c_str(),
+                head_exl3 ? "EXL3" : "BF16", est_w / 1073741824.0);
+    st.close_all();
+}
+
 void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vram_bytes) {
     const Q3Dims& d = local_;
     const bool rank0_mtp = (cfg_.has_mtp && shard_.rank == 0);
@@ -1034,6 +1307,9 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         per.xi8      = std::max({per_local.xi8, per_sd.xi8, (size_t)2 * global_.H});
     }
     size_t mtp_per_row = rank0_mtp ? ((size_t)global_.H * 2 * 6) : 0; // d_mtp_in_h_ + d_mtp_norm_pair_(2) + d_mtp_concat_(2) + d_mtp_embed_tmp_
+    // EXL3: rotated FP16 activations [M, max K] and the BF16 staging of multi-part projections [M, max part N].
+    const Q3Exl3ScratchDims exl3_dims = is_exl3_ ? q3_exl3_scratch_dims(global_) : Q3Exl3ScratchDims{};
+    mtp_per_row += (size_t)(exl3_dims.max_k + exl3_dims.max_part_n) * 2;
     uint64_t vram = l0_.total_vram_bytes_;
     if (auto_vram_bytes != 0 && vram != 0) vram = std::min(vram, auto_vram_bytes);
     uint64_t free_bytes = 0;
@@ -1094,6 +1370,16 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     d_o_out_     = l0_.alloc_device(M * per.o_out, 64);
     d_mlp_act_   = l0_.alloc_device(M * per.mlp_act, 64);
     d_mlp_out_   = l0_.alloc_device(M * per.mlp_out, 64);
+    if (is_exl3_) {
+        d_exl3_a_f16_ = l0_.alloc_device(std::max<size_t>(M, (size_t)kQ3MaxVerifyRows) * exl3_dims.max_k * 2, 64);
+        d_exl3_part_out_ = l0_.alloc_device(M * (size_t)exl3_dims.max_part_n * 2, 64);
+        exl3_part_out_rows_ = M;
+        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
+            d_exl3_sx_ = l0_.alloc_device(M * (size_t)(exl3_dims.max_k / 128) * sizeof(float), 64);
+            d_exl3_xhat_ = l0_.alloc_device(M * sizeof(float), 64);
+        }
+        if (exl3_dp_enabled_) d_exl3_strip_ = l0_.alloc_device(exl3_dp_scratch_bytes(), 64);
+    }
 
     if (rank0_mtp) {
         d_mtp_in_h_      = l0_.alloc_device(M * global_.H * 2, 64);
@@ -1135,6 +1421,9 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     d_topk_idx_     = l0_.alloc_device((size_t)max_decode_batch_ * 64 * sizeof(int), 64);
 
     d_xi8_        = l0_.alloc_device(xi8_rows * per.xi8, 64);
+    if (is_exl3_ && exl3_dp_enabled_) {
+        exl3_dp_scratch_ = Exl3DpScratch{d_exl3_strip_, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
+    }
     d_sx_         = l0_.alloc_device(xi8_rows * sizeof(float), 64);
     d_ci32_dummy_ = l0_.alloc_device(64, 64);
 
@@ -1186,10 +1475,12 @@ void Qwen3HybridEngine::reset_state() {
     }
     l0_.sync();
     imm_dirty_ = false;
+    mtp_full_logits_ready_ = false;
     for (Qwen3HybridEngine* peer : peers_) peer->reset_state();
 }
 
 void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, void* out, int M, int row_off) {
+    if (lin.is_exl3()) throw std::runtime_error("Fail-closed: EXL3 projections have no pre-quantized INT8 activation path");
     static const bool disable_m256 = env_flag_on("XE_NO_M256_DPAS");
     void* xi8_ptr = static_cast<uint8_t*>(d_xi8_) + (size_t)row_off * (size_t)lin.K;
     void* sx_ptr  = static_cast<float*>(d_sx_) + (size_t)row_off;
@@ -1256,6 +1547,21 @@ void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, 
 // One projection. q3_plan_linear picks the path; a verify batch of any M up to 16 is one activation-quantize launch
 // plus one XMX launch that reads the weights once.
 void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, void* out, int M) {
+    if (lin.is_exl3()) {
+        launch_exl3_linear(lin, x, out, M);
+        return;
+    }
+    if (lin.bits == 8) { // INT8 VNNI (EXL3 in_proj_a/in_proj_b): activations quantized per row
+        if (M <= max_decode_batch_) {
+            // 8-row slices keep every row on the one decode kernel, so a verify batch equals serial decode.
+            for (int off = 0; off < M; off += 8) {
+                launch_mtp_linear(lin, row_ptr(x, off, lin.K), row_ptr(out, off, lin.N), std::min(8, M - off));
+            }
+        } else {
+            launch_mtp_linear(lin, x, out, M);
+        }
+        return;
+    }
     void* signs = lin.signs;
     const bool b3 = lin.bits == 3;
     const bool had64 = lin.had_block == 64;
@@ -1327,6 +1633,77 @@ void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, 
     l0_.launch(k_dpas, gx, gy, 1, lx, 1, 1,
                d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr,
                out, d_ci32_dummy_, plan.rows, lin.N, lin.K, dump);
+}
+
+// Native EXL3 projection. A part reads the normalized BF16 activations, rotates them (suh, H128) into FP16 and runs the
+// exact FP16 DPAS decode kernel (M <= max_decode_batch_, every row independent of M, so a verify batch equals serial
+// decode) or the 256-GRF prefill kernel. Parts of a fused projection write their own column range: straight into the
+// output at M == 1, through the staging buffer and a 2D copy otherwise (the kernels write a dense [M, part N] block).
+void Qwen3HybridEngine::launch_exl3_linear(const Q3PackedLinear& lin, void* x, void* out, int M) {
+    if (!is_exl3_ || !lin.is_exl3() || M < 1 || M > max_batch_) {
+        throw std::runtime_error("Fail-closed: launch_exl3_linear without loaded EXL3 kernels/weights or M=" +
+                                 std::to_string(M) + " out of range");
+    }
+    const bool use_dec = M <= max_decode_batch_;
+    const bool multi_part = lin.exl3_parts.size() > 1;
+    const int apply_h128 = 1;
+    for (const Q4Exl3Part& part : lin.exl3_parts) {
+        const int slot = exl3_bits2_index(part.bits2);
+        if (slot < 0) throw std::runtime_error("Fail-closed: launch_exl3_linear invalid bits2=" + std::to_string(part.bits2));
+        // Prefill chunks: decode the part once per N-strip into an L2-resident scratch and run one XMX GEMM per strip.
+        // The fused epilogue writes straight into the output row (ldc = lin.N, col_off = part.col_offset): no staging copy.
+        if (!use_dec && exl3_dp_enabled_) {
+            const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype_, kExl3DpAutoInt8, part.bits2, M, part.N, part.K);
+            if (dp != Exl3DpPath::Legacy) {
+                Exl3DpPart dpp;
+                dpp.x = x; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = out;
+                dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
+                dpp.ldc = lin.N; dpp.col_off = part.col_offset; dpp.apply_h128 = apply_h128;
+                exl3_dp_launch_part(l0_, exl3_dp_, exl3_dp_scratch_, dp, dpp);
+                continue;
+            }
+        }
+        void* dst = out;
+        const bool staged = multi_part && M > 1;
+        if (multi_part) dst = staged ? d_exl3_part_out_ : static_cast<uint16_t*>(out) + part.col_offset;
+        const bool i8_prefill = !use_dec && exl3_prefill_uses_int8(exl3_prefill_dtype_, part.bits2, /*is_routed_moe=*/false);
+        if (!i8_prefill) {
+            l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u, x, part.suh, d_exl3_a_f16_, M, part.K);
+        }
+        if (use_dec) {
+            l0_.launch(k_exl3_dense_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                       d_exl3_a_f16_, part.w_pack, part.svh, dst, M, part.N, part.K, apply_h128);
+        } else if (i8_prefill) {
+            l0_.launch(k_exl3_in_i8_, (uint32_t)M, 1u, 1u, 128u, 1u, 1u, x, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, part.K);
+            l0_.launch(k_exl3_dense_pre_i8_[(size_t)slot], (uint32_t)((part.N + 127) / 128), (uint32_t)((M + 127) / 128), 1u,
+                       128u, 1u, 1u, d_xi8_, d_exl3_sx_, d_exl3_xhat_, part.w_pack, part.svh, dst, M, part.N, part.K, apply_h128);
+        } else {
+            l0_.launch(k_exl3_dense_pre_f16_[(size_t)slot], (uint32_t)((part.N + 127) / 128), (uint32_t)((M + 127) / 128), 1u,
+                       128u, 1u, 1u, d_exl3_a_f16_, part.w_pack, part.svh, dst, M, part.N, part.K, apply_h128);
+        }
+        if (staged) {
+            l0_.d2d_2d(out, (size_t)lin.N * 2, (size_t)part.col_offset * 2, d_exl3_part_out_, (size_t)part.N * 2,
+                       (size_t)part.N * 2, (size_t)M);
+        }
+    }
+}
+
+// FP32 logits [rows, vocab] from the EXL3 lm_head, 16 rows per launch.
+void Qwen3HybridEngine::launch_exl3_lm_head_logits(void* hidden, void* logits, int rows) {
+    if (!lm_head_exl3_.is_exl3() || lm_head_exl3_.exl3_parts.size() != 1) {
+        throw std::runtime_error("Fail-closed: launch_exl3_lm_head_logits without an EXL3 lm_head");
+    }
+    const Q4Exl3Part& part = lm_head_exl3_.exl3_parts[0];
+    const int slot = exl3_bits2_index(part.bits2);
+    const int apply_h128 = 1;
+    for (int r0 = 0; r0 < rows; r0 += kQ3MaxVerifyRows) {
+        const int rm = std::min(kQ3MaxVerifyRows, rows - r0);
+        void* xr = static_cast<uint16_t*>(hidden) + (size_t)r0 * (size_t)part.K;
+        void* yr = static_cast<float*>(logits) + (size_t)r0 * (size_t)part.N;
+        l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)rm, 1u, 16u, 1u, 1u, xr, part.suh, d_exl3_a_f16_, rm, part.K);
+        l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                   d_exl3_a_f16_, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
+    }
 }
 
 // Chunked (WY) GDN prefill: conv -> q/k norm + gates -> 64-token WY chunks -> output norm and gate, one sub-range of
@@ -1796,6 +2173,10 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
 }
 
 void Qwen3HybridEngine::project_head(void* hidden, void* logits, int rows) {
+    if (lm_head_exl3_.is_exl3()) {
+        launch_exl3_lm_head_logits(hidden, logits, rows);
+        return;
+    }
     const uint32_t gx = (vocab_.count + 127) / 128;
     if (lm_scales_) {
         // qwen4_i8_lm_head_row_w8a16 holds up to 8 rows in float8 accumulators; slice M > 8 cleanly.
@@ -1949,6 +2330,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
                                       float* dump_last_logits, bool is_verify) {
     drain_deferred();
     eval_prefill_rows_ = 0;
+    mtp_full_logits_ready_ = false;
     if (M < 1 || M > max_batch_) {
         throw std::runtime_error("Qwen3HybridEngine::forward_batch M out of range [1.." + std::to_string(max_batch_) + "]");
     }
@@ -2051,6 +2433,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
 // rank may start while the host is still building another rank's work.
 void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                                          bool compute_lm_head, float* dump_last_logits, bool is_verify) {
+    mtp_full_logits_ready_ = false;
     std::vector<Qwen3HybridEngine*> ranks{this};
     ranks.insert(ranks.end(), peers_.begin(), peers_.end());
 
@@ -2139,7 +2522,7 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
 
 bool Qwen3HybridEngine::ensure_lm_head_i8() {
     if (lm_head_i8_w_ != nullptr) return true;
-    if (shard_.rank != 0 || lm_head_ == nullptr) return false;
+    if (shard_.rank != 0 || lm_head_ == nullptr || is_exl3_) return false;
     if (const char* env = std::getenv("XE_BF16_LMH")) {
         if (env[0] != '\0' && std::strcmp(env, "0") != 0) return false;
     }
@@ -2309,8 +2692,31 @@ ze_command_list_handle_t Qwen3HybridEngine::get_or_record_mtp_graph(int M, int b
     return slot;
 }
 
+void Qwen3HybridEngine::sync_mtp_sharded_head(int* out_next_token) {
+    const size_t bytes = (size_t)local_.H * sizeof(uint16_t);
+    if (!h_draft_input_)
+        h_draft_input_ = static_cast<uint16_t*>(l0_.alloc_host((size_t)max_decode_batch_ * local_.H * 2));
+    l0_.d2h(h_draft_input_, d_norm_, bytes);
+    l0_.sync();
+    enqueue_top64(d_logits_, 1);
+    for (auto* e : peers_) {
+        if (!e->d_draft_input_) {
+            e->d_draft_input_ = e->l0_.alloc_device((size_t)max_decode_batch_ * local_.H * 2);
+        }
+        e->l0_.h2d(e->d_draft_input_, h_draft_input_, bytes);
+        e->project_head(e->d_draft_input_, e->d_logits_, 1);
+        e->enqueue_top64(e->d_logits_, 1);
+    }
+    l0_.sync();
+    for (auto* e : peers_) e->l0_.sync();
+    imm_dirty_ = false;
+    for (auto* e : peers_) e->imm_dirty_ = false;
+    merge_candidates(1, merged_val_, merged_idx_, out_next_token);
+}
+
 void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
                                     int* out_next_token, bool compute_lm_head, bool compute_topk) {
+    mtp_full_logits_ready_ = false;
     if (shard_.rank != 0 || !cfg_.has_mtp) {
         throw std::runtime_error("mtp_forward requires rank 0 with loaded MTP weights");
     }
@@ -2342,7 +2748,14 @@ void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, in
         }
         l0_.execute_recorded(cl);
         commit_seq_ = 0; // execute_recorded synced rank 0 queue past any rank-0 deferred commit
-        if (out_next_token) *out_next_token = h_mtp_out_[0];
+        if (lm_head_i8_w_ != nullptr && k_lm_head_i8_vnni_ != nullptr) {
+            mtp_full_logits_ready_ = true;
+            if (out_next_token) *out_next_token = h_mtp_out_[0];
+        } else if (!peers_.empty()) {
+            sync_mtp_sharded_head(out_next_token);
+        } else if (out_next_token) {
+            *out_next_token = h_mtp_out_[0];
+        }
         return;
     }
 
@@ -2367,7 +2780,14 @@ void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, in
     l0_.d2h(h_out_tok_, d_out_tok_, sizeof(int));
     l0_.sync();
     imm_dirty_ = false;
-    if (out_next_token) *out_next_token = h_out_tok_[0];
+    if (lm_head_i8_w_ != nullptr && k_lm_head_i8_vnni_ != nullptr) {
+        mtp_full_logits_ready_ = true;
+        if (out_next_token) *out_next_token = h_out_tok_[0];
+    } else if (!peers_.empty()) {
+        sync_mtp_sharded_head(out_next_token);
+    } else if (out_next_token) {
+        *out_next_token = h_out_tok_[0];
+    }
 }
 
 void Qwen3HybridEngine::enable_aux_taps(const std::vector<int>& layer_ids) {
@@ -2421,6 +2841,13 @@ void Qwen3HybridEngine::read_logits_rows(float* dst, int start, int rows) {
 
 void Qwen3HybridEngine::read_all_logits(float* dst, int rows) {
     if (rows < 1 || rows > max_decode_batch_) throw std::runtime_error("Qwen3: invalid logits row count");
+    if (mtp_full_logits_ready_) {
+        if (rows != 1) throw std::runtime_error("Qwen3: MTP full-vocab logits buffer holds 1 row");
+        l0_.d2h(dst, d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
+        l0_.sync();
+        imm_dirty_ = false;
+        return;
+    }
     if (peers_.empty()) {
         l0_.d2h(dst, d_logits_, (size_t)rows * vocab_.count * sizeof(float));
         l0_.sync();
@@ -2481,12 +2908,15 @@ void Qwen3HybridEngine::read_topk_logits(int rows, int K, float* out_val, int* o
     if (rows < 1 || rows > max_decode_batch_ || K < 1 || K > 64) {
         throw std::runtime_error("read_topk_logits invalid rows/K");
     }
-    if (!peers_.empty()) {
+    if (!peers_.empty() && !mtp_full_logits_ready_) {
         for (int m = 0; m < rows; ++m) {
             std::copy_n(merged_val_ + m * 64, K, out_val + m * K);
             std::copy_n(merged_idx_ + m * 64, K, out_idx + m * K);
         }
         return;
+    }
+    if (mtp_full_logits_ready_ && rows != 1) {
+        throw std::runtime_error("Qwen3: MTP full-vocab top-K holds 1 row");
     }
     if (cfg_.vocab_size > 128 * 256 * 12) {
         throw std::runtime_error("GPU top-K supports vocab_size <= 393216 (got " + std::to_string(cfg_.vocab_size) + ")");
@@ -2501,6 +2931,7 @@ void Qwen3HybridEngine::read_topk_logits(int rows, int K, float* out_val, int* o
     l0_.d2h(out_val, d_topk_val_, (size_t)rows * K * sizeof(float));
     l0_.d2h(out_idx, d_topk_idx_, (size_t)rows * K * sizeof(int));
     l0_.sync();
+    imm_dirty_ = false;
 }
 
 Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, bool force_spirv,
