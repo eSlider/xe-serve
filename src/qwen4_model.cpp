@@ -7009,12 +7009,13 @@ void Qwen4Engine::launch_moe_w3a8_fused_gu(
     int I_exp, uint32_t max_tiles,
     void* xi8, void* sx, const Q4MoE& eg, void* ed_signs,
     void* tiles, void* ntiles, void* out_xi8, void* out_sx, int P) {
+    const uint32_t lx = (l0_.arch_tag_ == "acm_g10") ? 256u : 512u;
     if (I_exp == 640) {
-        l0_.launch(k_moe_w3a8_gu_silu_i640_, max_tiles * 2u, 1u, 1u, 320u, 1u, 1u,
+        l0_.launch(k_moe_w3a8_gu_silu_i640_, max_tiles * 2u, 1u, 1u, (l0_.arch_tag_ == "acm_g10") ? 256u : 320u, 1u, 1u,
                    xi8, sx, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                    ed_signs, tiles, ntiles, out_xi8, out_sx, P, eg.K, eg.E);
     } else if (I_exp == 512) {
-        l0_.launch(k_moe_w3a8_gu_silu_i512_, max_tiles * 2u, 1u, 1u, 512u, 1u, 1u,
+        l0_.launch(k_moe_w3a8_gu_silu_i512_, max_tiles * 2u, 1u, 1u, lx, 1u, 1u,
                    xi8, sx, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                    ed_signs, tiles, ntiles, out_xi8, out_sx, P, eg.K, eg.E);
     } else {
@@ -7675,7 +7676,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                            d_moe_tiles_, d_moe_ntiles_, d_exp_gu_, d_exp_act_, P, eg.K, eg.E);
             } else {
                 ze_kernel_handle_t kmg = moe_tile_kernel(eg, use_t128);
-                l0_.launch(kmg, (uint32_t)(max_tiles * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
+                l0_.launch(kmg, moe_tile_grid_x(eg, (uint32_t)max_tiles), 1, 1, 128, 1, 1,
                            d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                            gu_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_gu_, P, eg.N, eg.K, eg.E);
             }
@@ -7721,7 +7722,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                            dn_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_out_, P, ed.N, ed.K, ed.E);
             } else {
                 ze_kernel_handle_t kmd = moe_tile_kernel(ed, use_t128);
-                l0_.launch(kmd, (uint32_t)(max_tiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+                l0_.launch(kmd, moe_tile_grid_x(ed, (uint32_t)max_tiles), 1, 1, 128, 1, 1,
                            dn_xi8, dn_sx, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                            dn_perm, d_moe_tiles_, d_moe_ntiles_, d_exp_out_, P, ed.N, ed.K, ed.E);
             }
@@ -9486,17 +9487,17 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
             launch_moe_w3a8_fused_gu(I_exp, (uint32_t)nt,
                                      d_moe_xi8_, d_moe_sx_, eg, sgn_d,
                                      tiles_w, nt_w, d_exp_gu_, d_exp_act_, P);
-            l0_.launch(kmd, (uint32_t)(nt * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+            l0_.launch(kmd, moe_tile_grid_x(ed, (uint32_t)nt), 1, 1, 128, 1, 1,
                        d_exp_gu_, d_exp_act_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                        d_moe_perm_, tiles_w, nt_w, d_exp_out_, P, ed.N, ed.K, ed.E);
         } else {
-            l0_.launch(kmg, (uint32_t)(nt * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
+            l0_.launch(kmg, moe_tile_grid_x(eg, (uint32_t)nt), 1, 1, 128, 1, 1,
                        d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                        (void*)nullptr, tiles_w, nt_w, d_exp_gu_, P, eg.N, eg.K, eg.E);
             l0_.launch(k_moe_silu_actq8_, (uint32_t)rows, 1, 1, (uint32_t)(I / 8), 1, 1,
                        gu8 + (size_t)wv.rows0 * 2 * I * 2, sgn_d, (void*)nullptr,
                        xi8 + (size_t)wv.rows0 * I, sx8 + (size_t)wv.rows0 * sizeof(float), I);
-            l0_.launch(kmd, (uint32_t)(nt * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+            l0_.launch(kmd, moe_tile_grid_x(ed, (uint32_t)nt), 1, 1, 128, 1, 1,
                        d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                        d_moe_perm_, tiles_w, nt_w, d_exp_out_, P, ed.N, ed.K, ed.E);
         }
@@ -10479,16 +10480,16 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                             launch_moe_w3a8_fused_gu(I_exp, (uint32_t)sw.ntiles,
                                                      d_moe_xi8_, d_moe_sx_, eg, sgn_d,
                                                      tiles_w, nt_w, d_exp_gu_, d_exp_act_, sw.rows);
-                            l0_.launch(kmd, (uint32_t)(sw.ntiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+                            l0_.launch(kmd, moe_tile_grid_x(ed, (uint32_t)sw.ntiles), 1, 1, 128, 1, 1,
                                        d_exp_gu_, d_exp_act_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                                        perm_w, tiles_w, nt_w, d_lm_exp_out, sw.rows, ed.N, ed.K, ed.E);
                         } else {
-                            l0_.launch(kmg, (uint32_t)(sw.ntiles * ((eg.N + 127) / 128)), 1, 1, 128, 1, 1,
+                            l0_.launch(kmg, moe_tile_grid_x(eg, (uint32_t)sw.ntiles), 1, 1, 128, 1, 1,
                                        d_moe_xi8_, d_moe_sx_, eg.q_pack, eg.u_pack, eg.d_row, eg.bias_corr,
                                        (void*)nullptr, tiles_w, nt_w, d_exp_gu_, sw.rows, eg.N, eg.K, eg.E);
                             l0_.launch(k_moe_silu_actq8_, (uint32_t)sw.rows, 1, 1, (uint32_t)(I / 8), 1, 1,
                                        d_exp_gu_, sgn_d, (void*)nullptr, d_moe_xi8_, d_moe_sx_, I);
-                            l0_.launch(kmd, (uint32_t)(sw.ntiles * ((ed.N + 127) / 128)), 1, 1, 128, 1, 1,
+                            l0_.launch(kmd, moe_tile_grid_x(ed, (uint32_t)sw.ntiles), 1, 1, 128, 1, 1,
                                        d_moe_xi8_, d_moe_sx_, ed.q_pack, ed.u_pack, ed.d_row, ed.bias_corr,
                                        perm_w, tiles_w, nt_w, d_lm_exp_out, sw.rows, ed.N, ed.K, ed.E);
                         }

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+#
+# Builds and runs the DG2 SG8 XeBit3 MoE DPAS numeric oracle on the local Arc
+# A770/A770M. Docker only, discrete card only (pci 0x5690).
+#
+#   tests/dg2_moe_dpas_oracle.sh
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+ctx=$(mktemp -d "${TMPDIR:-/tmp}/moe-dpas.XXXXXX")
+trap 'rm -rf "$ctx"' EXIT
+mkdir -p "$ctx/kernels"
+cp "$repo/kernels/qwen4_moe_kernels.cl" "$repo/kernels/dg2_block_io.h" "$repo/kernels/dg2_dpas.h" "$ctx/kernels/"
+cp "$repo/tests/dg2_moe_dpas_oracle_host.cpp" "$repo/tests/Dockerfile.moe_dpas" "$ctx/"
+img=xe-moe-dpas:dg2
+docker build -q -f "$ctx/Dockerfile.moe_dpas" -t "$img" "$ctx" >/dev/null
+exec docker run --rm --device /dev/dri \
+  --group-add "$(getent group render | cut -d: -f3)" \
+  "$img"

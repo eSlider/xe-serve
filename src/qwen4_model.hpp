@@ -1736,6 +1736,14 @@ private:
         if (m.bits == 3) return use_t128 ? k_moe_w3a8_tile128_ : k_moe_w3a8_tile64_;
         return use_t128 ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_;
     }
+    // Work-group column coverage of the routed tile prefill kernel. DG2 SG8 W3A8
+    // uses 16 subgroups x 16 columns = 256 columns per work-group; Xe2 and the
+    // W4A8 kernels keep 128.
+    uint32_t moe_tile_grid_x(const Q4MoE& m, uint32_t tiles) const {
+        if (m.bits == 3 && l0_.arch_tag_ == "acm_g10")
+            return tiles * (uint32_t)((m.N + 255) / 256);
+        return tiles * (uint32_t)((m.N + 127) / 128);
+    }
     // Tile-128 kernel of one routed projection of any tier, or nullptr when it has none.
     ze_kernel_handle_t moe_tile128_kernel(const Q4MoE& m) const {
         if (q4_is_i8_tier(m)) return k_i8_moe_pre_t128_;
