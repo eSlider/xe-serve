@@ -91,40 +91,114 @@ Loader diagnostics added along the way: `zeModuleCreate` failures print
 both native and SPIR-V, `zeKernelCreate` prints its `ze_result_t`, and
 `XE_SERVE_L0_DEBUG=1` logs which module file each load used (AOT vs SPIR-V).
 
-## Bring-up bug 2 (open): NaN in the first decode step
+## Bring-up bug 2 (fixed): the 2-D block IO emulation mis-mapped the x2c variants
 
-With every module loading, a chat request prefills fine but the first decode step
-is `NaN` and the engine fails closed:
+`kernels/dg2_block_io.h` emulates the Xe2 `intel_sub_group_2d_block_read_*`
+builtins with per-lane loads. The `x2c` variants (Block Count 2) were wrong in two
+ways: they treated the second block as "2 consecutive elements per lane" (a
+`uint` load at `coord.x/2 + lane`, striding 2 elements per lane) and they wrote
+the destination interleaved per row (`dst[2r]`, `dst[2r+1]`) instead of
+block-major.
+
+SPV_INTEL_2d_block_io says otherwise: _Block Width_ is the number of elements per
+block row, _Block Count_ 2 means a second block starting immediately after the
+first, and the destination holds block 0 (all rows) followed by block 1 (all
+rows). For `16b_8r16x2c` that is `dst[r] = mem[y+r][x+lane]` and
+`dst[8+r] = mem[y+r][x+16+lane]`. The tree's own 1-D fallbacks agree
+(`kernels/qwen4_ops.cl`, `qwen4_qsa_indexer_score_xmx_bf16`: `raw[r]` and
+`raw[8+r]` read columns `x+lane` and `x+16+lane`).
+
+`tests/dg2_block_io_oracle.{cl,host.cpp}` (+ `tests/Dockerfile.oracle`,
+`tests/dg2_block_io_oracle.sh`) is the numeric oracle: it fills a 2-D region with
+`v = y * 1000 + x`, calls one variant per kernel through the shim, and compares
+every lane/slot with a CPU model of that mapping, for an interior block, a
+non-16-aligned block, a right-edge block (second block out of range) and a
+bottom-edge block (partial rows). Run it with `tests/dg2_block_io_oracle.sh`.
+
+Before the fix: 12 of 32 cases failed, all in the `x2c` variants. Example
+(`16b_8r16x2c`, interior `coord=(32,8)`, lane 0):
+`slot 1 exp 0x2348 (y=9,x=32) got 0x1f61 (y=8,x=33)` - the shim returned the
+next column of the same row instead of the next row of the block.
+
+| variant | before | after |
+|---|---|---|
+| `16b_8r16x1c` | pass | pass |
+| `16b_16r16x1c` | pass | pass |
+| `16b_8r16x2c` | **4/4 fail** | pass |
+| `16b_16r16x2c` | **4/4 fail** | pass |
+| `16b_32r16x2c` | **4/4 fail** | pass |
+| `32b_8r16x1c` | pass | pass |
+| `transform_16b_16r16x1c` | pass | pass |
+| `transpose_32b_16r8x1c` | pass | pass |
+
+Fix: `dg2_2d_read_u16_x2c()` now reads both blocks separately (columns
+`x+lane` and `x+16+lane`) and stores block-major (`dst[i]`, `dst[rows+i]`), and
+every load family rejects a negative `coord.x` instead of reading before the
+buffer. The flat (`__builtin_IB_subgroup_block_read_flat_*`) variants are only
+referenced from kernels that are excluded for `XE_TARGET_DG2`, so they are dead
+code on DG2 and are not covered by the oracle.
+
+## Bring-up bug 3 (open): NaN in the first decode step
+
+Prefill works (finite router logits for all 40 layers, see the numbers below);
+the first **decode** step produces `NaN` and the engine fails closed:
 
 ```
 {"error":{"message":"Fail-closed: router produced expert id 9999 outside [0, 256)",...}}
 ```
 
-`9999` is the router top-k kernel's "no candidate" sentinel, i.e. the router
-logits were `NaN`. Measured on the A770M (`XE_DEBUG_ROUTER=1` instrumentation,
-not kept in the tree):
+`9999` is the router top-k kernel's "no candidate" sentinel, i.e. the logits were
+`NaN`. Layer-level probes on the A770M (temporary `XE_DEBUG_*` dumps, not kept)
+give two independent producers on the M=1 path:
 
-- router logits `ffff` (bf16 NaN) for every expert; router weights finite.
-- the MoE input `d_mixed_` is already finite (`-0.50, -0.13, 0.23, ...`), the MoE
-  output `d_blk_out_` is `NaN`, so layer 0's routed experts are the producer.
-- the layer-0 GDN decode kernels are fine with the non-XMX dense path
-  (`XE_QWEN4_XMX_DENSE=0`: `qkvz = 0.146 -5.77 0.036 ...`), and the XMX M=1
-  dense GEMV `qwen4_x4_bf16_dpas_m1_sk4_n2` (N=12288, K=2048) returned `NaN` for
-  the same finite input - so at least two DG2-compiled decode kernels are wrong,
-  not one.
-- KV quant is not involved (`--kv-quant bf16` behaves the same), and neither is
-  the MoE cache: the engine's slot canary loads all 256 experts into two slot
-  windows and they compare bit-identical.
+| config | layer 0 attention out | layer 0 MoE out |
+|---|---|---|
+| default (XMX dense) | `NaN` (`4f53ffff...`) | `NaN` |
+| `XE_QWEN4_XMX_DENSE=0` | finite (`-0.084, 0.013, -0.030`) | `NaN` |
 
-So the remaining gap is numeric, per-kernel, on the M=1 decode path. Next steps:
+- default: the XMX M=1 4-bit GEMV (`qwen4_x4_bf16_dpas_m1_sk4_n2`,
+  `qwen4_x4_bf16_dpas_m1_sk16_n1`) returns `NaN` for a finite input, so the GDN
+  output is `NaN` before the MoE runs.
+- `XE_QWEN4_XMX_DENSE=0` (non-XMX `qwen4_x4_dec_prerot_m1`): attention is fine,
+  the MoE input (`router_in`) is finite, and the MoE output is `NaN` - so the
+  routed-expert decode kernels are a second, independent producer.
+- ruled out: KV quant (`--kv-quant bf16` identical), the fused router
+  (`XE_NO_MOE_ROUTER_FUSE=1`), the fused GDN core (`XE_NO_GDN_FUSED_M1=1`),
+  `--dpas-m1`, `XE_NO_D1B`, `XE_NO_GDN_L2_PIPE`,
+  `XE_NO_GDN_FUSED_W4_ACTQ`, `XE_GDN_SSTATE=bf16`, `XE_MOE_NO_ZEX_IMPORT`,
+  `XE_MOE_BF16_XMX=0`, 128-GRF rebuilds of `qwen4_ops`/`qwen4_moe_kernels`
+  (replacing the 256-GRF modules). Spills are not the cause: the failing
+  `qwen4_x4_bf16_dpas_m1_sk4_n2` has zero spill.
+- the MoE slot cache is fine: the engine canary loads all 256 experts into two
+  slot windows and they compare bit-identical.
 
-1. validate the DG2 decode kernels one by one against CPU references
-   (`tests/` + `--verify-w4a8`), starting with the MoE expert kernels
-   (`qwen4_moe_w4a8_*`, `qwen4_x4_dec_prerot_m1`) and
-   `qwen4_x4_bf16_dpas_m1_sk4_n2`;
-2. then the same for the prefill path (prefill currently produces finite router
-   ids, so its attention/GDN/HC are good, but its experts are the same family);
-3. only then measure tok/s.
+A longer prompt (2556 characters) additionally brought the device down once:
+`Level Zero error 0x70000001 in sync` (`ZE_RESULT_ERROR_DEVICE_LOST`), followed
+by `0x70000003` (`OUT_OF_DEVICE_MEMORY`) on every later request in that context.
+Both were reproduced only in the long-prompt run; the 29-token prompt is stable.
+
+Next steps: per-kernel CPU references for the two families above, following the
+`tests/test_qwen38_kernels_gpu.cpp` pattern (load kernel, compare against a CPU
+model of the 4-bit packing), starting with `qwen4_x4_bf16_dpas_m1_sk4_n2` and
+`qwen4_moe_x4_gu_sh` / `qwen4_moe_x4_dn`.
+
+## Measured throughput (prefill only)
+
+`XE_SERVE_PROFILE=1` prints one summary line per step; the decode step never
+completes, so only prefill can be measured. 29-token prompt
+("Say hello in one short sentence."), `--kv-quant int8 --max-seq 8192
+--moe-cache-slots auto --moe-host-gb 14`, A770M, 3 consecutive requests:
+
+```
+[PROFILE M=29 b=0] tot=1569.28ms | PLE=4.78 HC=134.98 GDN=83.35 QSA=23.60 MoE=1320.94 LMH=1.63
+[PROFILE M=29 b=0] tot=1319.76ms | PLE=4.49 HC=74.82 GDN=64.49 QSA=18.34 MoE=1157.09 LMH=0.53
+[PROFILE M=29 b=0] tot=1316.85ms | PLE=4.50 HC=73.80 GDN=64.30 QSA=18.29 MoE=1155.43 LMH=0.53
+```
+
+=> prefill **18.5 tok/s cold, 22.0 tok/s warm** at 29 tokens of context.
+95% of the time is the MoE (experts stream from host RAM); this is a
+29-token measurement, not a 1k-2k context benchmark, and no decode tok/s exists
+yet because the first decode step is the open `NaN`.
 
 ## Xe2 LSC 2-D block I/O (how the kernels compile at all)
 

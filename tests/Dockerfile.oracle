@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# Image for the DG2 2-D block IO oracle: ocloc (to build the kernel .spv for
+# dg2-g10-a0), a C++ host compiler and the Level Zero runtime.
+#
+# Built by tests/dg2_block_io_oracle.sh, which stages the build context (the
+# repository .dockerignore excludes tests/ from the engine image).
+FROM ubuntu:26.04
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates intel-ocloc libigdfcl2 libze-dev libze1 \
+      libze-intel-gpu1 libigc2 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /oracle
+COPY dg2_block_io.h /oracle/kernels/
+COPY dg2_block_io_oracle.cl /oracle/
+COPY dg2_block_io_oracle_host.cpp /oracle/
+RUN g++ -O1 -o /oracle/host /oracle/dg2_block_io_oracle_host.cpp -lze_loader
+CMD set -eux; \
+    ocloc compile -file /oracle/dg2_block_io_oracle.cl -device 0x5690 -64 \
+      --format zebin -output oracle -output_no_suffix -out_dir /tmp \
+      -options "-I /oracle/kernels -cl-std=CL3.0 -DXE_TARGET_DG2"; \
+    /oracle/host /tmp/oracle.spv

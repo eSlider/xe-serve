@@ -48,33 +48,33 @@ DG2_FN void dg2_2d_read_u32_x1c(const __global void *base, int width, int height
     for (int i = 0; i < rows; ++i) {
         const int y = coord.y + i;
         uint v = 0u;
-        if (y >= 0 && y < height && x < we) {
+        if (y >= 0 && y < height && x >= 0 && x < we) {
             v = *(__global const uint *)(b + (size_t)y * (size_t)pitch + ((size_t)x << 2));
         }
         dst[i] = v;
     }
 }
 
-// Two ushorts (one uint) per invocation per row (16-bit data, block width 32).
+// Two blocks of 16 columns per row (16-bit data, Block Count 2). The second block
+// begins 16 elements after the first, and the destination is block-major:
+// dst[row] holds block 0, dst[rows + row] holds block 1.
 DG2_FN void dg2_2d_read_u16_x2c(const __global void *base, int width, int height,
                                 int pitch, int2 coord, __private ushort *dst, int rows) {
     const __global uchar *b = (const __global uchar *)base;
     const int lid = (int)get_sub_group_local_id();
-    const int sg  = 16 /* sg16 kernels */;
     const int we  = width >> 1;                   // 16-bit elements per row
-    if (sg > 16) {
-        for (int i = 0; i < rows * 2; ++i) dst[i] = (ushort)0;
-        return;
-    }
-    const int xu = (coord.x >> 1) + lid;          // uint index (2 elements each)
     for (int i = 0; i < rows; ++i) {
         const int y = coord.y + i;
-        uint v = 0u;
-        if (y >= 0 && y < height && xu * 2 + 1 < we) {
-            v = *(__global const uint *)(b + (size_t)y * (size_t)pitch + ((size_t)xu << 2));
+        ushort v0 = (ushort)0, v1 = (ushort)0;
+        if (y >= 0 && y < height) {
+            const __global uchar *row = b + (size_t)y * (size_t)pitch;
+            const int x0 = coord.x + lid;
+            const int x1 = coord.x + 16 + lid;
+            if (x0 >= 0 && x0 < we) v0 = *(__global const ushort *)(row + ((size_t)x0 << 1));
+            if (x1 >= 0 && x1 < we) v1 = *(__global const ushort *)(row + ((size_t)x1 << 1));
         }
-        dst[2 * i]     = (ushort)(v & 0xFFFFu);
-        dst[2 * i + 1] = (ushort)(v >> 16);
+        dst[i]        = v0;
+        dst[rows + i] = v1;
     }
 }
 
@@ -89,7 +89,7 @@ DG2_FN void dg2_2d_read_u16_x1c(const __global void *base, int width, int height
     for (int i = 0; i < rows; ++i) {
         const int y = coord.y + i;
         ushort v = (ushort)0;
-        if (y >= 0 && y < height && x < we) {
+        if (y >= 0 && y < height && x >= 0 && x < we) {
             v = *(__global const ushort *)(b + (size_t)y * (size_t)pitch + ((size_t)x << 1));
         }
         dst[i] = v;
@@ -108,8 +108,8 @@ DG2_FN void dg2_2d_read_u16_transform_16r16x1c(const __global void *base, int wi
         const int y0 = coord.y + 2 * k;
         const int y1 = y0 + 1;
         ushort lo = (ushort)0, hi = (ushort)0;
-        if (y0 >= 0 && y0 < height && x < we) lo = *(__global const ushort *)(b + (size_t)y0 * (size_t)pitch + ((size_t)x << 1));
-        if (y1 >= 0 && y1 < height && x < we) hi = *(__global const ushort *)(b + (size_t)y1 * (size_t)pitch + ((size_t)x << 1));
+        if (y0 >= 0 && y0 < height && x >= 0 && x < we) lo = *(__global const ushort *)(b + (size_t)y0 * (size_t)pitch + ((size_t)x << 1));
+        if (y1 >= 0 && y1 < height && x >= 0 && x < we) hi = *(__global const ushort *)(b + (size_t)y1 * (size_t)pitch + ((size_t)x << 1));
         dst[k] = ((uint)hi << 16) | (uint)lo;
     }
 }
@@ -125,7 +125,7 @@ DG2_FN void dg2_2d_read_u32_transpose_16r8x1c(const __global void *base, int wid
     for (int r = 0; r < rows; ++r) {
         const int x = coord.x + r;
         uint v = 0u;
-        if (y >= 0 && y < height && x < we) {
+        if (y >= 0 && y < height && x >= 0 && x < we) {
             v = *(__global const uint *)(b + (size_t)y * (size_t)pitch + ((size_t)x << 2));
         }
         dst[r] = v;
