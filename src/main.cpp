@@ -4955,9 +4955,9 @@ static int run_qwen4_session(EngineT& engine,
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
         if (prefill_layer_slice == 0 && engine.can_layer_major_prefill() && !(vision && vision->context.active()) && !pc_on) {
-            const int lm_n = use_mtp ? (n_prompt - pos - 1) : (n_prompt - pos);
-            const bool lm_want_lm = !use_mtp;
-            const bool want_full_logits = lm_want_lm && (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
+            const int lm_n = n_prompt - pos;
+            const bool lm_want_lm = true;
+            const bool want_full_logits = (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
             int lm_out_tok = 0;
             const int lm_done = (lm_n > 0)
                 ? engine.forward_prefill_layer_major(&prompt[pos], pos, lm_n, prefill_chunk,
@@ -4988,6 +4988,11 @@ static int run_qwen4_session(EngineT& engine,
                         first_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
                     }
                     if (io.thinking_budget) io.thinking_budget->on_token(first_tok);
+                }
+                if (use_mtp) {
+                    const int mtp_last_pos = n_prompt - 1;
+                    engine.mtp_forward(&first_tok, &mtp_last_pos, 1, /*from_target_h=*/true, nullptr,
+                                       /*compute_lm_head=*/false, /*compute_topk=*/false);
                 }
                 break;
             }

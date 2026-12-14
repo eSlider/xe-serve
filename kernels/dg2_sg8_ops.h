@@ -74,26 +74,29 @@ T6O_SG8 kernel void NAME(                                                       
     const int col = wgid * 128 + sg * 8 + lane;                                           \
     const int kb_tot = K >> 5;                                                            \
     const int h16 = K >> 4;                                                               \
+    const bool col_ok = (col < N);                                                        \
+    global const uint* wp = (global const uint*)(W + (long)(col_ok ? col : 0) * K);       \
     float8 acc[MB];                                                                       \
     _Pragma("unroll") for (int rb = 0; rb < (MB); ++rb) acc[rb] = (float8)(0.0f);         \
-    if (col < N) {                                                                        \
-        global const uint* wp = (global const uint*)(W + (long)col * K);                  \
-        __attribute__((opencl_unroll_hint(1)))                                            \
-        for (int kb = 0; kb < kb_tot; ++kb) {                                             \
-            const long wo = (long)kb * 16;                                                \
-            const int8 b_lo = as_int8(vload8(0, wp + wo));                                \
-            const int8 b_hi = as_int8(vload8(0, wp + wo + 8));                            \
-            _Pragma("unroll")                                                             \
-            for (int rb = 0; rb < (MB); ++rb) {                                           \
-                const int rbg = (rowbase >> 3) + rb;                                      \
-                const long tlo = (long)rbg * h16 + 2 * kb;                                \
-                const int8 a_lo = as_int8(intel_sub_group_block_read8(                    \
-                    (global const uint*)Apack + tlo * 64));                               \
-                const int8 a_hi = as_int8(intel_sub_group_block_read8(                    \
-                    (global const uint*)Apack + (tlo + 1) * 64));                         \
-                acc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a_lo, b_lo, acc[rb]);  \
-                acc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a_hi, b_hi, acc[rb]);  \
-            }                                                                             \
+    __attribute__((opencl_unroll_hint(1)))                                                \
+    for (int kb = 0; kb < kb_tot; ++kb) {                                                 \
+        const long wo = (long)kb * 16;                                                    \
+        int8 b_lo = (int8)(0);                                                            \
+        int8 b_hi = (int8)(0);                                                            \
+        if (col_ok) {                                                                     \
+            b_lo = as_int8(vload8(0, wp + wo));                                           \
+            b_hi = as_int8(vload8(0, wp + wo + 8));                                       \
+        }                                                                                 \
+        _Pragma("unroll")                                                                 \
+        for (int rb = 0; rb < (MB); ++rb) {                                               \
+            const int rbg = (rowbase >> 3) + rb;                                          \
+            const long tlo = (long)rbg * h16 + 2 * kb;                                    \
+            const int8 a_lo = as_int8(intel_sub_group_block_read8(                        \
+                (global const uint*)Apack + tlo * 64));                                   \
+            const int8 a_hi = as_int8(intel_sub_group_block_read8(                        \
+                (global const uint*)Apack + (tlo + 1) * 64));                             \
+            acc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a_lo, b_lo, acc[rb]);      \
+            acc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a_hi, b_hi, acc[rb]);      \
         }                                                                                 \
     }                                                                                     \
     _Pragma("unroll")                                                                     \
@@ -101,7 +104,7 @@ T6O_SG8 kernel void NAME(                                                       
         _Pragma("unroll")                                                                 \
         for (int r = 0; r < 8; ++r) {                                                     \
             const int row = rowbase + rb * 8 + r;                                         \
-            if (row < M && col < N) Y[(long)row * N + col] = t6o_f32_to_bf16(acc[rb][r]); \
+            if (col_ok && row < M) Y[(long)row * N + col] = t6o_f32_to_bf16(acc[rb][r]); \
         }                                                                                 \
     }                                                                                     \
 }
@@ -125,30 +128,33 @@ T6O_SG8 kernel void lm_head_bf16_xmx_f32_sg8(
     const int col = wgid * 128 + sg * 8 + lane;
     const int kb_tot = K >> 5;
     const int h16 = K >> 4;
+    const bool col_ok = (col < V);
+    global const uint* wp = (global const uint*)(W + (long)(col_ok ? col : 0) * K);
     float8 acc[4];
     #pragma unroll
     for (int rb = 0; rb < 4; ++rb) acc[rb] = (float8)(0.0f);
-    if (col < V) {
-        global const uint* wp = (global const uint*)(W + (long)col * K);
-        __attribute__((opencl_unroll_hint(1)))
-        for (int kb = 0; kb < kb_tot; ++kb) {
-            const long wo = (long)kb * 16;
-            const int8 b_lo = as_int8(vload8(0, wp + wo));
-            const int8 b_hi = as_int8(vload8(0, wp + wo + 8));
-            #pragma unroll
-            for (int rb = 0; rb < 4; ++rb) {
-                const int rbg = (rowbase >> 3) + rb;
-                const long tlo = (long)rbg * h16 + 2 * kb;
-                const int8 a_lo = as_int8(intel_sub_group_block_read8(
-                    (global const uint*)Apack + tlo * 64));
-                const int8 a_hi = as_int8(intel_sub_group_block_read8(
-                    (global const uint*)Apack + (tlo + 1) * 64));
-                acc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a_lo, b_lo, acc[rb]);
-                acc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a_hi, b_hi, acc[rb]);
-            }
+    __attribute__((opencl_unroll_hint(1)))
+    for (int kb = 0; kb < kb_tot; ++kb) {
+        const long wo = (long)kb * 16;
+        int8 b_lo = (int8)(0);
+        int8 b_hi = (int8)(0);
+        if (col_ok) {
+            b_lo = as_int8(vload8(0, wp + wo));
+            b_hi = as_int8(vload8(0, wp + wo + 8));
+        }
+        #pragma unroll
+        for (int rb = 0; rb < 4; ++rb) {
+            const int rbg = (rowbase >> 3) + rb;
+            const long tlo = (long)rbg * h16 + 2 * kb;
+            const int8 a_lo = as_int8(intel_sub_group_block_read8(
+                (global const uint*)Apack + tlo * 64));
+            const int8 a_hi = as_int8(intel_sub_group_block_read8(
+                (global const uint*)Apack + (tlo + 1) * 64));
+            acc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a_lo, b_lo, acc[rb]);
+            acc[rb] = intel_sub_group_bf16_bf16_matrix_mad_k16(a_hi, b_hi, acc[rb]);
         }
     }
-    if (col < V) {
+    if (col_ok) {
         __attribute__((opencl_unroll_hint(1)))
         for (int rb = 0; rb < 4; ++rb) {
             __attribute__((opencl_unroll_hint(1)))
@@ -280,28 +286,25 @@ kernel void qwen4_actq_i8_pack_sg8(
     *((global uint4*)(xq + doff)) = v;
 }
 
-static inline uint t6o_xb4_w4(int a, int b, int c, int d) {
-    return ((uint)a & 0xFFu) | (((uint)b & 0xFFu) << 8) |
-           (((uint)c & 0xFFu) << 16) | (((uint)d & 0xFFu) << 24);
-}
-static inline uint t6o_xb4_dec4_word(uint w, int sh, int u) {
-    const int a = ((int)((w >> (sh + 0)) & 0xFu)) - 8;
-    const int b = ((int)((w >> (sh + 4)) & 0xFu)) - 8;
-    const int c = ((int)((w >> (sh + 8)) & 0xFu)) - 8;
-    const int d = ((int)((w >> (sh + 12)) & 0xFu)) - 8;
-    return t6o_xb4_w4(a * u, b * u, c * u, d * u);
+// XeBit4 dense q_pack nibble order (same as hf_dg2_unpack_k32_s8 /
+// q4o_unpack_k16_bf16_plus16): in each uint32 word byte b holds K=8r+b in
+// its low nibble and K=8r+4+b in its high nibble. Each 32-K block uses four
+// q_pack rows w0..w3; low/high nibbles give the eight DPAS K-quads.
+static inline int t6o_xb4_s8_nib4(const uint nib4, const int u) {
+    const uint prod = nib4 * (uint)u;
+    return as_int((prod + (0x80808080u - (uint)u * 0x08080808u)) ^ 0x80808080u);
 }
 static inline int8 t6o_xb4_dec4_32(uint w0, uint w1, uint w2, uint w3, int ul, int uh) {
-    int8 bq;
-    bq.s0 = as_int(t6o_xb4_dec4_word(w0, 0, ul));
-    bq.s1 = as_int(t6o_xb4_dec4_word(w0, 16, ul));
-    bq.s2 = as_int(t6o_xb4_dec4_word(w1, 0, ul));
-    bq.s3 = as_int(t6o_xb4_dec4_word(w1, 16, ul));
-    bq.s4 = as_int(t6o_xb4_dec4_word(w2, 0, uh));
-    bq.s5 = as_int(t6o_xb4_dec4_word(w2, 16, uh));
-    bq.s6 = as_int(t6o_xb4_dec4_word(w3, 0, uh));
-    bq.s7 = as_int(t6o_xb4_dec4_word(w3, 16, uh));
-    return bq;
+    const uint l0 = w0 & 0x0F0F0F0Fu, h0 = (w0 >> 4) & 0x0F0F0F0Fu;
+    const uint l1 = w1 & 0x0F0F0F0Fu, h1 = (w1 >> 4) & 0x0F0F0F0Fu;
+    const uint l2 = w2 & 0x0F0F0F0Fu, h2 = (w2 >> 4) & 0x0F0F0F0Fu;
+    const uint l3 = w3 & 0x0F0F0F0Fu, h3 = (w3 >> 4) & 0x0F0F0F0Fu;
+    return (int8)(
+        t6o_xb4_s8_nib4(l0, ul), t6o_xb4_s8_nib4(h0, ul),
+        t6o_xb4_s8_nib4(l1, ul), t6o_xb4_s8_nib4(h1, ul),
+        t6o_xb4_s8_nib4(l2, uh), t6o_xb4_s8_nib4(h2, uh),
+        t6o_xb4_s8_nib4(l3, uh), t6o_xb4_s8_nib4(h3, uh)
+    );
 }
 
 // W4A8 dense prefill SG8 int8 dpas.8x8; int32 accumulation across all K,
