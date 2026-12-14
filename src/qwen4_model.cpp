@@ -10698,6 +10698,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 }
             }
 
+            bool last_combined_by_feed = false;
             if (feed_mtp && cfg_.has_mtp && tp_rank_ == 0) {
                 // Feed the MTP layer chunk-by-chunk from the completed layer-39 hidden states (#49).
                 // Chunk 0 aliases d_hc_state_/d_blk_out_/d_hc_inj_ and is consumed first; chunks >= 1
@@ -10708,22 +10709,31 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     stage_in(c);
                     l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
                                hc_buf[(size_t)c], blk_buf[(size_t)c], inj_buf[(size_t)c], H);
-                    if (c > 0) {
-                        l0_.d2d(d_hc_state_, hc_buf[(size_t)c], (size_t)Mc * (size_t)hc_dim * 2);
+                    // The final prompt token needs the sampled first token as the MTP next-token
+                    // embedding; the caller feeds that one row after the LM head picks first_tok.
+                    const int n_feed = (run_lm && c == sc - 1) ? (Mc - 1) : Mc;
+                    if (n_feed > 0) {
+                        l0_.d2d(d_h_pre_mixer_, hc_buf[(size_t)c], (size_t)n_feed * (size_t)hc_dim * 2);
+                        const int c_p0 = pos0 + sc_tok0 + c_off[(size_t)c];
+                        for (int i = 0; i < n_feed; ++i) c_pos[(size_t)i] = c_p0 + i;
+                        mtp_forward(tok_ids + sc_tok0 + c_off[(size_t)c] + 1, c_pos.data(), n_feed,
+                                    /*from_target_h=*/true, nullptr, /*compute_lm_head=*/false, /*compute_topk=*/false);
                     }
-                    const int c_p0 = pos0 + sc_tok0 + c_off[(size_t)c];
-                    for (int i = 0; i < Mc; ++i) c_pos[(size_t)i] = c_p0 + i;
-                    mtp_forward(tok_ids + sc_tok0 + c_off[(size_t)c] + 1, c_pos.data(), Mc,
-                                /*from_target_h=*/true, nullptr, /*compute_lm_head=*/false, /*compute_topk=*/false);
+                    if (c == sc - 1) last_combined_by_feed = true;
                 }
             }
             if (run_lm) {
                 const int c = sc - 1;
                 const int M_last = c_len[(size_t)c];
-                stage_in(c);
-                l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M_last, 1, 256, 1, 1,
-                           hc_buf[(size_t)c], blk_buf[(size_t)c], inj_buf[(size_t)c], H);
+                if (!last_combined_by_feed) {
+                    stage_in(c);
+                    l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M_last, 1, 256, 1, 1,
+                               hc_buf[(size_t)c], blk_buf[(size_t)c], inj_buf[(size_t)c], H);
+                }
                 void* src_hc = static_cast<uint16_t*>(hc_buf[(size_t)c]) + (size_t)(M_last - 1) * cfg_.hc_dim();
+                if (feed_mtp && cfg_.has_mtp && tp_rank_ == 0) {
+                    l0_.d2d(d_h_pre_mixer_, src_hc, (size_t)hc_dim * 2);
+                }
                 launch_hc(final_mixer_, src_hc, nullptr, nullptr, false, d_mixed_, nullptr, 1);
                 enqueue_lm_head(d_mixed_, 1, false, compute_topk);
                 l0_.d2h(h_out_tok_, d_out_tok_, sizeof(int));
@@ -11921,6 +11931,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
         pending_ar = false;
         prof_mark(t_hc_ms, tp);
         launch_moe(lw, d_mixed_, d_blk_out_, M, mlp_xr != nullptr, exact_m1);
+
         const bool next_comb_norm = !next_will_flush;
         if (fuse_ar && next_comb_norm) pending_ar = true;
         else if (sp && (next_will_flush ? (l >= sp_start) : (l + 1 >= sp_start))) { /* reduce-scatter runs at flush or consumer */ }

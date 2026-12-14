@@ -860,8 +860,10 @@ strict 0-spill/count gates unchanged.
   row-major W loaded as two 32B `vload8` per K32 and one `block_read8` A load
   per row-block/k16. Grid `ceil(N/128) x ceil(M/{32,64})`, local 128. Long
   chunks are sliced to 512 rows to bound the packed-A staging buffer
-  (`align64(min(M,512)) * max_lin_k * 2` bytes). PLE gate/norm and conv remain
-  the existing SIMT kernels (no DPAS/FMA shim, small traffic).
+  (`align64(min(M,512)) * max_lin_k * 2` bytes). All lanes of a subgroup execute
+  the DPAS chain even when `N` is not a multiple of 128 (the router uses
+  `N=257`); only the weight loads/stores are column-guarded. PLE gate/norm and
+  conv remain the existing SIMT kernels (no DPAS/FMA shim, small traffic).
 - **XeBit4 dense prefill M>16** (`launch_linear` bits==4, K%256==0, N%8==0):
   the existing `fused_fwht128_actq` still produces row-major `d_xi8_/d_sx_`
   (kept valid for MoE pre-gather and shared-down consumers);
@@ -870,6 +872,9 @@ strict 0-spill/count gates unchanged.
   WG tiles (grid `ceil(M/TMM) x ceil(N/64)`, local 64). TMM is chosen for at
   least 64 work-groups (32/16/8 fallback), accumulating int32 over all K and
   using the exact `hf_dpas` epilogue `fma(acc, Sx*d_row, bias)` -> BF16.
+  The q_pack words use the loader's interleaved XeBit4 nibble order (byte low
+  nibbles K0..3, high nibbles K4..7; same as `hf_dg2_unpack_k32_s8` /
+  `q4o_unpack_k16_bf16_plus16`), covered by the CPU and GPU oracles.
   Non-multiple-of-256 K falls back to the existing path (on DG2 that is the T5 SG8
 `hf_dpas_m32_sk4` for M<=32 / the remaining hf_dpas paths).
 - **XeBit4 dense decode/verify M<=16** (`qwen4_ops.cl` same kernel names
@@ -898,17 +903,58 @@ CPU oracle (no GPU): `python3 tests/dg2_t6_sg8_layout_cpu.py` checks the VNNI /
 BF16-pack / W8A8 / XeBit4 dense layouts against CPU references (PASS).
 GPU oracle: `tests/dg2_t6_sg8_oracle.sh` (`tests/Dockerfile.t6_sg8`,
 `tests/dg2_t6_sg8_oracle_host.cpp`) builds the three 128-GRF `acm_g10` modules
-and checks W8A16 M=1/8 direct + M=29 packed, BF16 pack+GEMM t32, W8A8 SG8,
-XeBit4 dense prefill pack+t16 and dense decode m8_sk4 against CPU models on
-the discrete A770/A770M; it exposes only the `pci 0x5690` render node.
+and checks W8A16 M=1/8 direct + M=29 packed, BF16 pack+GEMM t32/t64 (including
+partial-subgroup `N=257`), BF16 lm_head + softcap (including `V=257`), W8A8
+SG8, XeBit4 dense prefill pack+t16 and dense decode m1/m4/m8 against CPU models
+on the discrete A770/A770M; it exposes only the `pci 0x5690` render node.
+**Result on A770M: `RESULT: PASS (0 failures)`**; all T6 kernels build native
+`dpas.8x1/8x8`, 0 spills, and row-0 M-invariance is bit-exact (diff=0).
 
-GPU-window verification still to run (no GPU used in this static/integration
-phase): oracle PASS, then `XE_SERVE_PROFILE=1` prefill M=29/128/512 and
-decode M=1 with greedy `ndiff=0` vs the committed baseline, plus `--bf16-head`,
-`--int8-lm-head`, `--mtp-k`/shadow head and a connected completion. Expected
-static gains: LMH M=1 phase 2.37 ms -> ~1.0-1.3 ms (486 MiB weight roof
-0.95 ms); LMH verify M=17..32 ~3-4x less weight traffic; PLE M=29 9.93 ms
-phase mostly removed (40 MiB weights, native SG8 BF16); dense prefill M>16
-replaces FMA+2D shims and 1-5 KiB spills with 0-spill SG8 int8 DPAS.
+GPU integration fixes found during A770M validation:
+- `qwen4_bf16_gemm_sg8_t32/_t64` and `lm_head_bf16_xmx_f32_sg8` had wrapped the
+  whole K loop in `if (col < N/V)`, so on a partial last subgroup (`N=257`
+  router) inactive lanes skipped the collective A-load/DPAS and corrupted the
+  active column (the shared-expert gate row). All subgroup lanes now execute
+  the K loop/DPAS with zero B for guarded lanes; only loads/stores are guarded.
+- Layer-major MTP prefill now processes the full prompt for the target exactly
+  like plain prefill, copies the target hidden row into `d_h_pre_mixer_`, feeds
+  the prompt rows except the last to the MTP layer, and feeds the last row after
+  `first_tok` is sampled. This restores plain/MTP/DFlash greedy parity at long
+  prompts and avoids a 1-ULP SG8 serial-vs-prefill branch flip; MTP K=3
+  acceptance at ctx 1849 rose from 32.6% to 48.6% in the debug A/B run.
 
-
+A770M validation (final Docker image built from this branch; flags `--kv-quant
+int8 --max-seq 8192 --moe-cache-slots auto --moe-host-gb 14 --no-vision`,
+greedy, prompt "Say hello in one short sentence.", max_tokens 32):
+- Fresh-process CLI, 3 runs per arm at ctx 29: plain, MTP K=3 and DFlash K=3
+  all had `ndiff=0` across repeats/arms and exact baseline token IDs
+  (`760 1156 6587 ... 248046`), text `"Hello! It's great to meet you."`.
+- Warm server (3 requests, last two reported) baseline T8c -> T6:
+  plain 180.71/179.69 -> **206.70/207.08 t/s prefill**, 18.86/18.89 ->
+  **22.92/22.95 t/s decode**; MTP K=3 160.14/160.89 -> **199.97/198.34 t/s
+  prefill**, 17.20/17.21 -> **28.25/28.16 t/s decode** (accept 30.3%);
+  DFlash K=3 177.96/179.52 -> **207.16/207.47 t/s prefill**, 28.67/28.59 ->
+  **38.30/38.29 t/s decode** (accept 55.6%). `--bf16-head`: 193.09/193.07 t/s
+  prefill, 21.26/21.16 t/s decode; `--int8-lm-head`: 205.53/206.43 t/s,
+  22.94/22.96 t/s decode; `--no-mtp`: 207.22/206.23 t/s, 23.10/23.06 t/s
+  decode.
+- Warm `[PROFILE M=29]` (plain, profiler disables graph replay):
+  `tot=157.98/158.18ms | PLE=0.68/0.65 HC=34.33/34.71 GDN=34.30/34.43
+  QSA=12.57/12.63 MoE=74.20/73.88 LMH=1.90/1.88` vs T8c
+  `tot=185.19ms | PLE=9.87 HC=35.69 GDN=42.69 QSA=15.06 MoE=77.64 LMH=4.23`;
+  warm `[PROFILE M=1]` `tot~69.3ms`, LMH=1.9ms (was 2.37ms).
+- Long prompt CLI (`tests/bench_qwen4_dg2_spec.py`, max_tokens 32): ctx 718
+  prefill 267-270 t/s, decode 19.65/29.88/30.29 t/s (plain/MTP/DFlash),
+  ndiff=0; ctx 1849 prefill 443.7-545.3 t/s, decode 19.77/27.65/30.01 t/s,
+  ndiff=0 across all arms (T8c baseline was ~174 t/s prefill). Native SG8 BF16
+  DPAS has rare 1-ULP accumulation differences vs the old SG16 FMA shim, so the
+  ctx-1849 greedy branch differs from the T8c baseline (`760 8129 513 ...`) but
+  all T6 arms match each other. No `DEVICE_LOST`/Level Zero errors.
+- T12 integration: `test_qwen4_dflash_pair_parity.py --qsa-boundary`
+  (single-slot and paired DFlash, 2048-token prompts crossing the first sparse
+  QSA row, `XE_DFLASH_ADAPTIVE_K=0 --no-kv-unified --moe-cache-slots 48`) printed
+  both `QSA boundary: ... match serial greedy text` checks PASS. The script's
+  final M=9..16 batched-row assertion is not reachable on the 15 GiB A770M with
+  `--moe-cache-slots` (`req_decode_batch` stays 8; the server only raises it for
+  >=20 GiB/no-MoE-cache), so that assertion exits 1 after the boundary checks
+  pass.

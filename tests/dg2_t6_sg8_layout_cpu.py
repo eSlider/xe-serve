@@ -166,16 +166,15 @@ def check_dense4():
             if m < M:
                 for b in range(32):
                     xq[off + b] = Xi[m][k32 * 32 + b] & 0xFF
-    def xb_word(w, sh, uu):
-        vals = []
-        for j in range(4):
-            c = ((w >> (sh + 4 * j)) & 0xF) - 8
-            vals.append(c * uu)
-        return vals
+    def xb_word(w, uu):
+        # XeBit4 q_pack word: low nibbles of bytes 0..3 are K 0..3, high nibbles
+        # of bytes 0..3 are K 4..7 (interleaved layout, same as q4o_unpack).
+        lows = [((w >> (8 * b)) & 0xF) - 8 for b in range(4)]
+        highs = [((w >> (8 * b + 4)) & 0xF) - 8 for b in range(4)]
+        return [v * uu for v in lows + highs]
     # decode weights via our kernel formula
     def dec32(w0, w1, w2, w3, ul, uh):
-        return xb_word(w0, 0, ul) + xb_word(w0, 16, ul) + xb_word(w1, 0, ul) + xb_word(w1, 16, ul) + \
-               xb_word(w2, 0, uh) + xb_word(w2, 16, uh) + xb_word(w3, 0, uh) + xb_word(w3, 16, uh)
+        return xb_word(w0, ul) + xb_word(w1, ul) + xb_word(w2, uh) + xb_word(w3, uh)
     maxerr = 0
     for n in range(N):
         # CPU dequant weight matrix

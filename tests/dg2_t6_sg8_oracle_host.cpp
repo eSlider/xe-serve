@@ -3,10 +3,11 @@
 //
 // Numeric oracle for the DG2 SG8 T6 kernels (acm_g10 / pci 0x5690):
 //   /oracle/host <qwen4_ops.bin> <qwen4_i8_tiers.bin> <qwen4_multislot.bin>
-// Checks W8A16 LM head (M=1/8 direct + M=29 packed ms), BF16 pack+GEMM (t32),
-// BF16 lm_head + softcap, W8A8 legacy LM head, XeBit4 dense prefill (pack+xq),
-// and XeBit4 dense decode m1/m8/m16 SG8 overrides against CPU models.
-// M-invariance: compares row 0 across M=1/8/29 (tolerance) and reports bitwise.
+// Checks W8A16 LM head (M=1/8 direct + M=29 packed ms), BF16 pack+GEMM (t32/t64,
+// including partial-subgroup N=257), BF16 lm_head + softcap, W8A8 legacy LM head,
+// XeBit4 dense prefill (pack+xq), and XeBit4 dense decode m1/m4/m8/m16 SG8
+// overrides against CPU models. M-invariance: compares row 0 across M=1/8/29
+// (tolerance) and reports bitwise.
 // Docker only, discrete Arc A770/A770M only.
 
 #include <level_zero/ze_api.h>
@@ -300,10 +301,11 @@ int main(int argc, char** argv) {
         std::vector<uint32_t> Wv; pack_vnni16(Wq, V, H, Wv);
         void* dW = D.alloc(Wv.size() * 4); void* dSc = D.alloc(Wsc.size() * 4);
         D.copy(dW, Wv.data(), Wv.size() * 4); D.copy(dSc, Wsc.data(), Wsc.size() * 4);
-        std::vector<float> got_m1;
+        std::vector<float> got_m1, got_m8;
+        std::vector<uint16_t> X8((size_t)8 * H);
+        for (auto& v : X8) v = f32_to_bf16(rnd_sym());
         for (int M : {1, 8}) {
-            std::vector<uint16_t> X((size_t)M * H);
-            for (auto& v : X) v = f32_to_bf16(rnd_sym());
+            std::vector<uint16_t> X(X8.begin(), X8.begin() + (size_t)M * H);
             std::vector<float> ref((size_t)M * V), got((size_t)M * V);
             for (int m = 0; m < M; ++m) for (int v = 0; v < V; ++v) {
                 float acc = 0.0f;
@@ -325,7 +327,19 @@ int main(int argc, char** argv) {
             std::printf("[W8A16 lm_head row M=%d V=%d H=%d]\n", M, V, H);
             failures += compare_f32("logits", got, ref, 2e-5);
             if (M == 1) got_m1 = got;
+            else got_m8 = got;
             zeKernelDestroy(k);
+        }
+        {
+            double mx = 0.0; int diff = 0;
+            for (int v = 0; v < V; ++v) {
+                double ad = std::fabs((double)got_m1[v] - (double)got_m8[v]);
+                mx = std::max(mx, ad);
+                if (got_m1[v] != got_m8[v]) ++diff;
+            }
+            std::printf("  M-invariance W8A16 row M=1 vs M=8 row0: %s (diff=%d/%d max_abs=%.3e)\n",
+                        diff ? "FAIL" : "PASS", diff, V, mx);
+            failures += diff ? 1 : 0;
         }
     }
 
@@ -471,12 +485,14 @@ int main(int argc, char** argv) {
                 const int sh = (j32 & 1) ? 8 : 0;
                 const int ul = ((u16 >> sh) & 0xF) + 1;
                 const int uh = ((u16 >> (sh + 4)) & 0xF) + 1;
-                const int us[2] = {ul, uh};
-                for (int half = 0; half < 2; ++half) for (int wr = 0; wr < 2; ++wr) {
-                    const uint32_t word = q[(size_t)(4 * j32 + 2 * half + wr) * N + n];
-                    for (int j = 0; j < 8; ++j) {
-                        int nib = (int)((word >> (4 * j)) & 0xF) - 8;
-                        Wn[j32 * 32 + half * 16 + wr * 8 + j] = nib * us[half];
+                for (int wr = 0; wr < 4; ++wr) {
+                    const uint32_t word = q[(size_t)(4 * j32 + wr) * N + n];
+                    const int sc = (wr < 2) ? ul : uh;
+                    for (int b = 0; b < 4; ++b) {
+                        const int lo = (int)((word >> (8 * b)) & 0xF) - 8;
+                        const int hi = (int)((word >> (8 * b + 4)) & 0xF) - 8;
+                        Wn[j32 * 32 + wr * 8 + b] = lo * sc;
+                        Wn[j32 * 32 + wr * 8 + 4 + b] = hi * sc;
                     }
                 }
             }
@@ -517,9 +533,9 @@ int main(int argc, char** argv) {
         zeKernelDestroy(k);
     }
 
-    // ---- 6. XeBit4 dense decode SG8 m1/m8/m16 (M=8,N=32,K=128) ----
+    // ---- 6. XeBit4 dense decode SG8 m1/m4/m8 (M=1..8,N=32,K=128) ----
     {
-        const int M = 8, N = 32, K = 128;
+        const int N = 32, K = 128;
         std::vector<uint32_t> q((size_t)(K / 8) * N);
         std::vector<uint16_t> u((size_t)(K / 64) * N);
         for (auto& v : q) v = rnd();
@@ -527,7 +543,8 @@ int main(int argc, char** argv) {
         std::vector<float> dr((size_t)N), bias((size_t)N);
         for (auto& v : dr) v = 0.01f + 0.05f * (rnd() & 0xFF) / 255.0f;
         for (auto& v : bias) v = rnd_sym() * 0.1f;
-        std::vector<uint16_t> X((size_t)M * K), Yref((size_t)M * N), Ygot((size_t)M * N);
+        const int M = 8;
+        std::vector<uint16_t> X((size_t)M * K), Yref((size_t)M * N);
         for (auto& v : X) v = f32_to_bf16(rnd_sym());
         for (int n = 0; n < N; ++n) {
             for (int m = 0; m < M; ++m) {
@@ -553,22 +570,118 @@ int main(int argc, char** argv) {
         }
         void* dQ = D.alloc(q.size() * 4); void* dU = D.alloc(u.size() * 2);
         void* dDr = D.alloc(dr.size() * 4); void* dB = D.alloc(bias.size() * 4);
-        void* dX = D.alloc(X.size() * 2); void* dY = D.alloc(Ygot.size() * 2);
+        void* dX = D.alloc(X.size() * 2); void* dY = D.alloc((size_t)M * N * 2);
         D.copy(dQ, q.data(), q.size() * 4); D.copy(dU, u.data(), u.size() * 2);
         D.copy(dDr, dr.data(), dr.size() * 4); D.copy(dB, bias.data(), bias.size() * 4);
         D.copy(dX, X.data(), X.size() * 2);
-        const int use_sk16 = (N <= 4096 && K >= 2048) ? 1 : 0;
-        (void)use_sk16;
+        std::vector<uint16_t> got1;
+        for (int Mtest : {1, 4, 8}) {
+            const int sk = (N <= 4096 && K >= 2048) ? 16 : 4;
+            (void)sk;
+            const char* kn = Mtest == 1 ? "qwen4_x4_bf16_dpas_m1_sk4_n2" :
+                             (Mtest <= 4 ? "qwen4_x4_bf16_dpas_m4_sk4_n2" : "qwen4_x4_bf16_dpas_m8_sk4_n2");
+            int m = Mtest, n = N, kk = K;
+            void *p0=dX,*p1=dQ,*p2=dU,*p3=dDr,*p4=dB,*p5=dY;
+            auto k = get_kernel(m_ops, kn,
+                {{&p0,8},{&p1,8},{&p2,8},{&p3,8},{&p4,8},{&p5,8},{&m,4},{&n,4},{&kk,4}}, 128,1,1);
+            ze_group_count_t gc{(uint32_t)((N + 31) / 32), 1, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), kn);
+            D.exec();
+            std::vector<uint16_t> Ygot((size_t)Mtest * N);
+            D.copy(Ygot.data(), dY, Ygot.size() * 2);
+            std::vector<uint16_t> rr(Yref.begin(), Yref.begin() + (size_t)Mtest * N);
+            char label[128];
+            std::snprintf(label, sizeof label, "dense decode %s M=%d", kn, Mtest);
+            failures += compare_bf16(label, Ygot, rr, 2e-2, 2e-2);
+            if (Mtest == 1) got1 = Ygot;
+            else {
+                int diff = 0; double mx = 0.0;
+                for (int i = 0; i < N; ++i) {
+                    if (Ygot[i] != got1[i]) ++diff;
+                    mx = std::max(mx, std::fabs((double)bf16_to_f32(Ygot[i]) - (double)bf16_to_f32(got1[i])));
+                }
+                std::printf("  M-invariance dense M=1 vs M=%d row0: %s (diff=%d/%d max_abs=%.3e)\n",
+                            Mtest, diff ? "FAIL" : "PASS", diff, N, mx);
+                failures += diff ? 1 : 0;
+            }
+            zeKernelDestroy(k);
+        }
+    }
+
+
+    // ---- 7. BF16 partial last subgroup (router N=257) t32/t64 ----
+    for (int tc = 0; tc < 2; ++tc) {
+        const int M = tc == 0 ? 29 : 65, N = 257, K = 256;
+        const char* kname = tc == 0 ? "qwen4_bf16_gemm_sg8_t32" : "qwen4_bf16_gemm_sg8_t64";
+        const int mtile = tc == 0 ? 32 : 64;
+        std::vector<uint16_t> X((size_t)M * K), W((size_t)N * K), Yref((size_t)M * N), Ygot((size_t)M * N);
+        for (auto& v : X) v = f32_to_bf16(rnd_sym());
+        for (auto& v : W) v = f32_to_bf16(rnd_sym());
+        for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int kx = 0; kx < K; ++kx)
+                acc = std::fma(bf16_to_f32(X[(size_t)m * K + kx]), bf16_to_f32(W[(size_t)n * K + kx]), acc);
+            Yref[(size_t)m * N + n] = f32_to_bf16(acc);
+        }
+        std::vector<uint32_t> Ap; pack_bf16(X, M, K, Ap);
+        void* dX = D.alloc(X.size() * 2); void* dA = D.alloc(Ap.size() * 4);
+        void* dW = D.alloc(W.size() * 2); void* dY = D.alloc(Ygot.size() * 2);
+        D.copy(dX, X.data(), X.size() * 2); D.copy(dW, W.data(), W.size() * 2);
+        {
+            int m = M, kk = K;
+            auto pk = get_kernel(m_ops, "qwen4_bf16_pack_sg8",
+                {{&dX,8},{&dA,8},{&m,4},{&kk,4}}, 64,1,1);
+            ze_group_count_t pg{(uint32_t)(((M + 63) / 64) * (K >> 4)), 1, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, pk, &pg, nullptr, 0, nullptr), "pack bf16 partial");
+            D.exec(); zeKernelDestroy(pk);
+        }
         int m = M, n = N, kk = K;
-        void *p0=dX,*p1=dQ,*p2=dU,*p3=dDr,*p4=dB,*p5=dY;
-        auto k = get_kernel(m_ops, "qwen4_x4_bf16_dpas_m8_sk4_n2",
-            {{&p0,8},{&p1,8},{&p2,8},{&p3,8},{&p4,8},{&p5,8},{&m,4},{&n,4},{&kk,4}}, 128,1,1);
-        ze_group_count_t gc{(uint32_t)((N + 31) / 32), 1, 1};
-        check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), "x4 decode m8");
+        auto gk = get_kernel(m_ops, kname,
+            {{&dA,8},{&dW,8},{&dY,8},{&m,4},{&n,4},{&kk,4}}, 128,1,1);
+        ze_group_count_t gc{(uint32_t)((N + 127) / 128), (uint32_t)((M + mtile - 1) / mtile), 1};
+        check(zeCommandListAppendLaunchKernel(D.list, gk, &gc, nullptr, 0, nullptr), "bf16 gemm partial");
         D.exec();
         D.copy(Ygot.data(), dY, Ygot.size() * 2);
-        std::printf("[XeBit4 dense decode SG8 m8_sk4 M=8 N=32 K=128]\n");
+        std::printf("[BF16 partial-N %s M=%d N=%d K=%d]\n", kname, M, N, K);
         failures += compare_bf16("Y", Ygot, Yref, 2e-2, 2e-2);
+        zeKernelDestroy(gk);
+    }
+
+    // ---- 8. BF16 lm_head SG8 partial last subgroup (V=257) ----
+    {
+        const int M = 29, V = 257, H = 256;
+        std::vector<uint16_t> X((size_t)M * H), W((size_t)V * H);
+        std::vector<float> Cgot((size_t)M * V), CrefF((size_t)M * V);
+        for (auto& v : X) v = f32_to_bf16(rnd_sym());
+        for (auto& v : W) v = f32_to_bf16(rnd_sym());
+        for (int m = 0; m < M; ++m) for (int v = 0; v < V; ++v) {
+            float acc = 0.0f;
+            for (int kx = 0; kx < H; ++kx)
+                acc = std::fma(bf16_to_f32(X[(size_t)m * H + kx]), bf16_to_f32(W[(size_t)v * H + kx]), acc);
+            CrefF[(size_t)m * V + v] = acc;
+        }
+        std::vector<uint32_t> Ap; pack_bf16(X, M, H, Ap);
+        void* dX = D.alloc(X.size() * 2); void* dA = D.alloc(Ap.size() * 4);
+        void* dW = D.alloc(W.size() * 2); void* dC = D.alloc(Cgot.size() * 4);
+        D.copy(dX, X.data(), X.size() * 2); D.copy(dW, W.data(), W.size() * 2);
+        {
+            int m = M, h = H;
+            auto pk = get_kernel(m_ops, "qwen4_bf16_pack_sg8",
+                {{&dX,8},{&dA,8},{&m,4},{&h,4}}, 64,1,1);
+            ze_group_count_t pg{(uint32_t)(((M + 63) / 64) * (H >> 4)), 1, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, pk, &pg, nullptr, 0, nullptr), "pack lmh partial");
+            D.exec(); zeKernelDestroy(pk);
+        }
+        int m = M, v = V, h = H; float softcap = 0.0f;
+        void *p0=dA,*p1=dW,*p2=dC;
+        auto k = get_kernel(m_ops, "lm_head_bf16_xmx_f32_sg8",
+            {{&p0,8},{&p1,8},{&p2,8},{&m,4},{&v,4},{&h,4},{&softcap,4}}, 128,1,1);
+        ze_group_count_t gc{(uint32_t)((V + 127) / 128), (uint32_t)((M + 31) / 32), 1};
+        check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), "bf16 lmh partial");
+        D.exec();
+        D.copy(Cgot.data(), dC, Cgot.size() * 4);
+        std::printf("[BF16 lm_head partial M=%d V=%d H=%d]\n", M, V, H);
+        failures += compare_f32("logits", Cgot, CrefF, 2e-5);
         zeKernelDestroy(k);
     }
 
