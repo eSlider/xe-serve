@@ -5155,7 +5155,10 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
             l0_.launch(k_fwht128_actq16_, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
             int M2 = 2 * M, dump2 = 2;
             ze_kernel_handle_t k = (M2 <= 8) ? k_x3_dpas_m8_128_ : k_x3_dpas_m16_128_;
-            l0_.launch(k, (uint32_t)((lin.N + 31) / 32), 1, 1, 128, 1, 1,
+            // DG2 SG8 build: 4 K-split x 2 N subgroups x 8 lanes = 64 threads (same tile/grid);
+            // Xe2 SG16 build keeps 8 x 16 = 128 threads.
+            const uint32_t lx = (l0_.arch_tag_ == "acm_g10") ? 64u : 128u;
+            l0_.launch(k, (uint32_t)((lin.N + 31) / 32), 1, 1, lx, 1, 1,
                        d_xi8_, lin.q_pack, lin.u_pack, d_sx_, lin.d_row, lin.bias_corr, out, d_ci32_dummy_, M2, lin.N, lin.K, dump2);
             return;
         }
@@ -5183,9 +5186,15 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
         else if (M <= 64)       { k = k_x3_dpas_m64_;     sg_m = 64;  wg_n = 16; }
         else if (lin.N <= 5120) { k = k_x3_dpas_m128_wg8_;sg_m = 128; wg_n = 8; }
         else                    { k = k_x3_dpas_m128_;    sg_m = 128; wg_n = 16; }
-        uint32_t lx = sk4 ? 128u : (uint32_t)(wg_n * 16);
+        // DG2 SG8 kernels: every dense tile is 32 columns wide with 8 subgroups of 8 lanes
+        // (64 threads): smallm/m64 split K over 4/2 or 2/4 subgroups, m128 uses K_SPLIT=2,
+        // WG_N=4; SLM partial sums stay <= 32 KiB. Xe2 SG16 geometry is unchanged.
+        const bool x3_dg2 = (l0_.arch_tag_ == "acm_g10");
+        const uint32_t tile_n = x3_dg2 ? 32u : (uint32_t)(wg_n * 16);
+        const uint32_t lx = x3_dg2 ? (sk4 ? 64u : (sg_m == 64 ? 64u : 32u))
+                                   : (sk4 ? 128u : (uint32_t)(wg_n * 16));
         int dump0 = 0;
-        l0_.launch(k, (uint32_t)((lin.N + wg_n * 16 - 1) / (wg_n * 16)), (uint32_t)((M + sg_m - 1) / sg_m), 1, lx, 1, 1,
+        l0_.launch(k, (uint32_t)((lin.N + tile_n - 1) / tile_n), (uint32_t)((M + sg_m - 1) / sg_m), 1, lx, 1, 1,
                    xi8_in, lin.q_pack, lin.u_pack, sx_in, lin.d_row, lin.bias_corr, out, d_ci32_dummy_, M, lin.N, lin.K, dump0);
         return;
     }

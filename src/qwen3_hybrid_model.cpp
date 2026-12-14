@@ -1826,8 +1826,11 @@ void Qwen3HybridEngine::launch_dense_linear_prequant(const Q3PackedLinear& lin, 
         else if (M <= 64)       { k_dpas = k_x3_dpas_m64_;      sg_m = 64;  wg_n = 16; }
         else if (lin.N <= 5120) { k_dpas = k_x3_dpas_m128_wg8_; sg_m = 128; wg_n = 8;  }
         else                    { k_dpas = k_x3_dpas_m128_;     sg_m = 128; wg_n = 16; }
-        uint32_t lx = small_sk4 ? 128u : (uint32_t)(wg_n * 16);
-        uint32_t gx = (uint32_t)((lin.N + wg_n * 16 - 1) / (wg_n * 16));
+        const bool x3_dg2 = (l0_.arch_tag_ == "acm_g10");
+        const uint32_t tile_n = x3_dg2 ? 32u : (uint32_t)(wg_n * 16);
+        uint32_t lx = x3_dg2 ? (small_sk4 ? 64u : (sg_m == 64 ? 64u : 32u))
+                             : (small_sk4 ? 128u : (uint32_t)(wg_n * 16));
+        uint32_t gx = (uint32_t)((lin.N + tile_n - 1) / tile_n);
         uint32_t gy = (uint32_t)((M + sg_m - 1) / sg_m);
         int dump = 0;
         l0_.launch(k_dpas, gx, gy, 1, lx, 1, 1,
@@ -1973,8 +1976,16 @@ void Qwen3HybridEngine::launch_dense_linear(const Q3PackedLinear& lin, void* x, 
         k_dpas = b3 ? k_x3_dpas_m128_ : k_dpas_m128_;
         wg_n = 16;
     }
-    const uint32_t lx = (wg_n <= 2) ? 128u : (uint32_t)(wg_n * 16); // split-K tiles: 4x2 or 8x1 = 8 subgroups = 128 threads
-    const uint32_t gx = (uint32_t)((lin.N + wg_n * 16 - 1) / (wg_n * 16));
+    const bool x3_dg2 = b3 && (l0_.arch_tag_ == "acm_g10");
+    // Xe2 SG16 split-K tiles: 4x2 or 8x1 = 8 subgroups = 128 threads.
+    // DG2 SG8 XeBit3 split-K tiles run 64 threads (8 subgroups of 8 lanes); the
+    // m64/m128 tall tiles run 16/32 threads (2/4 subgroups) over the same 32-column
+    // work-group width so the grid spreads across all Xe cores without SLM.
+    const uint32_t tile_n = x3_dg2 ? ((wg_n == 1) ? 16u : 32u) : (uint32_t)(wg_n * 16);
+    const bool x3_small = (M <= max_decode_batch_) || (plan.tile_rows < 64);
+    const uint32_t lx = x3_dg2 ? (x3_small ? 64u : (plan.tile_rows == 64 ? 64u : 32u))
+                               : ((wg_n <= 2) ? 128u : (uint32_t)(wg_n * 16));
+    const uint32_t gx = (uint32_t)((lin.N + tile_n - 1) / tile_n);
     const uint32_t gy = (uint32_t)((plan.rows + plan.tile_rows - 1) / plan.tile_rows);
     const int dump = a16 ? 2 : 0; // 2: the kernel recombines the two digit rows of each token
     l0_.launch(k_dpas, gx, gy, 1, lx, 1, 1,
