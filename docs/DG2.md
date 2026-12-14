@@ -512,3 +512,44 @@ QSA=23.86 MoE=405.81 LMH=2.37` (run 3: `684.60ms | PLE=9.97 HC=169.88
 GDN=70.72 QSA=23.80 MoE=407.85 LMH=2.39`). Warm prefill is faster than the T1
 baseline (39.4 tok/s) and decode matches (~15.6 tok/s); the gain is from main's
 W8G32 HC path plus serving optimizations.
+
+## T4 (#67): native SG8 W8G32 Hyper-Connection prefill/decode
+
+`kernels/dg2_hc_sg8.h` (included from `qwen4_i8_tiers.cl` only for
+`XE_TARGET_DG2`, after `#undef`ing the SG16 shim macros) replaces the seven
+active `hc=8g32` SG16 HC kernels with SG8 native-DPAS bodies under the same
+names; Xe2 builds keep the original SG16 kernels (48-kernel gate unchanged).
+
+- `qwen4_hc_down_w8g32_pre_s16`: grid `(N/16, ceil(M/8))`, local 128 =
+  8 K-splits x 2 N-halves; 32 KiB SLM stages the 8-row A tile cooperatively
+  (8 streams x 8 rows x 256 BF16) per chunk; packed SG8 weights
+  `[N/8, K/32, 8, 8]` (see `i8_pack_vnni_sg8`) are read with one SG8
+  `intel_sub_group_block_read8` per K32 block. Works for all M on DG2, so the
+  old shimmed 64M/256N prefill branches are not used there.
+- `qwen4_hc_up_w8g32_pre_v3`: grid `(H/32, ceil(M/32))`, local 128 =
+  4 streams x 4 H-blocks of 8; 32 KiB A staging + 16 KiB sigmoid exchange;
+  SG8 packed weights; K_lr 256/320.
+- Decode/verify `down_w8g32_dec_sk4` (+ `_m16`) and
+  `up_w8g32_dec_fast_sk4_m1/m8/m16`: grid/local unchanged (`4*N/16`, local
+  128; `H/32`, local 128) with 16 SG8 per WG; M=1 uses the same M=8 chain with
+  zero rows 1..7 (bit-identical M=1/8/16 rows); FWHT-128 `rot_out` is done
+  in SG8.
+- On `acm_g10` all seven SG8 HC kernels report `spillMemSize=0
+  privateMemSize=0` and emit `dpas.8x8 (8|M0)`; Xe2 builds keep the SG16
+  kernels unchanged.
+
+Oracle: `tests/dg2_hc_dpas_oracle.sh` (`tests/dg2_hc_dpas_oracle_host.cpp`,
+`tests/Dockerfile.hc_dpas`) builds the 128-GRF `acm_g10` module and checks
+prefill M=29 down/up and decode chains M=1/8/16 against a CPU W8G32 model,
+plus bit-exact M-invariance of row 0 (all PASS on the A770M, 0 spills).
+The script exposes only the dGPU render node (`pci 0x5690`).
+
+A770M XeBit3, flags `--kv-quant int8 --max-seq 8192 --moe-cache-slots auto
+--moe-host-gb 14 --no-vision`, 29-token prompt "Say hello in one short
+sentence.", `max_tokens=32`, same hot profile: warm prefill **138.2 t/s**
+(209.9 ms, was 78.9 t/s / 367 ms under `XE_SERVE_PROFILE=1` baseline) and
+decode **18.87 t/s** (was 16.44 t/s); output unchanged
+`"Hello! It's great to meet you."`. `[PROFILE M=29]` HC phase dropped from
+**169.9-178.4 ms to 34.4-34.9 ms** (`tot` 367 -> 229 ms); isolated
+immediate-list GPU times (80 mixes) are ~0.10 ms down + ~0.07 ms up +
+~0.05 ms combine (~18 ms total). A 1631-token prompt prefills at 148 t/s.

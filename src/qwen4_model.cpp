@@ -2026,7 +2026,9 @@ Q4Linear upload_bf16_rows_as_int8_g32_vnni(L0Runtime& l0, const uint16_t* rows, 
     lin.had_block = 0;
     lin.K = K;
     lin.N = N;
-    auto qv = i8tiers::i8_pack_vnni(q.data(), N, K);
+    // DG2 SG8 HC kernels read the [N/8, K/32, 8, 8] VNNI tile order.
+    auto qv = (l0.arch_tag_ == "acm_g10") ? i8tiers::i8_pack_vnni_sg8(q.data(), N, K)
+                                          : i8tiers::i8_pack_vnni(q.data(), N, K);
     lin.q_pack = l0.alloc_device(qv.size() * sizeof(uint32_t), 64);
     lin.s_g32  = l0.alloc_device(s_g32.size() * sizeof(uint16_t), 64);
     l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));
@@ -6086,11 +6088,16 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                     }();
                     static const bool no_hc_g32_fast = env_flag_on("XE_HC_G32_NO_FAST");
                     static const bool no_hc_m32_n256 = env_flag_on("XE_HC_NO_M32_N256");
+                    // DG2 replaces the SG16 W8G32 prefill kernels with native SG8 DPAS bodies
+                    // under the same names; they handle all M from the 8-row/32-row tiles, so
+                    // route long-M through them too instead of the shimmed 64M/256N paths.
+                    const bool hc_dg2_sg8 = (l0_.arch_tag_ == "acm_g10");
                     l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
                                hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
                                d_hc_norm_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
-                    if (ms <= hc_s16_max_m_g32) {
-                        l0_.launch(k_hc_down_w8g32_pre_s16_, (uint32_t)((hc.down_proj.N + 15) / 16), (uint32_t)((ms + 7) / 8), 1, 64, 1, 1,
+                    if (hc_dg2_sg8 || ms <= hc_s16_max_m_g32) {
+                        const uint32_t hc_dn_lx = hc_dg2_sg8 ? 128u : 64u;
+                        l0_.launch(k_hc_down_w8g32_pre_s16_, (uint32_t)((hc.down_proj.N + 15) / 16), (uint32_t)((ms + 7) / 8), 1, hc_dn_lx, 1, 1,
                                    d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32,
                                    d_hc_partial_inj_, d_hc_lr_, io_s,
                                    ms, hc.down_proj.N, hc.down_proj.K, hi);
@@ -6113,12 +6120,15 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                                    d_hc_partial_inj_, d_hc_lr_, io_s,
                                    ms, hc.down_proj.N, hc.down_proj.K, hi);
                     }
-                    if (ms > hc_s16_max_m_g32 && !no_hc_g32_fast && k_hc_up_w8g32_pre_m64_ != nullptr) {
+                    if (!hc_dg2_sg8 && ms > hc_s16_max_m_g32 && !no_hc_g32_fast && k_hc_up_w8g32_pre_m64_ != nullptr) {
                         l0_.launch(k_hc_up_w8g32_pre_m64_, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 63) / 64), 1, 256, 1, 1,
                                    d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.s_g32,
                                    d_hc_norm_, mo_s, ms, H, cfg_.hc_lowrank);
                     } else {
-                        l0_.launch(k_hc_up_w8g32_pre_v3_, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 31) / 32), 1, 256, 1, 1,
+                        // DG2 SG8 work-group covers 32 H columns with 16 SG8 (128 threads).
+                        const uint32_t hc_up_gx = hc_dg2_sg8 ? (uint32_t)((H + 31) / 32) : (uint32_t)((H + 63) / 64);
+                        const uint32_t hc_up_lx = hc_dg2_sg8 ? 128u : 256u;
+                        l0_.launch(k_hc_up_w8g32_pre_v3_, hc_up_gx, (uint32_t)((ms + 31) / 32), 1, hc_up_lx, 1, 1,
                                    d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.s_g32,
                                    d_hc_norm_, mo_s, ms, H, cfg_.hc_lowrank);
                     }

@@ -229,6 +229,28 @@ inline std::vector<uint32_t> i8_pack_vnni(const int8_t* src, int N, int K) {
     return dst;
 }
 
+// DG2/Xe1 SG8 VNNI tile order: [N/8, K/32, 8, 8] uint32 so one SG8
+// intel_sub_group_block_read8 returns all 8 K-quads (32 INT8) of an 8-column
+// tile (lane c, component r = out[r*8+c]). Same byte count as i8_pack_vnni.
+inline std::vector<uint32_t> i8_pack_vnni_sg8(const int8_t* src, int N, int K) {
+    if ((N & 7) != 0 || (K & 31) != 0) {
+        throw std::runtime_error("i8_pack_vnni_sg8 requires N % 8 == 0 and K % 32 == 0");
+    }
+    const int nb_tot = N >> 3, kb_tot = K >> 5;
+    std::vector<uint32_t> dst((size_t)nb_tot * kb_tot * 64);
+    for (int nb = 0; nb < nb_tot; ++nb) {
+        for (int kb = 0; kb < kb_tot; ++kb) {
+            uint32_t* out = dst.data() + ((size_t)nb * kb_tot + kb) * 64;
+            for (int c = 0; c < 8; ++c) {
+                for (int r = 0; r < 8; ++r) {
+                    std::memcpy(&out[r * 8 + c], src + (size_t)(nb * 8 + c) * K + kb * 32 + 4 * r, 4);
+                }
+            }
+        }
+    }
+    return dst;
+}
+
 // ---------------------------------------------------------------------------
 // K-split count of the W8A16 decode GEMV qwen4_i8_row_decode_pf. It is a function of (N, K) only, never
 // of M, so serial decode (M = 1) and speculative verify (M = 2..8) run the same DPAS chains and the same
