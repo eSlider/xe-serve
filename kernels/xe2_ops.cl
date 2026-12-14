@@ -3573,6 +3573,10 @@ inline uint g4x_tile_mask_dense(const int J, const int tl, const int8 pr, const 
            ((uint)(tl <= pr.s6) << 6) | ((uint)(tl <= pr.s7) << 7);
 }
 
+// DG2/Xe1: SLM 96 KiB > the 64 KiB per-workgroup limit (ze_device_compute_properties_t
+// maxSharedLocalMemory = 65536 on the A770 family), so the module is rejected at
+// zeModuleCreate on DG2. Gemma-4 D=512 only; excluded for acm_g10.
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemma4_attn_prefill_xmx_d512(
     global const ushort* restrict q_in,       // [M, Hq, 512] BF16
@@ -3775,6 +3779,7 @@ kernel void gemma4_attn_prefill_xmx_d512(
         #undef G4X_STORE_ROW
     }
 }
+#endif // !XE_TARGET_DG2 (gemma4_attn_prefill_xmx_d512: 96 KiB SLM)
 
 // =========================================================================
 // GQA XMX FlashAttention prefill, D = 128, BF16 KV [max_seq, Hkv, 128], dense causal (NemotronH).
@@ -4233,6 +4238,8 @@ kernel void gemma4_attn_prefill_swa_xmx_d256(
 #define G4D_VT 4096
 #define G4D_XT 2048
 
+// DG2/Xe1: SLM 80 KiB > the 64 KiB per-workgroup limit; excluded for acm_g10 (Gemma-4 D=512 only).
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void gemma4_attn_decode_xmx_d512(
     global const ushort* restrict q_in,       // [M, Hq, 512] BF16
@@ -4457,6 +4464,7 @@ kernel void gemma4_attn_decode_xmx_d512(
         #undef G4D_STORE_ROW
     }
 }
+#endif // !XE_TARGET_DG2 (gemma4_attn_decode_xmx_d512: 80 KiB SLM)
 
 // =========================================================================
 // Gemma-4 E4B decode / verify fusions (W4A8 linear path, one work group per row, Local: (256, 1, 1)).

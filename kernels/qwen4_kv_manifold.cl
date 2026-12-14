@@ -2140,7 +2140,11 @@ kernel void qwen4_qsa_xmx_prefill_v2_ki8_vmf4(Q4KI8_PRE_PARAMS, const int head_b
 
 // gqa = 12 in one pass: 24 subgroups, heads 0..11. The 48 KiB FWHT epilogue (12 heads x 8 rows x 256 BF16) fits the
 // 56 KiB of K/V/score buffers it reuses.
+// DG2/Xe1: SLM 72 KiB > the 64 KiB per-workgroup limit, so the module would be rejected at zeModuleCreate on DG2.
+// acm_g10 keeps the two-pass 8-head kernel above (qwen4_qsa_xmx_prefill_v2_ki8_vmf4), which stages the same
+// operands through the same body and produces bit-identical output.
 #define Q4KI8_G12_XT (24 * 128)
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(384, 1, 1)))
 kernel void qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g12(Q4KI8_PRE_PARAMS) {
@@ -2152,6 +2156,7 @@ kernel void qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g12(Q4KI8_PRE_PARAMS) {
     barrier(CLK_LOCAL_MEM_FENCE);
     q4ki8_xmx_prefill_v2_body(Q4KI8_PRE_ARGS, 0, slm_raw, lut_slm, 24, Q4KI8_G12_XT);
 }
+#endif // !XE_TARGET_DG2 (g12: 72 KiB SLM)
 #undef Q4KI8_G12_XT
 #undef Q4KI8_PRE_ARGS
 #undef Q4KI8_PRE_PARAMS

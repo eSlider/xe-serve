@@ -215,7 +215,12 @@ if unknown:
 for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
     if only and stem not in only: continue
     spv_saved = False
+    # ocloc device string per target: the A770 family (PCI 0x5690-0x569x) is
+    # DG2 G12, not the desktop G10; using the wrong stepping makes
+    # zeModuleCreate reject the binary at load time.
+    OCLOC_DEV = {"acm_g10": os.environ.get("XE_DG2_OCLOC_DEVICE", "0x5690")}
     for dev in DEVS:
+        ocloc_dev = OCLOC_DEV.get(dev, dev)
         out_name = f"{stem}_{dev}"
         r = subprocess.run(
             [ocloc_bin, "compile", "-file", cl_file, "-device", dev, "-64",
@@ -258,9 +263,14 @@ for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
             else:
                 raise SystemExit(f"HARD 0-SPILL GATE FAILED on {stem} ({dev}): {spills}")
         shutil.copy2(bin_path, root / f"{out_name}.bin")
-        if spv_path.exists() and not spv_saved:
-            shutil.copy2(spv_path, root / f"{stem}.spv")
-            spv_saved = True
+        if spv_path.exists():
+            # Arch-specific SPIR-V: ocloc's SPIR-V is emitted for the device it was
+            # compiled for, so keep <stem>_<dev>.spv next to the AOT binary (the
+            # portable <stem>.spv below stays the first target's).
+            shutil.copy2(spv_path, root / f"{out_name}.spv")
+            if not spv_saved:
+                shutil.copy2(spv_path, root / f"{stem}.spv")
+                spv_saved = True
         print(f"  [PASS] {stem:26s} | {dev} | {checked:2d}/{len(stats):2d} checked kernels | 0 spills | {bin_path.stat().st_size // 1024:4d} KiB")
     assert spv_saved, f"SPIR-V not emitted for {stem}"
     spv_kb = (root / (stem + ".spv")).stat().st_size // 1024

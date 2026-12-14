@@ -1297,7 +1297,9 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_bf16_gemv_s16_[m]     = l0_.get_kernel(mod_q4_128_, "qwen4_bf16_gemv_s16_m" + std::to_string(m));
     }
     k_moe_w4a8_tile64_     = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w4a8_dpas_tile64_bf16");
-    k_moe_w4a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w4a8_dpas_tile128_bf16");
+    // tile128 uses Xe2 flat LSC block reads, so the DG2/Xe1 pack omits it; every use_t128 decision already
+    // requires moe_tile_kernel(..., true) != nullptr, which then falls back to tile64.
+    k_moe_w4a8_tile128_    = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_dpas_tile128_bf16");
     k_moe_w3a8_tile128_    = l0_.get_kernel(mod_q4m_,    "qwen4_moe_w3a8_dpas_tile128_bf16");
     // Track 2: fused gate_up + SiLU*up + FWHT128 + actq8, one stamped kernel per I (slot I / 128 - 1).
     k_moe_w4a8_gu_silu_[0]    = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_w4a8_gu_silu_had128_actq8_i128");
@@ -1483,9 +1485,9 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
                     "Rebuild the kernel pack with ./kernels/build_all.sh or set XE_K8V4_XMX_PREFILL=0.");
             }
             // Single-pass gqa = 12 prefill (launch_qsa uses it only when Hq / Hkv == 12); XE_QSA_G12_SINGLE_PASS=0 keeps
-            // the two 8-head passes.
+            // the two 8-head passes. The g12 kernel needs 72 KiB SLM, so the DG2/Xe1 (64 KiB) pack omits it.
             if (env_switch("XE_QSA_G12_SINGLE_PASS", true)) {
-                k_qsa_xmx_pre_v2_asym_g12_ = l0_.get_kernel(mod_kv_mf_, "qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g12");
+                k_qsa_xmx_pre_v2_asym_g12_ = l0_.try_get_kernel(mod_kv_mf_, "qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g12");
             }
         }
     }
@@ -1630,7 +1632,9 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_up_w8a8_pre_      = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_up_w8a8_pre");
     k_i8_g128_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_g128_prefill");
     k_i8_row_pre_      = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_row_prefill");
-    k_i8_row_w8a8_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_row_w8a8_prefill");
+    // W8A8 prefill uses Xe2 flat LSC block reads, so the DG2/Xe1 pack omits it; i8_tier_uses_w8a8_pre()
+    // already requires a non-null handle and falls back to the g128 / XMX prefill paths.
+    k_i8_row_w8a8_pre_ = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_i8_row_w8a8_prefill");
     k_actq8_rows_      = l0_.get_kernel(mod_q4_128_,      "qwen4_actq8_rows");
     k_i8_moe_pre_      = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_moe_prefill");
     k_i8_moe_pre_t128_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_moe_prefill_tile128");
