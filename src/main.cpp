@@ -3187,7 +3187,8 @@ private:
             const auto& j = *active[indices[i]];
             if (!j.dflash) continue;
             const int k = j.thinking_budget.must_force_close() ? 0
-                        : std::min({dflash_k_, j.dflash->max_draft(), max_draft_k,
+                        : std::min({engine_.cfg_.qsa_index().cap_verify_draft(j.cur_pos, dflash_k_),
+                                    j.dflash->max_draft(), max_draft_k,
                                     j.req.max_tokens - j.completion_tokens - 1, engine_.max_seq_ - j.cur_pos - 2});
             k_want[i] = (int8_t)std::max(0, k);
         }
@@ -3566,7 +3567,8 @@ private:
         const auto draft_limit = [&](const Job& j) {
             if (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs()) return 0;
             const int remaining = j.req.max_tokens - j.completion_tokens;
-            return std::min({cap, mtp_k_, max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
+            return std::min({cap, engine_.cfg_.qsa_index().cap_verify_draft(j.cur_pos, mtp_k_),
+                             max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
         };
         int round_k = mtp_k_;
         if (adaptive_mtp_k_ && slots == 2 && primed_slots == 2) {
@@ -4468,7 +4470,7 @@ private:
                                     }
                                 }
                             },
-                            std::min(xe2::kAgenticTurboMaxBatch, engine_.max_decode_batch_));
+                            engine_.cfg_.qsa_index().cap_verify_rows(j->cur_pos, std::min(xe2::kAgenticTurboMaxBatch, engine_.max_decode_batch_)));
                     } catch (...) {
                         any_forced = true;
                         forced_done.emplace_back(idx, std::current_exception());
@@ -4524,16 +4526,17 @@ private:
                 engine_.select_slot(j->slot_id);
                 const bool do_sample = j->req.sampling.needs_cpu_selection();
                 int remaining = j->req.max_tokens - j->completion_tokens;
-                int k_want = std::min(mtp_k_, std::min(remaining - 1, engine_.max_seq_ - j->cur_pos - 2));
+                const int k_want = std::min({engine_.cfg_.qsa_index().cap_verify_draft(j->cur_pos, mtp_k_),
+                                             remaining - 1, engine_.max_seq_ - j->cur_pos - 2});
                 // Batched verification saves the target rows per slot. The shared
                 // scratch can still belong to the job that just finished.
                 if (restore_mtp_after_batch && j->mtp_primed)
                     engine_.copy_slot_mtp_h(j->slot_id, (int)j->mtp_last_toks.size());
                 restore_mtp_after_batch = false;
                 if (!j->mtp_primed || k_want <= 0) {
-                    // A final target-only step overwrites the hidden rows needed
-                    // to commit the preceding verify span to the live MTP cache.
-                    if (j->mtp_primed && slot_live_[(size_t)j->slot_id].valid)
+                    // A target-only step at the QSA boundary can be followed by more drafts.
+                    // Commit the preceding span before overwriting its hidden rows, even without a live prefix.
+                    if (j->mtp_primed && (remaining > 1 || slot_live_[(size_t)j->slot_id].valid))
                         engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
                                             (int)j->mtp_last_toks.size(), true, nullptr, false, false);
                     int next_tok = 0;
@@ -4544,7 +4547,7 @@ private:
                         engine_.read_all_logits(full_logits.data(), 1);
                         next_tok = xe2::verify_structured_draft_tokens(j->sampler, full_logits.data(), vocab_size, nullptr, 0,
                             j->req.sampling, *j->req.structured, eos_ids_, &j->thinking_budget).bonus;
-                    } else if (do_sample) {
+                    } else if (do_sample && !j->thinking_budget.must_force_close()) {
                         if (j->full_vocab) {
                             ensure_full_rows(1);
                             engine_.read_all_logits(full_logits.data(), 1);
@@ -4554,6 +4557,7 @@ private:
                             next_tok = j->sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, j->req.sampling);
                         }
                     }
+                    if (!j->req.structured) next_tok = j->thinking_budget.apply_step(next_tok);
                     if (slot_live_[(size_t)j->slot_id].valid) slot_live_[(size_t)j->slot_id].tokens.push_back(j->cur_tok);
                     j->mtp_primed = true;
                     j->mtp_last_toks = {next_tok};
@@ -5139,7 +5143,7 @@ static int run_qwen4_session(EngineT& engine,
                         engine.commit_verify(f_toks, f_pos[0], fm, /*defer=*/use_mtp);
                     }
                 },
-                std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_));
+                engine.cfg_.qsa_index().cap_verify_rows(pos, std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_)));
             if (step.active()) {
                 if (live_state && live_state->valid) {
                     live_state->tokens.insert(live_state->tokens.end(), step.input_tokens.begin(), step.input_tokens.end());
@@ -5167,7 +5171,8 @@ static int run_qwen4_session(EngineT& engine,
                 continue;
             }
         }
-        int k_want = use_mtp ? std::min(mtp_k, std::min(remaining - 1, engine.max_seq_ - pos - 2)) : 0;
+        const int k_want = use_mtp ? std::min({engine.cfg_.qsa_index().cap_verify_draft(pos, mtp_k),
+                                               remaining - 1, engine.max_seq_ - pos - 2}) : 0;
         if (k_want > 0) {
             auto td0 = std::chrono::steady_clock::now();
             std::vector<int> draft_toks(k_want);
@@ -5356,9 +5361,9 @@ static int run_qwen4_session(EngineT& engine,
             pos += 1 + n_acc;
             cur_tok = bonus;
         } else {
-            // With one output left there is no draft round to consume these
-            // rows. Commit them before the target overwrites its hidden state.
-            if (use_mtp && live_state && live_state->valid && !last_accepted_toks.empty())
+            // Commit pending rows before a target-only step. Drafting can resume
+            // immediately after the QSA boundary, even with prefix caching off.
+            if (use_mtp && !last_accepted_toks.empty() && (remaining > 1 || (live_state && live_state->valid)))
                 engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                    (int)last_accepted_toks.size(), true, nullptr, false, false);
             int next_tok = 0;
@@ -5399,12 +5404,11 @@ static int run_qwen4_session(EngineT& engine,
                 }
                 if (io.thinking_budget) io.thinking_budget->on_token(next_tok);
             }
-            if (live_state && live_state->valid) {
-                live_state->tokens.push_back(cur_tok);
-                if (use_mtp) {
-                    last_accepted_toks = {next_tok};
-                    last_accepted_pos = {pos};
-                }
+            if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
+            if (use_mtp) {
+                have_prefill_mtp_h = false;
+                last_accepted_toks = {next_tok};
+                last_accepted_pos = {pos};
             }
             decode_steps += 1;
             pos += 1;
@@ -5813,7 +5817,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                         df.commit_xedraft_history(f_pos[0], f_toks, fm);
                     }
                 },
-                std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_));
+                engine.cfg_.qsa_index().cap_verify_rows(pos, std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_)));
             if (step.active()) {
                 if (use_suffix) suffix.ingest(step.emitted_tokens.data(), step.emitted_tokens.size());
                 if (live_state && live_state->valid) {
@@ -5837,7 +5841,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                 continue;
             }
         }
-        const int k_cap = std::min({k_max, remaining - 1, engine.max_seq_ - pos - 2});
+        const int k_cap = std::min({engine.cfg_.qsa_index().cap_verify_draft(pos, k_max),
+                                      remaining - 1, engine.max_seq_ - pos - 2});
         if (k_cap <= 0) {
             if (prefetched_propose && !prefetched_eager) df.sync_propose();
             prefetched_propose = false;
@@ -6088,7 +6093,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         }
         const int next_pos = pos + 1 + n_acc;
         const int next_rem = max_tokens - next_gen_n;
-        const int next_k_cap = std::min({k_max, next_rem - 1, engine.max_seq_ - next_pos - 2});
+        const int next_k_cap = std::min({engine.cfg_.qsa_index().cap_verify_draft(next_pos, k_max),
+                                      next_rem - 1, engine.max_seq_ - next_pos - 2});
         const int next_k_df = std::min(k_ceiling.cap(), next_k_cap);
         if (!will_stop && next_gen_n < max_tokens && next_pos < engine.max_seq_ && next_k_cap > 0) {
             if (const int sb = cascade.budget(next_k_cap, suffix_ext_cap); sb > 0) {

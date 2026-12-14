@@ -46,4 +46,23 @@ static_assert(Q4QsaIndexGeometry{4, 2048}.kernels_support());
 static_assert(!Q4QsaIndexGeometry{2, 2048}.kernels_support() && !Q4QsaIndexGeometry{8, 2048}.kernels_support());
 static_assert(!Q4QsaIndexGeometry{4, 1024}.kernels_support());
 
+// Include the committed token at pos. Only a dense-to-sparse crossing
+// shortens the draft, regardless of the configured index geometry.
+constexpr bool check_verify_boundary(Q4QsaIndexGeometry idx, int first) {
+    for (int pos = first - 16; pos <= first + 1; ++pos) {
+        for (int k = 0; k <= 15; ++k) {
+            const int n = idx.cap_verify_draft(pos, k);
+            if (idx.cap_verify_rows(pos, k + 1) != n + 1) return false;
+            if (n < 0 || n > k) return false;
+            if ((pos < first) != (pos + n < first)) return false;
+            if (n < k && pos + n != first - 1) return false;
+        }
+    }
+    return true;
+}
+static_assert(check_verify_boundary({4, 2048}, 2051));
+static_assert(check_verify_boundary({2, 2048}, 2049));
+static_assert(Q4QsaIndexGeometry{4, 2048}.cap_verify_draft(127, 3) == 3);
+static_assert(Q4QsaIndexGeometry{4, 2048}.cap_verify_draft(8191, 7) == 7);
+
 int main() {}
