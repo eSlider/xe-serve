@@ -30,7 +30,10 @@
 #ifndef XE_DG2_DPAS_H
 #define XE_DG2_DPAS_H
 
-#if defined(XE_TARGET_DG2)
+// A module whose DG2 kernels use native SG8 XeHP DPAS overloads (the
+// `int`/`int8` A-operand forms) can define XE_DG2_NO_DPAS_SHIM before
+// including this header to opt out of the SG16 FMA emulation macros.
+#if defined(XE_TARGET_DG2) && !defined(XE_DG2_NO_DPAS_SHIM)
 
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 

@@ -6,6 +6,9 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 
 // DG2/Xe1: no LSC 2-D block reads. The header shims the builtins used below.
+// On DG2 the dense kernels below use the native XeHP SG8 int8 DPAS overloads
+// directly (no SG16 FMA shim), so opt this module out of dg2_dpas.h.
+#define XE_DG2_NO_DPAS_SHIM
 #include "dg2_block_io.h"
 #include "dg2_dpas.h"
 
@@ -322,6 +325,371 @@ kernel void xebit3_decode_fused_had64_m1(
         if (c1 < N) C_base[c1] = intel_convert_bfloat16_as_ushort(fma(t1, d1, b1));
     }
 }
+
+#if defined(XE_TARGET_DG2)
+// =========================================================================
+// 2. DG2 / Xe-HPG SG8 NATIVE XeHP INT8 K32 DPAS DENSE KERNELS
+// =========================================================================
+// IGC drops the Xe2 SG16 float/short8 DPAS builtins on DG2, but emits real
+// `dpas.8x8 (8|M0)` for the Xe-HPG SG8 int8-k32 overload:
+//   A lane l (0..7), word m (0..7): bytes = A[row m, k=4l..4l+3]
+//   B lane c (0..7), word w (0..7): bytes = B[k=4w..4w+3, column c]
+//   C lane c, word m:                sum_k A[row m, k] * B[k, column c]
+// Each subgroup therefore owns 8 output columns per DPAS tile; W3A8 XeBit3
+// B operands keep the exact unpack_k32_xebit3_s8 layout per column lane.
+//
+// Work-group tiling keeps the SG16 kernels' column footprint:
+//   SG_M rows per subgroup = 8 * R8 row blocks,
+//   NTILES x 8 columns per subgroup (2 for the 16-column small/tall tiles,
+//   1 for the 128-row tiles that are already at the 256-GRF limit),
+//   WG_N N-subgroups per work-group, optional K_SPLIT partial-K subgroups
+//   reduced through SLM (<= 32 KiB on DG2).
+// A is read as 4-byte aligned K quads (one 32-byte block read per row per
+// 32-K chunk); W_packed as one 32-byte coalesced word per row and N tile.
+// =========================================================================
+
+#define XEBIT3_DG2_REQ_SG8 __attribute__((intel_reqd_sub_group_size(8)))
+
+inline uint x3_dg2_load_w32(global const uint* W, const long row_off, const int N,
+                            const int col_base, const int lane) {
+    const int col = col_base + lane;
+    const int safe = (col < N) ? col : 0;
+    const uint v = W[row_off + safe];
+    return (col < N) ? v : 0u;
+}
+
+inline uint x3_dg2_load_u4(global const ushort* U, const long row_off, const int N,
+                           const int col_base, const int lane) {
+    const int col = col_base + lane;
+    const int safe = (col < N) ? col : 0;
+    const ushort v = U[row_off + safe];
+    return (col < N) ? (uint)v : 0u;
+}
+
+inline int8 x3_dg2_load_a8(global const char* A, const int M, const int K,
+                           const int row0, const int kbyte, const int lane) {
+    int8 a;
+    const int koff = kbyte + 4 * lane;
+    _Pragma("unroll") for (int m = 0; m < 8; ++m) {
+        const int row = row0 + m;
+        const int safe = (row < M) ? row : (M - 1);
+        const uint v = intel_sub_group_block_read(
+            (global const uint*)(A + (long)safe * K + kbyte));
+        a[m] = (row < M) ? as_int(v) : 0;
+    }
+    return a;
+}
+
+inline int8 x3_dg2_load_b(global const uint* W, const int N, const long wr_base,
+                          const int col_base, const uint u0, const uint u1, const int lane) {
+    const uint w0 = x3_dg2_load_w32(W, wr_base,              N, col_base, lane);
+    const uint w1 = x3_dg2_load_w32(W, wr_base + (long)N,    N, col_base, lane);
+    const uint w2 = x3_dg2_load_w32(W, wr_base + 2 * (long)N, N, col_base, lane);
+    return unpack_k32_xebit3_s8(w0, w1, w2, u0, u1);
+}
+
+#define XEBIT3_DG2_K_LOOP(R8, NTILES, KB_BEGIN, KB_STEP)                                          \
+    {                                                                                             \
+        const int _n_k64 = K >> 6;                                                                \
+        for (int _kb64 = (KB_BEGIN); _kb64 < _n_k64; _kb64 += (KB_STEP)) {                        \
+            const long _w_base = (long)(_kb64 * 6) * N;                                           \
+            const long _u_base = (long)_kb64 * N;                                                 \
+            uint _u4[(NTILES)];                                                                   \
+            _Pragma("unroll") for (int _t = 0; _t < (NTILES); ++_t) {                             \
+                _u4[_t] = x3_dg2_load_u4(U_packed, _u_base, N, n0 + 8 * _t, lane);                \
+            }                                                                                     \
+            {                                                                                     \
+                int8 _b[(NTILES)];                                                                \
+                _Pragma("unroll") for (int _t = 0; _t < (NTILES); ++_t) {                         \
+                    _b[_t] = x3_dg2_load_b(W_packed, N, _w_base, n0 + 8 * _t,                     \
+                                           (_u4[_t] & 0xFu) + 1u,                                 \
+                                           ((_u4[_t] >> 4) & 0xFu) + 1u, lane);                   \
+                }                                                                                 \
+                _Pragma("unroll") for (int _r = 0; _r < (R8); ++_r) {                             \
+                    const int8 _a = x3_dg2_load_a8(A_i8, M, K, m0 + 8 * _r, _kb64 * 64, lane);    \
+                    _Pragma("unroll") for (int _t = 0; _t < (NTILES); ++_t) {                     \
+                        acc[_r * (NTILES) + _t] =                                                 \
+                            intel_sub_group_i8_i8_matrix_mad_k32(_a, _b[_t],                      \
+                                                                 acc[_r * (NTILES) + _t]);        \
+                    }                                                                             \
+                }                                                                                 \
+            }                                                                                     \
+            {                                                                                     \
+                int8 _b[(NTILES)];                                                                \
+                _Pragma("unroll") for (int _t = 0; _t < (NTILES); ++_t) {                         \
+                    _b[_t] = x3_dg2_load_b(W_packed, N, _w_base + 3 * (long)N, n0 + 8 * _t,       \
+                                           ((_u4[_t] >> 8) & 0xFu) + 1u,                          \
+                                           ((_u4[_t] >> 12) & 0xFu) + 1u, lane);                  \
+                }                                                                                 \
+                _Pragma("unroll") for (int _r = 0; _r < (R8); ++_r) {                             \
+                    const int8 _a = x3_dg2_load_a8(A_i8, M, K, m0 + 8 * _r,                       \
+                                                   _kb64 * 64 + 32, lane);                        \
+                    _Pragma("unroll") for (int _t = 0; _t < (NTILES); ++_t) {                     \
+                        acc[_r * (NTILES) + _t] =                                                 \
+                            intel_sub_group_i8_i8_matrix_mad_k32(_a, _b[_t],                      \
+                                                                 acc[_r * (NTILES) + _t]);        \
+                    }                                                                             \
+                }                                                                                 \
+            }                                                                                     \
+        }                                                                                         \
+    }
+
+#define XEBIT3_DG2_EPILOGUE(R8, NTILES)                                                           \
+    _Pragma("unroll") for (int _t = 0; _t < (NTILES); ++_t) {                                     \
+        const int _col = n0 + 8 * _t + lane;                                                      \
+        if (_col < N) {                                                                           \
+            const float _dc = D_row[_col];                                                        \
+            const float _bc = (Bias != 0) ? Bias[_col] : 0.0f;                                    \
+            _Pragma("unroll") for (int _r = 0; _r < (R8); ++_r) {                                 \
+                _Pragma("unroll") for (int _q = 0; _q < 8; ++_q) {                                \
+                    const int _row = m0 + 8 * _r + _q;                                            \
+                    if (_row < M) {                                                               \
+                        const float _fv = fma((float)acc[_r * (NTILES) + _t][_q],                 \
+                                              Sx[_row] * _dc, _bc);                               \
+                        C_bf16[(long)_row * N + _col] =                                           \
+                            intel_convert_bfloat16_as_ushort(_fv);                                \
+                    }                                                                             \
+                }                                                                                 \
+            }                                                                                     \
+        }                                                                                         \
+    }
+
+#define DEFINE_XEBIT3_DG2_SMALLM(NAME, SG_M, NTILES, K_SPLIT, WG_N)                               \
+XEBIT3_DG2_REQ_SG8 kernel void NAME(                                                              \
+    global const char*   A_i8,                                                                    \
+    global const uint*   W_packed,                                                                \
+    global const ushort* U_packed,                                                                \
+    global const float*  Sx,                                                                      \
+    global const float*  D_row,                                                                   \
+    global const float*  Bias,                                                                    \
+    global ushort*       C_bf16,                                                                  \
+    global int*          C_i32,                                                                   \
+    const int M, const int N, const int K, const int dump_i32                                     \
+) {                                                                                               \
+    enum { R8 = (SG_M) / 8, NT = (NTILES) };                                                      \
+    local int slm_acc[(K_SPLIT)][(WG_N)][(SG_M)][(NTILES)][8];                                    \
+    const int lane = get_sub_group_local_id();                                                    \
+    const int sg = get_sub_group_id();                                                            \
+    const int ks = sg % (K_SPLIT);                                                                \
+    const int wn = sg / (K_SPLIT);                                                                \
+    const int m0 = get_group_id(1) * (SG_M);                                                      \
+    const int n0 = (get_group_id(0) * (WG_N) + wn) * 8 * (NTILES);                                \
+    const bool active = (m0 < M && n0 < N);                                                       \
+    int8 acc[R8 * NT];                                                                            \
+    _Pragma("unroll") for (int i = 0; i < R8 * NT; ++i) acc[i] = (int8)(0);                       \
+    if (active) {                                                                                 \
+        XEBIT3_DG2_K_LOOP(R8, NTILES, ks, K_SPLIT)                                                \
+    }                                                                                             \
+    _Pragma("unroll") for (int i = 0; i < R8; ++i) {                                              \
+        _Pragma("unroll") for (int t = 0; t < NT; ++t) {                                          \
+            _Pragma("unroll") for (int q = 0; q < 8; ++q) {                                       \
+                slm_acc[ks][wn][8 * i + q][t][lane] = acc[i * NT + t][q];                         \
+            }                                                                                     \
+        }                                                                                         \
+    }                                                                                             \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                 \
+    if (ks == 0 && active) {                                                                      \
+        if (dump_i32 == 2) {                                                                      \
+            const int M_orig = M >> 1;                                                            \
+            _Pragma("unroll") for (int t = 0; t < NT; ++t) {                                      \
+                const int col = n0 + 8 * t + lane;                                                \
+                if (col < N) {                                                                    \
+                    const float dc = D_row[col];                                                  \
+                    const float bc2 = (Bias != 0) ? Bias[col] : -0.0f;                            \
+                    _Pragma("unroll") for (int i = 0; i < R8; ++i) {                              \
+                        _Pragma("unroll") for (int q = 0; q < 4; ++q) {                           \
+                            const int orow = (m0 >> 1) + 4 * i + q;                               \
+                            if (orow < M_orig) {                                                  \
+                                int s_hi = 0, s_lo = 0;                                           \
+                                _Pragma("unroll") for (int k = 0; k < (K_SPLIT); ++k) {           \
+                                    s_hi += slm_acc[k][wn][8 * i + 2 * q][t][lane];               \
+                                    s_lo += slm_acc[k][wn][8 * i + 2 * q + 1][t][lane];           \
+                                }                                                                 \
+                                const long comb64 = ((long)s_hi << 8) + (long)s_lo;               \
+                                const float fv = fma((float)comb64, Sx[orow] * dc, bc2);          \
+                                C_bf16[(long)orow * N + col] =                                    \
+                                    intel_convert_bfloat16_as_ushort(fv);                         \
+                            }                                                                 \
+                        }                                                                     \
+                    }                                                                         \
+                }                                                                             \
+            }                                                                                 \
+            return;                                                                           \
+        }                                                                                     \
+        _Pragma("unroll") for (int t = 0; t < NT; ++t) {                                      \
+            const int col = n0 + 8 * t + lane;                                                \
+            if (col < N) {                                                                    \
+                const float dc = D_row[col];                                                  \
+                const float bc = (Bias != 0) ? Bias[col] : 0.0f;                              \
+                _Pragma("unroll") for (int i = 0; i < R8; ++i) {                              \
+                    _Pragma("unroll") for (int q = 0; q < 8; ++q) {                           \
+                        const int row = m0 + 8 * i + q;                                       \
+                        if (row < M) {                                                        \
+                            int s = 0;                                                        \
+                            _Pragma("unroll") for (int k = 0; k < (K_SPLIT); ++k)             \
+                                s += slm_acc[k][wn][8 * i + q][t][lane];                      \
+                            const float fv = (float)s * (Sx[row] * dc) + bc;                  \
+                            C_bf16[(long)row * N + col] =                                     \
+                                intel_convert_bfloat16_as_ushort(fv);                         \
+                        }                                                                     \
+                    }                                                                         \
+                }                                                                             \
+            }                                                                                 \
+        }                                                                                     \
+    }                                                                                         \
+}
+
+DEFINE_XEBIT3_DG2_SMALLM(xebit3_dpas_m8_sk4,       8, 2, 4, 2)
+DEFINE_XEBIT3_DG2_SMALLM(xebit3_dpas_m8_sk8_wgn1,  8, 2, 8, 1)
+DEFINE_XEBIT3_DG2_SMALLM(xebit3_dpas_m16_sk4,     16, 2, 4, 2)
+DEFINE_XEBIT3_DG2_SMALLM(xebit3_dpas_m16_sk8_wgn1,16, 2, 8, 1)
+DEFINE_XEBIT3_DG2_SMALLM(xebit3_dpas_m32_sk4,     32, 2, 4, 2)
+DEFINE_XEBIT3_DG2_SMALLM(xebit3_dpas_m32_sk8_wgn1,32, 2, 8, 1)
+
+#define DEFINE_XEBIT3_DG2_TALL(NAME, SG_M, NTILES, K_SPLIT, WG_N, PANEL_N)                        \
+XEBIT3_DG2_REQ_SG8 kernel void NAME(                                                              \
+    global const char*   A_i8,                                                                    \
+    global const uint*   W_packed,                                                                \
+    global const ushort* U_packed,                                                                \
+    global const float*  Sx,                                                                      \
+    global const float*  D_row,                                                                   \
+    global const float*  Bias,                                                                    \
+    global ushort*       C_bf16,                                                                  \
+    global int*          C_i32,                                                                   \
+    const int M, const int N, const int K, const int dump_i32                                     \
+) {                                                                                               \
+    enum { R8 = (SG_M) / 8, NT = (NTILES) };                                                      \
+    local int slm_acc[(K_SPLIT)][(WG_N)][(SG_M)][(NTILES)][8];                                    \
+    const int lane = get_sub_group_local_id();                                                    \
+    const int sg = get_sub_group_id();                                                            \
+    const int ks = sg % (K_SPLIT);                                                                \
+    const int wn = sg / (K_SPLIT);                                                                \
+    int gx = get_group_id(0), gy = get_group_id(1);                                               \
+    if ((PANEL_N) > 1) {                                                                          \
+        const int nx = get_num_groups(0), ny = get_num_groups(1);                                 \
+        const int flat = gy * nx + gx;                                                            \
+        const int panel = flat / ((PANEL_N) * ny);                                                \
+        const int rem = flat % ((PANEL_N) * ny);                                                  \
+        const int x0 = panel * (PANEL_N);                                                         \
+        const int pw = min((PANEL_N), nx - x0);                                                   \
+        gy = rem / pw; gx = x0 + (rem % pw);                                                      \
+    }                                                                                             \
+    const int m0 = gy * (SG_M);                                                                   \
+    const int n0 = (gx * (WG_N) + wn) * 8 * (NTILES);                                             \
+    const bool active = (m0 < M && n0 < N);                                                       \
+    int8 acc[R8 * NT];                                                                            \
+    _Pragma("unroll") for (int i = 0; i < R8 * NT; ++i) acc[i] = (int8)(0);                       \
+    if (active) {                                                                                 \
+        XEBIT3_DG2_K_LOOP(R8, NTILES, ks, K_SPLIT)                                                \
+    }                                                                                             \
+    _Pragma("unroll") for (int i = 0; i < R8; ++i) {                                              \
+        _Pragma("unroll") for (int t = 0; t < NT; ++t) {                                          \
+            _Pragma("unroll") for (int q = 0; q < 8; ++q) {                                       \
+                slm_acc[ks][wn][8 * i + q][t][lane] = acc[i * NT + t][q];                         \
+            }                                                                                     \
+        }                                                                                         \
+    }                                                                                             \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                 \
+    if (ks == 0 && active) {                                                                      \
+        _Pragma("unroll") for (int t = 0; t < NT; ++t) {                                          \
+            const int col = n0 + 8 * t + lane;                                                    \
+            if (col < N) {                                                                        \
+                const float dc = D_row[col];                                                      \
+                const float bc = (Bias != 0) ? Bias[col] : 0.0f;                                  \
+                _Pragma("unroll") for (int i = 0; i < R8; ++i) {                                  \
+                    _Pragma("unroll") for (int q = 0; q < 8; ++q) {                               \
+                        const int row = m0 + 8 * i + q;                                           \
+                        if (row < M) {                                                            \
+                            int s = 0;                                                            \
+                            _Pragma("unroll") for (int k = 0; k < (K_SPLIT); ++k)                 \
+                                s += slm_acc[k][wn][8 * i + q][t][lane];                          \
+                            const float fv = fma((float)s, Sx[row] * dc, bc);                     \
+                            C_bf16[(long)row * N + col] =                                         \
+                                intel_convert_bfloat16_as_ushort(fv);                             \
+                        }                                                                         \
+                    }                                                                             \
+                }                                                                                 \
+            }                                                                                     \
+        }                                                                                         \
+    }                                                                                         \
+}
+
+#define DEFINE_XEBIT3_DG2_TALL_PLAIN(NAME, SG_M, NTILES, WG_N, PANEL_N)                          \
+XEBIT3_DG2_REQ_SG8 kernel void NAME(                                                              \
+    global const char*   A_i8,                                                                    \
+    global const uint*   W_packed,                                                                \
+    global const ushort* U_packed,                                                                \
+    global const float*  Sx,                                                                      \
+    global const float*  D_row,                                                                   \
+    global const float*  Bias,                                                                    \
+    global ushort*       C_bf16,                                                                  \
+    global int*          C_i32,                                                                   \
+    const int M, const int N, const int K, const int dump_i32                                     \
+) {                                                                                               \
+    enum { R8 = (SG_M) / 8, NT = (NTILES) };                                                      \
+    const int lane = get_sub_group_local_id();                                                    \
+    const int sg = get_sub_group_id();                                                            \
+    int gx = get_group_id(0), gy = get_group_id(1);                                               \
+    if ((PANEL_N) > 1) {                                                                          \
+        const int nx = get_num_groups(0), ny = get_num_groups(1);                                 \
+        const int flat = gy * nx + gx;                                                            \
+        const int panel = flat / ((PANEL_N) * ny);                                                \
+        const int rem = flat % ((PANEL_N) * ny);                                                  \
+        const int x0 = panel * (PANEL_N);                                                         \
+        const int pw = min((PANEL_N), nx - x0);                                                   \
+        gy = rem / pw; gx = x0 + (rem % pw);                                                      \
+    }                                                                                             \
+    const int m0 = gy * (SG_M);                                                                   \
+    const int n0 = (gx * (WG_N) + sg) * 8 * (NTILES);                                             \
+    if (m0 >= M || n0 >= N) return;                                                               \
+    int8 acc[R8 * NT];                                                                            \
+    _Pragma("unroll") for (int i = 0; i < R8 * NT; ++i) acc[i] = (int8)(0);                       \
+    XEBIT3_DG2_K_LOOP(R8, NTILES, 0, 1)                                                           \
+    XEBIT3_DG2_EPILOGUE(R8, NTILES)                                                               \
+}
+
+DEFINE_XEBIT3_DG2_TALL(xebit3_dpas_m64_n16_wg16,  64, 2, 4, 2, 1)
+DEFINE_XEBIT3_DG2_TALL_PLAIN(xebit3_dpas_m128_n16_wg8, 128, 1, 4, 8)
+DEFINE_XEBIT3_DG2_TALL_PLAIN(xebit3_dpas_m128_n16,     128, 1, 4, 8)
+
+// 256M x 256N high-occupancy tile: one subgroup computes a 32-row x 32-column
+// tile (R8=4, NTILES=4, 128 accumulator registers); a 256-thread work-group
+// covers 128x256 (4x8 subgroups) and a 512-thread work-group 256x256
+// (8x8 subgroups), matching the engine's lx=256/512 launch geometry.
+XEBIT3_DG2_REQ_SG8 kernel void xebit3_dpas_m256_n256(
+    global const char*   A_i8,
+    global const uint*   W_packed,
+    global const ushort* U_packed,
+    global const float*  Sx,
+    global const float*  D_row,
+    global const float*  Bias,
+    global ushort*       C_bf16,
+    const int M, const int N, const int K
+) {
+    enum { R8 = 4, NT = 4 };
+    const int gx_tot = (int)get_num_groups(0);
+    const int gy_tot = (int)get_num_groups(1);
+    const int lin_wg = (int)get_group_id(1) * gx_tot + (int)get_group_id(0);
+    const int panel_n = 8;
+    const int wg_per_panel = panel_n * gy_tot;
+    const int panel_id = lin_wg / wg_per_panel;
+    const int rem = lin_wg - panel_id * wg_per_panel;
+    const int first_nx = panel_id * panel_n;
+    const int pn_w = min(panel_n, gx_tot - first_nx);
+    const int wg_y = rem / pn_w;
+    const int wg_x = first_nx + (rem - wg_y * pn_w);
+    const int sg = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+    const int m_tile = (int)(get_local_size(0) >> 1);
+    const int m0 = wg_y * m_tile + (sg >> 3) * 32;
+    const int n0 = wg_x * 256 + (sg & 7) * 32;
+    if (m0 >= M || n0 >= N) return;
+    int8 acc[R8 * NT];
+    _Pragma("unroll") for (int i = 0; i < R8 * NT; ++i) acc[i] = (int8)(0);
+    XEBIT3_DG2_K_LOOP(R8, NT, 0, 1)
+    XEBIT3_DG2_EPILOGUE(R8, NT)
+}
+#else // !XE_TARGET_DG2
 
 // =========================================================================
 // 2. SMALL-M XMX DPAS KERNELS (128-K 8r+4r loop! W3A8 + W3A16 dump_i32==2!)
@@ -871,3 +1239,4 @@ kernel void xebit3_dpas_m256_n256(
     #undef X3_256_ST2
 }
 #endif // !XE_TARGET_DG2 (xebit3 256M prefill kernel)
+#endif // XE_TARGET_DG2 dense kernels
