@@ -34,13 +34,14 @@ import add_spdx_headers  # noqa: E402
 def check_macro_self_shadowing():
     bad = []
     for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
-        r = subprocess.run(["gcc", "-E", "-P", "-x", "c", path], capture_output=True, text=True)
-        hits = re.findall(
-            r"\b(?:const\s+)?(?:int|uint|long|ulong|float|ushort|short|char|uchar|half|bool)\s+([A-Za-z_]\w*)\s*=\s*\(?\s*\1\s*\)?\s*[;,]",
-            r.stdout,
-        )
-        if hits:
-            bad.append((os.path.basename(path), hits))
+        for extra in ([], ["-DXE_TARGET_DG2"]):
+            r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *extra, path], capture_output=True, text=True)
+            hits = re.findall(
+                r"\b(?:const\s+)?(?:int|uint|long|ulong|float|ushort|short|char|uchar|half|bool)\s+([A-Za-z_]\w*)\s*=\s*\(?\s*\1\s*\)?\s*[;,]",
+                r.stdout,
+            )
+            if hits:
+                bad.append((os.path.basename(path), hits))
     if bad:
         raise AssertionError(f"OpenCL macro self-shadowing detected: {bad}")
     print("[PASS] OpenCL preprocessed macro self-shadowing check (0 issues across all kernels/*.cl)")

@@ -14,3 +14,4 @@
 
 #include "dg2_qsa_gdn_sg8.h"
 #include "dg2_hf_dpas_sg8.h"
+#include "dg2_moe_rowset_sg8.h"

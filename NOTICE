@@ -28,6 +28,16 @@ Third-party material
    constants (implemented cleanly in src/qwen4_exl3.hpp and
    kernels/qwen4_exl3.cl): based on ExLlamaV3 by turboderp and contributors,
    https://github.com/turboderp-org/exllamav3, MIT License.
+3. DG2 SG8 XeBit3 row-set MoE OpenCL kernels and 3-bit decoder
+   (kernels/dg2_moe_rowset_sg8.h, kernels/dg2_moe_xebit3_decode.h): adapted
+   from marfrit/arcint at commit
+   5648aabf6ef3a4914e0b13dbc71f080103ae0944 (v1.9.3), Apache License 2.0.
+   Source files: ggml/src/ggml-opencl/kernels/mul_mm_id_i8_sg8.cl (patches
+   0103, 0104), mul_mm_q40_i8_sg8.cl (patches 0099, 0102) and
+   mul_mm_kq_f16.cl (kernel_moe_route_tiles). The adapted files carry
+   modification notices as required by Apache-2.0 section 4(b); the
+   Apache-2.0 license text is in LICENSE. See also the T2c adaptation notes
+   in docs/DG2.md.
 
 Optional add-ons (not part of this repository, not bundled in releases)
 ------------------------------------------------------------------------

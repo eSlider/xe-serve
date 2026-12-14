@@ -114,10 +114,11 @@ TARGETS = [
          "hf_tq_decode", "hf_tq_dequant", "hf_tq_row_softmax", "hf_tq_lse_merge",
          "mlx_decode",
      )),
-    # DG2-only SG8 native-DPAS kernels (QSA/GDN/W4A8 prompt GEMM), isolated from qwen4_ops/hf_int4.
+    # DG2-only SG8 native-DPAS kernels (QSA/GDN/W4A8 prompt GEMM + T7 XeBit3 row-set MoE),
+    # isolated from qwen4_ops/hf_int4. 11 = 6 + 5 T7 row-set kernels.
     ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     6, True, None),
+     11, True, None),
     # 150 = 148 + q4_lora_a_proj_m8_bf16_f32, q4_lora_b_add_bt_m8_f32_bf16.
     # DG2 (acm_g10) adds 9 T6 SG8 kernels (bf16 pack/gemm t32/t64, bf16 lm_head,
     # W8A8 lm_head, actq pack, dense x4 t8/t16/t32) -> 159, see DEV_EXPECTED_COUNTS.
