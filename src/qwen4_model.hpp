@@ -618,6 +618,17 @@ public:
     ze_kernel_handle_t k_topk64_s2_fast_      = nullptr;
     ze_kernel_handle_t k_lm_head_actq8_       = nullptr;
     ze_kernel_handle_t k_lm_head_i8_vnni_     = nullptr;
+    // DG2 T6 SG8 native kernels (loaded only on acm_g10; Xe2 uses the SG16 kernels above).
+    ze_kernel_handle_t k_lm_head_i8_vnni_sg8_ = nullptr; // qwen4_lm_head_i8_vnni_dpas_sg8
+    ze_kernel_handle_t k_bf16_pack_sg8_       = nullptr; // qwen4_bf16_pack_sg8
+    ze_kernel_handle_t k_bf16_gemm_sg8_t32_   = nullptr; // qwen4_bf16_gemm_sg8_t32
+    ze_kernel_handle_t k_bf16_gemm_sg8_t64_   = nullptr; // qwen4_bf16_gemm_sg8_t64
+    ze_kernel_handle_t k_lm_head_bf16_xmx_sg8_= nullptr; // lm_head_bf16_xmx_f32_sg8
+    ze_kernel_handle_t k_actq_i8_pack_sg8_    = nullptr; // qwen4_actq_i8_pack_sg8
+    ze_kernel_handle_t k_dense_x4_i8_sg8_t8_  = nullptr; // qwen4_dense_x4_i8_sg8_t8
+    ze_kernel_handle_t k_dense_x4_i8_sg8_t16_ = nullptr; // qwen4_dense_x4_i8_sg8_t16
+    ze_kernel_handle_t k_dense_x4_i8_sg8_t32_ = nullptr; // qwen4_dense_x4_i8_sg8_t32
+    bool t6_dg2_ = false;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_g12_  = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_   = nullptr;
@@ -1143,6 +1154,8 @@ public:
     // Dense DPAS scratch
     void* d_xi8_ = nullptr;         // [2*M, 8192] I8
     void* d_sx_ = nullptr;          // [sx_rows_] FP32
+    void* d_sg8_pack_ = nullptr;    // DG2 T6 BF16/packed-I8 staging (<= (min(M,512)+32)*maxK*2 B)
+    size_t d_sg8_pack_bytes_ = 0;
     int sx_rows_ = 0;               // M, or hc_count * M with MTP (mtp_fc_hid_ runs 4 * M rows)
     void* d_ci32_dummy_ = nullptr;
     // int8_had128 prefill (M > 16) rotations: [max_batch_, 8192] BF16 (4 * max_batch_ rows of K = 2048 for

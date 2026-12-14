@@ -119,6 +119,8 @@ TARGETS = [
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      6, True, None),
     # 150 = 148 + q4_lora_a_proj_m8_bf16_f32, q4_lora_b_add_bt_m8_f32_bf16.
+    # DG2 (acm_g10) adds 9 T6 SG8 kernels (bf16 pack/gemm t32/t64, bf16 lm_head,
+    # W8A8 lm_head, actq pack, dense x4 t8/t16/t32) -> 159, see DEV_EXPECTED_COUNTS.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      150, True, None),
@@ -239,6 +241,13 @@ def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
             stats[kname] = (int(grf.group(1)), int(spill.group(1)) if spill else 0)
     return stats
 
+# Per-device kernel count overrides for modules whose DG2 build has a different count
+# (DG2-only headers replace some Xe2 kernels and add T6 SG8 prefill kernels).
+DEV_EXPECTED_COUNTS = {
+    ("qwen4_ops", "acm_g10"): 159,
+    ("qwen4_ops_decode128", "acm_g10"): 159,
+}
+
 ocloc_bin = os.environ.get("OCLOC", "ocloc")
 only = {x.strip() for x in os.environ.get("ONLY_STEMS", "").split(",") if x.strip()}
 DEVS = [d.strip() for d in os.environ.get("KERNEL_DEVS", "bmg_g21,bmg_g31").split(",") if d.strip()]
@@ -280,11 +289,12 @@ for stem, cl_file, opts, expected_n, check_all, dec_prefixes in TARGETS:
         bin_path = outdir / f"{out_name}.bin"
         spv_path = outdir / f"{out_name}.spv"
         stats = parse_stats(ze_info_text(bin_path.read_bytes()))
-        if len(stats) != expected_n:
+        exp_n = DEV_EXPECTED_COUNTS.get((stem, dev), expected_n)
+        if len(stats) != exp_n:
             if ALLOW_MISSING and dev in GATE_FREE:
-                print(f"  [WARN] {stem:26s} | {dev} | kernel count {len(stats)} != {expected_n} (gate relaxed)")
+                print(f"  [WARN] {stem:26s} | {dev} | kernel count {len(stats)} != {exp_n} (gate relaxed)")
             else:
-                raise SystemExit(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {expected_n}")
+                raise SystemExit(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {exp_n}")
         if check_all:
             checked = len(stats)
             spills = {k: sp for k, (_, sp) in stats.items() if sp != 0}

@@ -1253,12 +1253,14 @@ kernel void qwen4_i8_moe_prefill_tile128(
 
 // -------------------------------------------------------------------------
 // 6. W8A16 Per-Row VNNI LM-Head + Fused Argmax, M = 1..8 (128-GRF, 0-spill)
+// DG2 replaces this kernel with the native SG8 body in dg2_lmh_sg8.h.
 //    Activations stay lossless BF16 (eliminates W8A8 actq8 outlier crushing -> -84% RMSE,
 //    +2.4% WT2 Top-1, -19% KL) while weights stay standard per-row INT8 VNNI [V/16, H/32, 128]
 //    + [V] FP32 scales: 0 extra VRAM, 0 extra scale DRAM reads, 100% DFlash-2 compatible!
 //    Grid: (ceil(V / 128), 1, 1), Local: (128, 1, 1): 8 sub-groups x 16 vocab cols each.
 //    M-invariant for M = 1..8: each row r is an independent DPAS chain over kb = 0..H/32-1.
 // -------------------------------------------------------------------------
+#if !defined(XE_TARGET_DG2)
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_lm_head_row_w8a16(
     global const ushort* restrict X_bf16,     // [M, H] BF16 (lossless!)
@@ -1338,6 +1340,8 @@ kernel void qwen4_i8_lm_head_row_w8a16(
         wg_max_idx[(long)r * num_wg + wgid] = bidx;
     }
 }
+
+#endif // !XE_TARGET_DG2
 
 // 8. W8A16 VNNI Hyper-Connection (HC) Kernels — lossless BF16 activations x per-row INT8 weights!
 //    Eliminates the W8A8 actq8 quantization error (~80% of runtime-vs-sim KL gap) at 0 extra VRAM
@@ -5275,4 +5279,6 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n256(
 
 #if defined(XE_TARGET_DG2)
 #include "dg2_hc_sg8.h"
+#define DG2_LMH_SG8_I8
+#include "dg2_lmh_sg8.h"
 #endif

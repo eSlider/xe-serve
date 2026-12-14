@@ -2145,6 +2145,7 @@ Qwen4Engine::~Qwen4Engine() {
         } catch (...) {}
     }
     try {
+        if (d_sg8_pack_) { l0_.free_device(d_sg8_pack_, d_sg8_pack_bytes_); d_sg8_pack_ = nullptr; d_sg8_pack_bytes_ = 0; }
         if (d_slice_hc_stash_) { l0_.free_device(d_slice_hc_stash_, d_slice_hc_stash_bytes_); d_slice_hc_stash_ = nullptr; d_slice_hc_stash_bytes_ = 0; }
         if (d_slice_ple_stash_) { l0_.free_device(d_slice_ple_stash_, d_slice_ple_stash_bytes_); d_slice_ple_stash_ = nullptr; d_slice_ple_stash_bytes_ = 0; }
         if (d_slice_positions_) { l0_.free_device(d_slice_positions_, d_slice_positions_bytes_); d_slice_positions_ = nullptr; d_slice_positions_bytes_ = 0; }
@@ -2159,6 +2160,7 @@ Qwen4Engine::~Qwen4Engine() {
 }
 
 void Qwen4Engine::load_kernels(const std::string& kdir) {
+    t6_dg2_ = (l0_.arch_tag_ == "acm_g10");
     hc_fast_   = env_switch("XE_HC_FAST", false);
     const char* hc_fast_env = std::getenv("XE_HC_FAST");
     const bool hc_fast_zero = (hc_fast_env != nullptr && std::atoi(hc_fast_env) == 0);
@@ -2214,6 +2216,19 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_hc_up_vnni_dec_      = l0_.get_kernel(mod_q4_128_, "qwen4_hc_up_i8_vnni_dec");
     k_lm_head_actq8_       = l0_.get_kernel(mod_q4_128_, "qwen4_lm_head_actq8");
     k_lm_head_i8_vnni_     = l0_.get_kernel(mod_q4_128_, "qwen4_lm_head_i8_vnni_dpas");
+    if (t6_dg2_) {
+        // DG2 T6 SG8 native kernels live in qwen4_ops (same source builds the 256- and 128-GRF modules).
+        // get_kernel fails closed on a DG2 pack that predates T6 (no silent try_get_kernel miss).
+        k_lm_head_i8_vnni_sg8_  = l0_.get_kernel(mod_q4_, "qwen4_lm_head_i8_vnni_dpas_sg8");
+        k_bf16_pack_sg8_        = l0_.get_kernel(mod_q4_, "qwen4_bf16_pack_sg8");
+        k_bf16_gemm_sg8_t32_    = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemm_sg8_t32");
+        k_bf16_gemm_sg8_t64_    = l0_.get_kernel(mod_q4_, "qwen4_bf16_gemm_sg8_t64");
+        k_lm_head_bf16_xmx_sg8_ = l0_.get_kernel(mod_q4_, "lm_head_bf16_xmx_f32_sg8");
+        k_actq_i8_pack_sg8_     = l0_.get_kernel(mod_q4_, "qwen4_actq_i8_pack_sg8");
+        k_dense_x4_i8_sg8_t8_   = l0_.get_kernel(mod_q4_, "qwen4_dense_x4_i8_sg8_t8");
+        k_dense_x4_i8_sg8_t16_  = l0_.get_kernel(mod_q4_, "qwen4_dense_x4_i8_sg8_t16");
+        k_dense_x4_i8_sg8_t32_  = l0_.get_kernel(mod_q4_, "qwen4_dense_x4_i8_sg8_t32");
+    }
     k_topk64_s1_           = l0_.get_kernel(mod_q4_128_, "qwen4_topk64_s1");
     k_topk64_s2_           = l0_.get_kernel(mod_q4_128_, "qwen4_topk64_s2");
     k_ue_mark_bitmap_      = l0_.try_get_kernel(mod_q4_128_, "qwen4_ue_mark_bitmap");
@@ -3893,6 +3908,14 @@ void Qwen4Engine::alloc_scratch_and_kv() {
 
     // Dense DPAS scratch
     d_xi8_         = l0_.alloc_device((size_t)2 * M * max_lin_k, 64);
+    if (t6_dg2_) {
+        // DG2 T6 staging for BF16 DPAS pack and packed INT8 dense activations. Sized for at most
+        // 512 rows per chunk (64-row aligned padding) so long prefill chunks are processed in slices.
+        const size_t pack_rows = std::min<size_t>((size_t)M, 512u);
+        const size_t pack_rows_pad = (pack_rows + 63u) & ~(size_t)63u;
+        d_sg8_pack_bytes_ = pack_rows_pad * (size_t)max_lin_k * 2u;
+        d_sg8_pack_ = l0_.alloc_device(d_sg8_pack_bytes_, 64);
+    }
     // One FP32 scale per row. mtp_forward runs mtp_fc_hid_ over hc_count * M rows, so with MTP an M-row
     // buffer overflowed into neighbouring allocations on prefill chunks longer than M / hc_count tokens.
     sx_rows_       = cfg_.has_mtp ? cfg_.hc_count * M : M;
@@ -4983,6 +5006,33 @@ void Qwen4Engine::launch_bf16_linear(void* x, void* w, void* out, int M, int N, 
         l0_.launch(k_bf16_gemv_m_, (uint32_t)N, 1, 1, 64, 1, 1,
                    x, w, out, M, N, K);
     } else if (M > 8 && (K % 32) == 0) {
+        static const bool no_t6_sg8 = env_flag_on("XE_NO_T6_SG8");
+        if (t6_dg2_ && !no_t6_sg8) {
+            // DG2 native SG8 bf16 GEMM (PLE key/val, BF16 linear prefill): pack A to DPAS layout,
+            // then 32-row (t32) or 64-row (t64) tiles. Long chunks are sliced to 512 rows so the
+            // packed-A staging stays <= 512 * max_lin_k * 2 bytes.
+            for (int r0 = 0; r0 < M;) {
+                const int mr = std::min(512, M - r0);
+                const size_t need = (size_t)(((mr + 63) / 64) * 64) * (size_t)K * 2u;
+                if (need > d_sg8_pack_bytes_) {
+                    throw std::runtime_error("Fail-closed: DG2 SG8 BF16 pack scratch too small (need " +
+                                             std::to_string(need) + " > " + std::to_string(d_sg8_pack_bytes_) + ")");
+                }
+                void* xr = static_cast<uint16_t*>(x) + (size_t)r0 * (size_t)K;
+                void* yr = static_cast<uint16_t*>(out) + (size_t)r0 * (size_t)N;
+                const int rowblocks = ((mr + 63) / 64) * 8;
+                const uint32_t pack_gx = (uint32_t)(rowblocks / 8) * (uint32_t)(K >> 4);
+                l0_.launch(k_bf16_pack_sg8_, pack_gx, 1u, 1u, 64u, 1u, 1u, xr, d_sg8_pack_, mr, K);
+                const bool use_t64 = (mr > 32);
+                ze_kernel_handle_t k = use_t64 ? k_bf16_gemm_sg8_t64_ : k_bf16_gemm_sg8_t32_;
+                const int m_tile = use_t64 ? 64 : 32;
+                const uint32_t gx = (uint32_t)((N + 127) / 128);
+                const uint32_t gy = (uint32_t)((mr + m_tile - 1) / m_tile);
+                l0_.launch(k, gx, gy, 1u, 128u, 1u, 1u, d_sg8_pack_, w, yr, mr, N, K);
+                r0 += mr;
+            }
+            return;
+        }
         static const bool no_bf16_v2 = (std::getenv("XE_NO_BF16_V2") && std::atoi(std::getenv("XE_NO_BF16_V2")) != 0);
         if (!no_bf16_v2 && k_bf16_gemm_v2_ != nullptr && M >= 128 && N > 512) {
             // 256M x 256N (Local=512, 4 M-SGs x 8 N-SGs, 64Mx32N/SG, panel_n=8): -43.6% on large N > 512 BF16 GEMMs.
@@ -5168,6 +5218,20 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
             xr = d_dense_x_rot_;
         }
         const bool use_sk16 = (lin.N <= 4096 && lin.K >= 2048);
+        if (t6_dg2_) {
+            // DG2 native SG8 XeBit4 decode/verify (also serves the shadow lm_head_draft head).
+            // Grid/local match the SG8 prototypes: 128 threads = 16 SG8; 8-col tiles (sk16)
+            // or 32-col 4-way K-split tiles (sk4).
+            const uint32_t gx = use_sk16 ? (uint32_t)((lin.N + 7) / 8) : (uint32_t)((lin.N + 31) / 32);
+            ze_kernel_handle_t k;
+            if (M == 1)        k = use_sk16 ? k_x4_bf16_dpas_m1_sk16_ : k_x4_bf16_dpas_m1_sk4_;
+            else if (M <= 4)   k = use_sk16 ? k_x4_bf16_dpas_m4_sk16_ : k_x4_bf16_dpas_m4_sk4_;
+            else if (M <= 8)   k = use_sk16 ? k_x4_bf16_dpas_m8_sk16_ : k_x4_bf16_dpas_m8_sk4_;
+            else               k = use_sk16 ? k_x4_bf16_dpas_m16_sk16_ : k_x4_bf16_dpas_m16_sk4_;
+            l0_.launch(k, gx, 1u, 1u, 128u, 1u, 1u,
+                       xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+            return;
+        }
         if (M == 1) {
             if (use_sk16) {
                 l0_.launch(k_x4_bf16_dpas_m1_sk16_, (uint32_t)((lin.N + 15) / 16), 1u, 1u, 256u, 1u, 1u,
@@ -5243,6 +5307,44 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
     void* sx_in  = has_pre_i8 ? pre_sx  : d_sx_;
     if (!has_pre_i8) {
         l0_.launch(k_fwht128_actq_, (uint32_t)M, 1, 1, 256, 1, 1, x, signs, d_xi8_, d_sx_, lin.K);
+    }
+    {
+        static const bool no_t6_sg8 = env_flag_on("XE_NO_T6_SG8");
+        if (t6_dg2_ && !no_t6_sg8 && (lin.K & 255) == 0 && (lin.N & 7) == 0) {
+            // DG2 SG8 W4A8 dense prefill: keep d_xi8_/d_sx_ (row-major) valid for downstream
+            // consumers, pack it to xq, then run native int8 SG8 DPAS in <=512-row slices.
+            for (int r0 = 0; r0 < M;) {
+                const int mr = std::min(512, M - r0);
+                int tmm = 32;
+                ze_kernel_handle_t k = k_dense_x4_i8_sg8_t32_;
+                const int gy_n = (lin.N + 63) / 64;
+                if (((mr + 31) / 32) * gy_n < 64) {
+                    tmm = 16;
+                    k = k_dense_x4_i8_sg8_t16_;
+                    if (((mr + 15) / 16) * gy_n < 64) {
+                        tmm = 8;
+                        k = k_dense_x4_i8_sg8_t8_;
+                    }
+                }
+                const int tp = ((mr + tmm - 1) / tmm) * tmm;
+                const size_t need = (size_t)tp * (size_t)lin.K;
+                if (need > d_sg8_pack_bytes_) {
+                    throw std::runtime_error("Fail-closed: DG2 dense xq pack scratch too small (need " +
+                                             std::to_string(need) + " > " + std::to_string(d_sg8_pack_bytes_) + ")");
+                }
+                void* xi_r  = static_cast<int8_t*>(xi8_in) + (size_t)r0 * (size_t)lin.K;
+                void* sx_r  = static_cast<float*>(sx_in) + r0;
+                void* out_r = static_cast<uint16_t*>(out) + (size_t)r0 * (size_t)lin.N;
+                const int units = tp * (lin.K >> 4);
+                l0_.launch(k_actq_i8_pack_sg8_, (uint32_t)((units + 255) / 256), 1, 1, 256, 1, 1,
+                           xi_r, d_sg8_pack_, mr, lin.K, tp);
+                l0_.launch(k, (uint32_t)((mr + tmm - 1) / tmm), (uint32_t)gy_n, 1, 64, 1, 1,
+                           lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, d_sg8_pack_, sx_r, out_r,
+                           mr, lin.N, lin.K, tp);
+                r0 += mr;
+            }
+            return;
+        }
     }
     static const bool disable_m256 = env_flag_on("XE_NO_M256_DPAS");
     if (!disable_m256 && k_dpas_m256_ != nullptr && M > 64 && lin.N >= 256 &&
@@ -10525,9 +10627,24 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         uint32_t nwg = (uint32_t)((eff_V + 127) / 128);
         const int H = cfg_.hidden_size;
         if (k_ms_lmh_row_ && M > 8 && M <= kMsRows && !env_flag_on("XE_LEGACY_W8A8_LMH")) {
-            l0_.launch(k_ms_lmh_row_, nwg, (uint32_t)((M + 7) / 8), 1, 128, 1, 1,
-                       h_final, lm_head_i8_w_, lm_head_i8_sc_, d_logits_, d_wg_max_val_, d_wg_max_idx_,
-                       M, eff_V, H);
+            if (t6_dg2_) {
+                // DG2 SG8 ms kernel reads packed A and covers 32 rows per y block.
+                const int rowblocks = ((M + 63) / 64) * 8;
+                const size_t need = (size_t)rowblocks * 8u * (size_t)H * 2u;
+                if (need > d_sg8_pack_bytes_) {
+                    throw std::runtime_error("Fail-closed: DG2 LMH pack scratch too small (need " +
+                                             std::to_string(need) + " > " + std::to_string(d_sg8_pack_bytes_) + ")");
+                }
+                l0_.launch(k_bf16_pack_sg8_, (uint32_t)((rowblocks / 8) * (H >> 4)), 1, 1, 64, 1, 1,
+                           h_final, d_sg8_pack_, M, H);
+                l0_.launch(k_ms_lmh_row_, nwg, (uint32_t)((M + 31) / 32), 1, 128, 1, 1,
+                           d_sg8_pack_, lm_head_i8_w_, lm_head_i8_sc_, d_logits_, d_wg_max_val_, d_wg_max_idx_,
+                           M, eff_V, H);
+            } else {
+                l0_.launch(k_ms_lmh_row_, nwg, (uint32_t)((M + 7) / 8), 1, 128, 1, 1,
+                           h_final, lm_head_i8_w_, lm_head_i8_sc_, d_logits_, d_wg_max_val_, d_wg_max_idx_,
+                           M, eff_V, H);
+            }
         } else if (k_i8_lmh_row_ && !env_flag_on("XE_LEGACY_W8A8_LMH")) {
             for (int r0 = 0; r0 < M; r0 += 8) {
                 const int rm = std::min(8, M - r0);
@@ -10542,16 +10659,31 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         } else {
             l0_.launch(k_lm_head_actq8_, (uint32_t)M, 1, 1, 256, 1, 1,
                        h_final, d_lm_xi8_, d_lm_sx_, H);
-            for (int r0 = 0; r0 < M; r0 += 8) {
-                const int rm = std::min(8, M - r0);
-                void* xi_r = static_cast<int8_t*>(d_lm_xi8_) + (size_t)r0 * H;
-                void* sx_r = static_cast<float*>(d_lm_sx_) + r0;
-                void* lg_r = static_cast<float*>(d_logits_) + (size_t)r0 * eff_V;
-                void* mv_r = static_cast<float*>(d_wg_max_val_) + (size_t)r0 * nwg;
-                void* mi_r = static_cast<int*>(d_wg_max_idx_) + (size_t)r0 * nwg;
-                l0_.launch(k_lm_head_i8_vnni_, nwg, 1, 1, 128, 1, 1,
-                           xi_r, sx_r, lm_head_i8_w_, lm_head_i8_sc_, lg_r, mv_r, mi_r,
-                           rm, eff_V, H);
+            if (t6_dg2_) {
+                // DG2 SG8 W8A8 kernel consumes row-major d_lm_xi8_/d_lm_sx_ and covers 32 rows/launch.
+                for (int r0 = 0; r0 < M; r0 += 32) {
+                    const int rm = std::min(32, M - r0);
+                    void* xi_r = static_cast<int8_t*>(d_lm_xi8_) + (size_t)r0 * H;
+                    void* sx_r = static_cast<float*>(d_lm_sx_) + r0;
+                    void* lg_r = static_cast<float*>(d_logits_) + (size_t)r0 * eff_V;
+                    void* mv_r = static_cast<float*>(d_wg_max_val_) + (size_t)r0 * nwg;
+                    void* mi_r = static_cast<int*>(d_wg_max_idx_) + (size_t)r0 * nwg;
+                    l0_.launch(k_lm_head_i8_vnni_sg8_, nwg, (uint32_t)((rm + 31) / 32), 1, 128, 1, 1,
+                               xi_r, sx_r, lm_head_i8_w_, lm_head_i8_sc_, lg_r, mv_r, mi_r,
+                               rm, eff_V, H);
+                }
+            } else {
+                for (int r0 = 0; r0 < M; r0 += 8) {
+                    const int rm = std::min(8, M - r0);
+                    void* xi_r = static_cast<int8_t*>(d_lm_xi8_) + (size_t)r0 * H;
+                    void* sx_r = static_cast<float*>(d_lm_sx_) + r0;
+                    void* lg_r = static_cast<float*>(d_logits_) + (size_t)r0 * eff_V;
+                    void* mv_r = static_cast<float*>(d_wg_max_val_) + (size_t)r0 * nwg;
+                    void* mi_r = static_cast<int*>(d_wg_max_idx_) + (size_t)r0 * nwg;
+                    l0_.launch(k_lm_head_i8_vnni_, nwg, 1, 1, 128, 1, 1,
+                               xi_r, sx_r, lm_head_i8_w_, lm_head_i8_sc_, lg_r, mv_r, mi_r,
+                               rm, eff_V, H);
+                }
             }
         }
         l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -10566,10 +10698,27 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, (int)nwg);
     } else {
         float softcap = 0.0f;
-        uint32_t gx = (uint32_t)((eff_V + 127) / 128);
-        uint32_t gy = (uint32_t)((M + 15) / 16);
-        l0_.launch(k_lm_head_xmx_, gx, gy, 1, 64, 1, 1,
-                   h_final, lm_head_bf16_, d_logits_, M, eff_V, cfg_.hidden_size, softcap);
+        static const bool no_t6_sg8 = env_flag_on("XE_NO_T6_SG8");
+        if (t6_dg2_ && !no_t6_sg8) {
+            const int H = cfg_.hidden_size;
+            const int rowblocks = ((M + 63) / 64) * 8;
+            const size_t need = (size_t)rowblocks * 8u * (size_t)H * 2u;
+            if (need > d_sg8_pack_bytes_) {
+                throw std::runtime_error("Fail-closed: DG2 BF16 lm_head pack scratch too small (need " +
+                                         std::to_string(need) + " > " + std::to_string(d_sg8_pack_bytes_) + ")");
+            }
+            l0_.launch(k_bf16_pack_sg8_, (uint32_t)((rowblocks / 8) * (H >> 4)), 1, 1, 64, 1, 1,
+                       h_final, d_sg8_pack_, M, H);
+            const uint32_t gx = (uint32_t)((eff_V + 127) / 128);
+            const uint32_t gy = (uint32_t)((M + 31) / 32);
+            l0_.launch(k_lm_head_bf16_xmx_sg8_, gx, gy, 1, 128, 1, 1,
+                       d_sg8_pack_, lm_head_bf16_, d_logits_, M, eff_V, H, softcap);
+        } else {
+            uint32_t gx = (uint32_t)((eff_V + 127) / 128);
+            uint32_t gy = (uint32_t)((M + 15) / 16);
+            l0_.launch(k_lm_head_xmx_, gx, gy, 1, 64, 1, 1,
+                       h_final, lm_head_bf16_, d_logits_, M, eff_V, cfg_.hidden_size, softcap);
+        }
         const int argmax_wg = argmax_stage1_groups(eff_V);
         l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, (uint32_t)M, 1, 256, 1, 1,
                    d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
