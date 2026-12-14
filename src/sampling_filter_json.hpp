@@ -19,6 +19,16 @@ inline bool parse_sampling_filters(const JsonVal& body, SamplingParams& params, 
         }
         params.*option.field = static_cast<float>(value.as_double());
     }
+    if (body.has("penalty_last_n")) {
+        const auto& value = body.at("penalty_last_n");
+        if (value.type == JsonVal::Null) return true;
+        if (value.type != JsonVal::Number || !value.is_int || value.i64 < 0 ||
+            value.i64 > std::numeric_limits<int>::max()) {
+            error = "penalty_last_n must be a nonnegative integer";
+            return false;
+        }
+        params.penalty_last_n = static_cast<int>(value.i64);
+    }
     return true;
 }
 

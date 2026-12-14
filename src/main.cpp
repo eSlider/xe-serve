@@ -6482,6 +6482,7 @@ static void print_usage() {
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
+        "           [--penalty-last-n N (0 = entire response; applies to presence and frequency penalties)]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
         "  --response-history-mb N        Retained Responses history in MiB (default 512, 0 disables history)\n"
@@ -7011,6 +7012,11 @@ static int run_main(int argc, char** original_argv) {
                 throw std::runtime_error(a + " requires an integer in [0, " + std::to_string(limit->maximum) + "]");
             limit->value = static_cast<size_t>(value) * limit->unit;
             limit->from_cli = true;
+        }
+        else if (a == "--penalty-last-n") {
+            cli_sampling.penalty_last_n = parse_int(a, next_val(a, i));
+            if (cli_sampling.penalty_last_n < 0)
+                throw std::runtime_error("--penalty-last-n requires a nonnegative integer");
         }
         else if (const auto* option = xe2::sampling_filter_for_flag(a)) {
             const float value = parse_f32(a, next_val(a, i));

@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+- `--penalty-last-n N` and the OpenAI-compatible request field `penalty_last_n` let clients limit frequency and presence penalties to the last N generated tokens. The default `0` keeps the existing full-response behavior. Repetition penalties retain their existing prompt and generated history.
+
+---
+
 ## [0.15.0] - 2026-12-13
 
 > **Native EXL3 on all six engines + Glimpse v1 drafter, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz` (from `v0.15.0-rc.3`), SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797`: `87` files (`29` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 30th module `qwen3_verify_shared_kv` is optional). All `30` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.

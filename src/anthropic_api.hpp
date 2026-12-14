@@ -228,6 +228,10 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
     out = jv_obj();
 
     // Sampling and limits.
+    if (const JsonVal* v = jget(in, "penalty_last_n"); v && v->type != JsonVal::Null) {
+        err = "penalty_last_n is only supported on OpenAI-compatible endpoints";
+        return false;
+    }
     if (const JsonVal* mt = jget(in, "max_tokens"); mt && mt->type != JsonVal::Null) {
         if (mt->type != JsonVal::Number) { err = "max_tokens: must be an integer"; return false; }
         out.obj["max_tokens"] = *mt;

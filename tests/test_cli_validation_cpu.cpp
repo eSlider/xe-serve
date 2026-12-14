@@ -53,6 +53,15 @@ int main() {
             {R"({"min_p":null})", true, "null means unset, not 0"},
             {R"({})", true, "absent means default"},
             {R"({"min_p":1e400})", false, "infinity is not finite"},
+            {R"({"penalty_last_n":64})", true, "a positive integer selects a recent history"},
+            {R"({"penalty_last_n":0})", true, "zero selects the entire response"},
+            {R"({"penalty_last_n":null})", true, "null inherits the default penalty window"},
+            {R"({"penalty_last_n":-1})", false, "negative penalty windows are invalid"},
+            {R"({"penalty_last_n":64.5})", false, "fractional penalty windows are invalid"},
+            {R"({"penalty_last_n":"64"})", false, "string penalty windows are invalid"},
+            {R"({"penalty_last_n":true})", false, "boolean penalty windows are invalid"},
+            {R"({"penalty_last_n":1e400})", false, "infinite penalty windows are invalid"},
+            {R"({"penalty_last_n":2147483648})", false, "a penalty window must fit in an int"},
         };
         for (const auto& c : cases) {
             SamplingParams p;
@@ -74,6 +83,11 @@ int main() {
                   applied.presence_penalty == 1.5f && applied.frequency_penalty == 0.0f &&
                   applied.repetition_penalty == 1.0f && applied.min_p == 0.0f,
               "an accepted filter sets its own field and leaves the others alone");
+        applied.penalty_last_n = 64;
+        check(parse_sampling_filters(JsonParser::parse(R"({"penalty_last_n":null})"), applied, err) &&
+                  applied.penalty_last_n == 64, "null preserves the server's penalty window");
+        check(parse_sampling_filters(JsonParser::parse(R"({"penalty_last_n":0})"), applied, err) &&
+                  applied.penalty_last_n == 0, "an explicit zero overrides a positive server penalty window");
     }
 
     // 4. CLI flags and JSON keys are the same knob. `--repetition-penalty` on the CLI and
@@ -89,6 +103,7 @@ int main() {
     }
     check(sampling_filter_for_flag("--min_p") == nullptr, "an underscore spelling is not a CLI flag");
     check(sampling_filter_for_flag("--min-p-extra") == nullptr, "an unknown flag does not resolve to a filter");
+    check(cli_value("penalty-last-n") == CliValue::Integer, "the penalty window is an integer option for --config");
 
     // 5. Reasoning effort: the tier strings users type, and the aliases must not silently pick a tier.
     {

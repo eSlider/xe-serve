@@ -73,7 +73,7 @@ class Sampler {
     }
 
     int record(int token, const SamplingParams& p) {
-        if (p.has_penalties()) penalties_.push_generated(token);
+        if (p.has_penalties()) penalties_.push_generated(token, p);
         return token;
     }
 

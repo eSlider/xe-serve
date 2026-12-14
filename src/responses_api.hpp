@@ -144,7 +144,7 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         out.obj["max_tokens"] = *v;
     }
     for (const char* k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty",
-                          "frequency_penalty", "repetition_penalty", "typical_p", "seed",
+                          "frequency_penalty", "repetition_penalty", "penalty_last_n", "typical_p", "seed",
                           "thinking_token_budget", "reasoning_budget", "chat_template_kwargs"}) {
         if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }

@@ -516,6 +516,47 @@ void test_sampling_ranges(int port) {
     check(g_backend.last.sampling.temperature == 2.0f, "temperature 2 reaches the backend unchanged");
 }
 
+void test_penalty_window(int port) {
+    const struct { const char* path; const char* body_prefix; bool stream; } routes[] = {
+        {"/v1/completions", R"({"prompt":"a")", false},
+        {"/v1/completions", R"({"prompt":"a","stream":true)", true},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}])", false},
+        {"/v1/responses", R"({"input":"a")", false},
+    };
+    for (const auto& route : routes) {
+        const std::string prefix = route.body_prefix;
+        const int before = g_backend.calls;
+        for (const char* invalid : {"-1", "1.5", "true", "\"64\"", "2147483648"}) {
+            const auto response = request(port, route.path, prefix + ",\"penalty_last_n\":" + invalid + "}");
+            check(status_of(response) == "HTTP/1.1 400 Bad Request" &&
+                      has(response, "penalty_last_n must be a nonnegative integer"),
+                  std::string(route.path) + " rejects invalid penalty window " + invalid, response);
+        }
+        check(g_backend.calls == before, "invalid windows are rejected before calling the backend");
+
+        const struct { const char* field; int expected; } valid[] = {
+            {"", 64}, {R"(,"penalty_last_n":null)", 64}, {R"(,"penalty_last_n":0)", 0},
+            {R"(,"penalty_last_n":16)", 16},
+        };
+        for (const auto& value : valid) {
+            Client client(port);
+            client.send(post(prefix + value.field + "}", route.path));
+            const auto response = client.response();
+            if (route.stream && status_of(response) == "HTTP/1.1 200 OK")
+                check(has(client.until_closed(), "data: [DONE]"), "the streaming request completed");
+            std::lock_guard lock(g_backend.mu);
+            check(status_of(response) == "HTTP/1.1 200 OK" &&
+                      g_backend.last.sampling.penalty_last_n == value.expected,
+                  std::string(route.path) + " applies the expected penalty window", response);
+        }
+    }
+    const auto messages = request(port, "/v1/messages",
+        R"({"max_tokens":3,"messages":[{"role":"user","content":"a"}],"penalty_last_n":16})");
+    check(status_of(messages) == "HTTP/1.1 400 Bad Request" &&
+              has(messages, "penalty_last_n is only supported on OpenAI-compatible endpoints"),
+          "Messages rejects the OpenAI-compatible request override", messages);
+}
+
 // --- everything that can fail fast fails before the 200 header of a stream ---------------------------------
 
 void test_stream_prevalidation(int port) {
@@ -1007,6 +1048,11 @@ int main() {
         test_sampling_ranges(port);
     });
 
+    {
+        HttpServerConfig cfg;
+        cfg.default_sampling.penalty_last_n = 64;
+        with_server(tok, cfg, test_penalty_window);
+    }
     with_server(tok, HttpServerConfig{}, test_responses_continuation);
     {
         HttpServerConfig cfg;

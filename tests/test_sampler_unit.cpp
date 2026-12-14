@@ -36,6 +36,32 @@ int main() {
     state.apply_to_logits(row.data(), row.size(), p);
     assert(row[0] == 10.0f && row[1] == original[1]);
 
+    // Frequency and presence counts expire. Repetition still sees the prompt and all generated tokens.
+    p = {};
+    p.penalty_last_n = 2;
+    p.presence_penalty = 0.5f;
+    p.frequency_penalty = 0.25f;
+    p.repetition_penalty = 2.0f;
+    TokenPenaltyState recent;
+    recent.seed_prompt({1});
+    for (int token : {0, 2, 2}) recent.push_generated(token, p);
+    row = original;
+    recent.apply_to_logits(row.data(), row.size(), p);
+    assert((row == std::array{4.0f, -4.0f, 1.0f, 1.0f, -INFINITY}));
+    recent.push_generated(3, p);
+    row = original;
+    recent.apply_to_logits(row.data(), row.size(), p);
+    assert(row[2] == 1.25f && row[3] == -0.25f);
+    recent.push_generated(0, p);
+    row = original;
+    recent.apply_to_logits(row.data(), row.size(), p);
+    assert(row[0] == 3.25f && row[2] == 2.0f);
+
+    // A window by itself must preserve the ordinary selection path.
+    p = {};
+    p.penalty_last_n = 64;
+    assert(!p.has_penalties() && !p.needs_cpu_selection());
+
     const std::array logits{4.0f, 3.8f, 1.0f, 0.0f};
     const std::array ids{0, 1, 2, 3};
     p = {};
@@ -95,4 +121,33 @@ int main() {
         assert(replacement == 0);
         assert(rejection.sample_one(third.data(), 3, p) == 0);
     }
+
+    // The accepted token and the replacement advance the window. The rejected draft does not.
+    p = {};
+    p.penalty_last_n = 1;
+    p.presence_penalty = 1.0f;
+    for (const float temperature : {0.0f, 0.7f}) {
+        p.temperature = temperature;
+        p.min_p = 1.0f;
+        Sampler serial(p, {}), speculative(p, {});
+        constexpr std::array logits{2.0f, 1.5f, -1.0f};
+        assert(serial.sample_one(logits.data(), 3, p) == 0);
+        assert(speculative.sample_one(logits.data(), 3, p) == 0);
+        int replacement = -1;
+        assert(serial.sample_one(logits.data(), 3, p) == 1);
+        assert(speculative.verify_draft_token(logits.data(), 3, 1, p, replacement));
+        assert(serial.sample_one(logits.data(), 3, p) == 0);
+        assert(!speculative.verify_draft_token(logits.data(), 3, 2, p, replacement));
+        assert(replacement == 0);
+        assert(serial.sample_one(logits.data(), 3, p) == 1);
+        assert(speculative.sample_one(logits.data(), 3, p) == 1);
+    }
+
+    // Grammar-forced tokens use the same window as ordinary target samples.
+    p.temperature = 0.0f;
+    Sampler forced(p, {});
+    constexpr std::array forced_tokens{0, 1};
+    forced.advance_forced_draws(forced_tokens, p);
+    constexpr std::array probe{1.5f, 2.0f, -1.0f};
+    assert(forced.sample_one(probe.data(), probe.size(), p) == 0);
 }

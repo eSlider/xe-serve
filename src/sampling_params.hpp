@@ -23,6 +23,7 @@ struct SamplingParams {
     float min_p = 0.0f;
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
+    int penalty_last_n = 0; // 0 uses the entire generated response for presence/frequency penalties
     float repetition_penalty = 1.0f;
     int logprob_top = -1; // negative disables reporting, including for greedy decoding
     // Server-internal hard veto (not a client sampling knob): currently the reasoning close token
@@ -41,17 +42,32 @@ struct SamplingParams {
 
 class TokenPenaltyState {
     std::unordered_map<int, int> gen_counts_;
-    std::unordered_set<int> prompt_seen_;
+    std::unordered_set<int> repetition_seen_; // prompt plus generated tokens evicted from recent_
+    std::vector<int> recent_; // ring allocated only for windowed presence/frequency penalties
+    size_t oldest_recent_ = 0;
 
 public:
     void seed_prompt(const std::vector<int>& prompt) {
-        prompt_seen_.clear();
-        prompt_seen_.insert(prompt.begin(), prompt.end());
+        repetition_seen_.clear();
+        repetition_seen_.insert(prompt.begin(), prompt.end());
     }
     void push_generated(int token) { ++gen_counts_[token]; }
     void pop_generated(int token) {
         auto it = gen_counts_.find(token);
         if (it != gen_counts_.end() && --it->second == 0) gen_counts_.erase(it);
+    }
+    void push_generated(int token, const SamplingParams& p) {
+        push_generated(token);
+        if (p.penalty_last_n <= 0 || (p.frequency_penalty == 0.0f && p.presence_penalty == 0.0f)) return;
+        if (recent_.size() < static_cast<size_t>(p.penalty_last_n)) {
+            recent_.push_back(token);
+            return;
+        }
+        const int evicted = recent_[oldest_recent_];
+        if (p.repetition_penalty != 1.0f) repetition_seen_.insert(evicted);
+        pop_generated(evicted);
+        recent_[oldest_recent_] = token;
+        if (++oldest_recent_ == recent_.size()) oldest_recent_ = 0;
     }
     void apply_to_logits(float* logits, int vocab, const SamplingParams& p) const {
         const auto adjust = [&](int token, int count) {
@@ -64,7 +80,7 @@ public:
         };
         for (const auto& [token, count] : gen_counts_) adjust(token, count);
         if (p.repetition_penalty != 1.0f) {
-            for (int token : prompt_seen_) {
+            for (int token : repetition_seen_) {
                 if (!gen_counts_.contains(token)) adjust(token, 0);
             }
         }
@@ -100,6 +116,7 @@ inline const SamplingFilterOption* sampling_filter_for_flag(std::string_view fla
 
 inline void copy_sampling_filters(const SamplingParams& from, SamplingParams& to) {
     for (const auto& option : sampling_filter_options) to.*option.field = from.*option.field;
+    to.penalty_last_n = from.penalty_last_n;
 }
 
 } // namespace xe2
