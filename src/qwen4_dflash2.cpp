@@ -679,6 +679,24 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     if (!cfg_.dspine_gate_tensor.empty() && !(use_fast_proj_ || use_w4_)) {
         df_fail("dspine_config injection runs in the fused INT8/W4 propose path: unset XE_DFLASH_BF16 / XE_DFLASH_FAST_PROJ=0");
     }
+    // DG2/Xe1 (acm_g10): the default Qwen4 DFlash-2 path (INT8 SG8 DPAS projections, SG8 BF16 DPAS
+    // block attention, block-indexed INT8 head) is ported in kernels/qwen4_dflash2.cl. Optional Xe2-only
+    // paths still use SG16/XMX kernels and fail closed here instead of dispatching unsupported code.
+    const bool is_dg2 = (target_.l0_.arch_tag_ == "acm_g10");
+    if (is_dg2) {
+        if (is_xedraft_) {
+            df_fail("XeDraft checkpoints are not supported on DG2; use the RadixArk Qwen4-35B-A3B-Dflash2 drafter");
+        }
+        if (use_w4_) df_fail("XE_DFLASH_W4=1 is Xe2-only on DG2; unset it to use the INT8 SG8 DPAS path");
+        if (head_w4_ || fused_head_) {
+            df_fail("XE_DFLASH_HEAD_W4 / XE_DFLASH_FUSED_HEAD are Xe2-only on DG2; unset them");
+        }
+        if (small_xmx_) df_fail("XE_DFLASH_SMALL_XMX is Xe2-only on DG2; unset it");
+        if (b16_ || cfg_.block_size > 8) {
+            df_fail("DFlash-2 block_size > 8 / XE_DF_B16=1 is Xe2-only on DG2 (B <= 8 only)");
+        }
+        if (kv_i8_) df_fail("XE_DF_KV_INT8=1 is Xe2-only on DG2; unset it");
+    }
 
     // Opt-in: split the drafter across both --tp GPUs. Unset or 0 keeps it on rank 0.
     int drafter_tp = 1;
