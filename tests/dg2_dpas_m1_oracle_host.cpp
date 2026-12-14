@@ -341,6 +341,59 @@ void probe_plain(Dev& D, ze_module_handle_t m) {
     compare_plain(D, m, "t_m8_const",    8, 16, exp, false);
     compare_plain(D, m, "t_m8_mem",      8, 16, exp, true);
 
+    // int8 DPAS k32: A = B = 0x01010101 x8 per lane -> 32 ones per dot.
+    {
+        const int n = 16 * 8;
+        int* C = static_cast<int*>(D.alloc((size_t)n * sizeof(int)));
+        uint32_t* A = static_cast<uint32_t*>(D.alloc((size_t)n * sizeof(uint32_t)));
+        uint32_t* B = static_cast<uint32_t*>(D.alloc((size_t)n * sizeof(uint32_t)));
+        for (int i = 0; i < n; ++i) { A[i] = 0x01010101u; B[i] = 0x01010101u; }
+        ze_kernel_handle_t k = D.kernel(m, "t_i8_m8", nullptr);
+        if (k) {
+            set_arg(k, 0, sizeof(void*), &A);
+            set_arg(k, 1, sizeof(void*), &B);
+            set_arg(k, 2, sizeof(void*), &C);
+            D.run(k, 1, 1, 1, 16, 1, 1);
+            int bad = 0;
+            for (int i = 0; i < n; ++i) if (C[i] != 32) ++bad;
+            std::printf("  %-16s B=mem   %s  (%d/%d slots != 32)\n",
+                        "t_i8_m8", bad ? "FAIL" : "PASS", bad, n);
+            std::printf("      lanes 0,7,8,15 slots 0..7:");
+            const int lanes_show[4] = {0, 7, 8, 15};
+            for (int t = 0; t < 4; ++t) {
+                std::printf(" | lane %2d:", lanes_show[t]);
+                for (int j = 0; j < 8; ++j) std::printf(" %d", C[lanes_show[t] * 8 + j]);
+            }
+            std::printf("   (expect 32 everywhere)\n");
+            if (bad) ++g_failures;
+            zeKernelDestroy(k);
+        }
+    }
+
+    // The same int8 mad from a sub-group-8 kernel.
+    {
+        const int n = 8 * 8;
+        int* C = static_cast<int*>(D.alloc((size_t)n * sizeof(int)));
+        uint32_t* A = static_cast<uint32_t*>(D.alloc((size_t)n * sizeof(uint32_t)));
+        uint32_t* B = static_cast<uint32_t*>(D.alloc((size_t)n * sizeof(uint32_t)));
+        for (int i = 0; i < n; ++i) { A[i] = 0x01010101u; B[i] = 0x01010101u; }
+        ze_kernel_handle_t k = D.kernel(m, "t_i8_m8_sg8", nullptr);
+        if (k) {
+            set_arg(k, 0, sizeof(void*), &A);
+            set_arg(k, 1, sizeof(void*), &B);
+            set_arg(k, 2, sizeof(void*), &C);
+            D.run(k, 1, 1, 1, 8, 1, 1);
+            int bad = 0;
+            for (int i = 0; i < n; ++i) if (C[i] != 32) ++bad;
+            std::printf("  %-16s B=mem   %s  (%d/%d slots != 32)  lane0 slots:",
+                        "t_i8_m8_sg8", bad ? "FAIL" : "PASS", bad, n);
+            for (int j = 0; j < 8; ++j) std::printf(" %d", C[j]);
+            std::printf("\n");
+            if (bad) ++g_failures;
+            zeKernelDestroy(k);
+        }
+    }
+
     // Same bits splatted from a runtime argument.
     {
         float* C = static_cast<float*>(D.alloc(16 * sizeof(float)));

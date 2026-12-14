@@ -116,6 +116,30 @@ kernel void t_m8_mem(global const ushort* A, global const uint* B, global float*
     vstore8(r, 0, C + 8 * lane);
 }
 
+// ---- int8 DPAS k32 (the XeBit3 linear path) -------------------------------
+//
+// IGC *does* emit a dpas for this builtin on DG2, but only with exec size 8 in
+// a SIMD16 kernel, so check it numerically too: A = B = int8 1, k32 -> 32.
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void t_i8_m8(global const uint* A, global const uint* B, global int* C) {
+    const int lane = (int)get_sub_group_local_id();
+    const int8 a = as_int8(vload8(0, A + 8 * lane));
+    const int8 b = as_int8(vload8(0, B + 8 * lane));
+    const int8 r = intel_sub_group_i8_i8_matrix_mad_k32(a, b, (int8)(0));
+    vstore8(r, 0, C + 8 * lane);
+}
+
+// Same int8 mad in a sub-group-8 kernel: is the defect tied to SIMD16?
+__attribute__((intel_reqd_sub_group_size(8)))
+kernel void t_i8_m8_sg8(global const uint* A, global const uint* B, global int* C) {
+    const int lane = (int)get_sub_group_local_id();
+    const int8 a = as_int8(vload8(0, A + 8 * lane));
+    const int8 b = as_int8(vload8(0, B + 8 * lane));
+    const int8 r = intel_sub_group_i8_i8_matrix_mad_k32(a, b, (int8)(0));
+    vstore8(r, 0, C + 8 * lane);
+}
+
 // ---- the engine's M=1 XeBit4 GEMV, B operand selectable --------------------
 //
 // Body copied verbatim from DEFINE_Q4_X4_BF16_DPAS_M1 in kernels/qwen4_ops.cl so

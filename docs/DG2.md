@@ -33,6 +33,14 @@ the upstream project does not support. Work in progress.
   {"object":"list","data":[{"id":"model","object":"model",...,"max_model_len":8192}]}
   ```
 
+## What does NOT work yet
+
+**DPAS on DG2 is unusable with the current IGC** (bring-up bug 3 below): float
+DPAS is compiled away and the int8 `k32` DPAS computes half of each lane's
+accumulator in a 16-wide kernel. Every XMX kernel in the tree is 16-wide, so
+prefill and decode both return numerically wrong (though finite) values.
+`tests/dg2_dpas_m1_oracle.sh` reproduces and measures it on the device.
+
 ## Bring-up bug 1 (fixed): SLM > 64 KiB rejects whole modules
 
 Symptom: `xeModuleCreate` (native *and* SPIR-V) fails for the first module the
@@ -138,67 +146,147 @@ buffer. The flat (`__builtin_IB_subgroup_block_read_flat_*`) variants are only
 referenced from kernels that are excluded for `XE_TARGET_DG2`, so they are dead
 code on DG2 and are not covered by the oracle.
 
-## Bring-up bug 3 (open): NaN in the first decode step
+## Bring-up bug 3 (root-caused, blocked on IGC): float DPAS is silently dropped on DG2
 
-Prefill works (finite router logits for all 40 layers, see the numbers below);
-the first **decode** step produces `NaN` and the engine fails closed:
+Symptom: the first **decode** step produced `NaN` and the engine failed closed
+with `{"error":"Fail-closed: router produced expert id 9999 outside [0, 256)"}`
+(`9999` is the router top-k kernel's "no candidate" sentinel).
 
-```
-{"error":{"message":"Fail-closed: router produced expert id 9999 outside [0, 256)",...}}
-```
+Root cause, proven with `tests/dg2_dpas_m1_oracle.sh` (runs on the A770M only,
+CPU reference, Docker): **IGC does not implement DPAS for DG2 for the shapes
+these kernels use.** It does not fail the build; it drops the instruction, so
+`intel_sub_group_*_matrix_mad_*` returns `undef` and the kernel stores
+never-written registers. Nothing in the kernels or in `kernels/dg2_block_io.h`
+is involved.
 
-`9999` is the router top-k kernel's "no candidate" sentinel, i.e. the logits were
-`NaN`. Layer-level probes on the A770M (temporary `XE_DEBUG_*` dumps, not kept)
-give two independent producers on the M=1 path:
+### Evidence 1 - ocloc disassembly, same source, two targets
 
-| config | layer 0 attention out | layer 0 MoE out |
+`intel_sub_group_bf16_bf16_matrix_mad_k16(short a, int8 b, acc)` (`-cl-std=CL3.0`,
+`ocloc compile ... -device <dev> --format zebin` then `ocloc disasm`):
+
+- `bmg_g21` (Xe2): `dpas.8x1 (16|M0) r10:f null:f r12:bf r3.0:bf`
+- `dg2-g10-a0` (= pci 0x5690): **no `dpas` anywhere**; the kernel loads A
+  (`send.ugm ... load.ugm.d16u32.a64`) and then does
+  `send.dc0 (16|M0) null r4 r6:2 ... byte scattering write 32b` - it stores
+  `r6:2`, which nothing ever wrote.
+
+Same for every DG2 device string tried (`dg2-g10`, `dg2-g10-a0`, `dg2-g11`,
+`dg2-g12`, `acm-g10`, `dg2`): 0 `dpas`. `pvc` (Xe-HPC) and `bmg-g21` emit it.
+Xe-HPG hardware *does* support FP16/BF16 DPAS (Xe-HPG whitepaper), so this is a
+compiler gap, not a hardware limit.
+
+### Evidence 2 - numbers from the A770M, expected vs got
+
+`tests/dg2_dpas_m1_oracle.cl` (A = bf16 1.0, B = bf16 -24, so a k16 dot of ones
+must be `-384.0 = 0xC3C00000` in every slot):
+
+| case | expected | got |
 |---|---|---|
-| default (XMX dense) | `NaN` (`4f53ffff...`) | `NaN` |
-| `XE_QWEN4_XMX_DENSE=0` | finite (`-0.084, 0.013, -0.030`) | `NaN` |
+| `t_m1_const` (M=1, B immediate `0xC1C0C1C0`) | `0xC3C00000` | `0x00000000` (all 16) |
+| `t_m1_mem` (M=1, B loaded from memory) | `0xC3C00000` | `0x00000000` (all 16) |
+| `t_m1n8_const` / `_mem` (M=1, N=8) | `0xC3C00000` | `0x00000000` (all 64) |
+| `t_m8_const` / `_mem` (M=8) | `0xC3C00000` | `0x00000000` (all 128) |
+| `t_m1_splat` (B splatted from a kernel arg) | `0xC3C00000` | `0x00000000` |
+| `qwen4_x4_bf16_dpas_m1_sk4_n2` (engine module, 128- and 256-GRF) | `0xC488` | `0x0000`, 32/32 columns |
+| `qwen4_x4_bf16_dpas_m8_sk4_n2`, `_m16_sk4_n2`, `_m8_sk16_n1` | - | 0/garbage, 256/512/128 slots |
 
-- default: the XMX M=1 4-bit GEMV (`qwen4_x4_bf16_dpas_m1_sk4_n2`,
-  `qwen4_x4_bf16_dpas_m1_sk16_n1`) returns `NaN` for a finite input, so the GDN
-  output is `NaN` before the MoE runs.
-- `XE_QWEN4_XMX_DENSE=0` (non-XMX `qwen4_x4_dec_prerot_m1`): attention is fine,
-  the MoE input (`router_in`) is finite, and the MoE output is `NaN` - so the
-  routed-expert decode kernels are a second, independent producer.
-- ruled out: KV quant (`--kv-quant bf16` identical), the fused router
-  (`XE_NO_MOE_ROUTER_FUSE=1`), the fused GDN core (`XE_NO_GDN_FUSED_M1=1`),
-  `--dpas-m1`, `XE_NO_D1B`, `XE_NO_GDN_L2_PIPE`,
-  `XE_NO_GDN_FUSED_W4_ACTQ`, `XE_GDN_SSTATE=bf16`, `XE_MOE_NO_ZEX_IMPORT`,
-  `XE_MOE_BF16_XMX=0`, 128-GRF rebuilds of `qwen4_ops`/`qwen4_moe_kernels`
-  (replacing the 256-GRF modules). Spills are not the cause: the failing
-  `qwen4_x4_bf16_dpas_m1_sk4_n2` has zero spill.
-- the MoE slot cache is fine: the engine canary loads all 256 experts into two
-  slot windows and they compare bit-identical.
+So the "-24 trick" and every operand layout are innocent: the same values
+loaded from memory behave exactly like the immediate.
 
-A longer prompt (2556 characters) additionally brought the device down once:
-`Level Zero error 0x70000001 in sync` (`ZE_RESULT_ERROR_DEVICE_LOST`), followed
-by `0x70000003` (`OUT_OF_DEVICE_MEMORY`) on every later request in that context.
-Both were reproduced only in the long-prompt run; the 29-token prompt is stable.
+### Evidence 3 - int8 DPAS is only half-computed in a 16-wide kernel
 
-Next steps: per-kernel CPU references for the two families above, following the
-`tests/test_qwen38_kernels_gpu.cpp` pattern (load kernel, compare against a CPU
-model of the 4-bit packing), starting with `qwen4_x4_bf16_dpas_m1_sk4_n2` and
-`qwen4_moe_x4_gu_sh` / `qwen4_moe_x4_dn`.
-
-## Measured throughput (prefill only)
-
-`XE_SERVE_PROFILE=1` prints one summary line per step; the decode step never
-completes, so only prefill can be measured. 29-token prompt
-("Say hello in one short sentence."), `--kv-quant int8 --max-seq 8192
---moe-cache-slots auto --moe-host-gb 14`, A770M, 3 consecutive requests:
+`intel_sub_group_i8_i8_matrix_mad_k32` in an `intel_reqd_sub_group_size(16)`
+kernel A = B = int8 1 (k32) must give 32 in all 8 int32 slots of every lane:
 
 ```
-[PROFILE M=29 b=0] tot=1569.28ms | PLE=4.78 HC=134.98 GDN=83.35 QSA=23.60 MoE=1320.94 LMH=1.63
-[PROFILE M=29 b=0] tot=1319.76ms | PLE=4.49 HC=74.82 GDN=64.49 QSA=18.34 MoE=1157.09 LMH=0.53
-[PROFILE M=29 b=0] tot=1316.85ms | PLE=4.50 HC=73.80 GDN=64.30 QSA=18.29 MoE=1155.43 LMH=0.53
+t_i8_m8      (SG16) lane 0 slots 0..7: 32 32 32 32 0 0 0 0   -> 64/128 slots wrong
+t_i8_m8_sg8  (SG8)  lane 0 slots 0..7: 32 32 32 32 32 32 32 32 -> PASS
 ```
 
-=> prefill **18.5 tok/s cold, 22.0 tok/s warm** at 29 tokens of context.
-95% of the time is the MoE (experts stream from host RAM); this is a
-29-token measurement, not a 1k-2k context benchmark, and no decode tok/s exists
-yet because the first decode step is the open `NaN`.
+and the disassembly explains it: `dpas.8x8 (8|M0)` - DG2's DPAS execution size
+is at most 8, IGC emits a single SIMD8 instruction inside a SIMD16 kernel and
+leaves the rest of the accumulator untouched. The float builtins do not even get
+that far.
+
+### What this means for the port
+
+Every rotated/quantized kernel in this tree is `intel_reqd_sub_group_size(16)`
+and the XMX families are built on the float DPAS builtins (529 call sites) or on
+the int8 k32 DPAS (161 call sites). On DG2 with IGC
+`26.05.37020.3 / libigc 2.28.4` - and already with `23.43.27642.40` from Ubuntu
+24.04, so it is not a regression - none of them can be used:
+
+- float DPAS call sites compile to nothing, so prefill *and* decode results are
+  undefined (finite garbage, or `NaN` when the stale registers happen to hold a
+  NaN pattern);
+- int8 DPAS `k32` kernels compute only half of each lane's accumulator, so the
+  XeBit3 (`bits == 3`) linears are wrong too;
+- `tests/dg2_dpas_m1_oracle.sh` is the committed reproducer. `exit 0` would mean
+  DPAS works on this device.
+
+Ruled out before the cause was known (kept for the record): KV quant, the fused
+router (`XE_NO_MOE_ROUTER_FUSE`), the fused GDN core (`XE_NO_GDN_FUSED_M1`),
+`--dpas-m1`, `XE_NO_D1B`, `XE_NO_GDN_L2_PIPE`, `XE_NO_GDN_FUSED_W4_ACTQ`,
+`XE_GDN_SSTATE`, `XE_MOE_NO_ZEX_IMPORT`, `XE_MOE_BF16_XMX=0`, 128-GRF rebuilds,
+spills (the failing GEMV has zero spill), and the MoE slot cache (the canary
+loads all 256 experts bit-identical).
+
+### Fallback configuration (finite, but not correct text)
+
+Avoiding the float-DPAS kernels is possible with existing switches:
+
+```bash
+-e XE_QWEN4_XMX_DENSE=0 -e XE_NO_MOE_DEC_FAST=1
+```
+
+That replaces the XMX GEMV with `qwen4_x4_dec_prerot_m1` and the DPAS MoE decode
+with `qwen4_moe_x4_gu_silu_prerot*` / `_grp*` (zero DPAS call sites). The server
+then serves `/v1/chat/completions` with a token stream and no `NaN`, but the text
+is degenerate - both test prompts produce `"!!!!..."` as the first token, i.e.
+the int8-DPAS XeBit3 linears still return garbage. **Do not treat this as a
+working configuration**: it is useful for throughput measurements only.
+
+## Measured throughput (fallback configuration)
+
+`XE_SERVE_PROFILE=1`, 29-token prompt ("Say hello in one short sentence."),
+`--kv-quant int8 --max-seq 8192 --moe-cache-slots auto --moe-host-gb 14
+--moe-hot-profile /hp/qwen4.xeh1`, A770M, `XE_QWEN4_XMX_DENSE=0
+XE_NO_MOE_DEC_FAST=1`, `max_tokens=32`, 3 consecutive requests. Token counts and
+timings from the OpenAI `timings`/`usage` block; prefill/decode split from it.
+
+| run | prompt_n | prompt_ms | prefill tok/s | decode tok/s (32 tok) |
+|---|---|---|---|---|
+| 1 (cold) | 29 | 701.2 | 41.4 | 19.88 |
+| 2 (warm) | 29 | 647.4 | 44.8 | 19.86 |
+| 3 (warm) | 29 | 641.5 | 45.2 | 19.90 |
+
+```
+[PROFILE M=29 b=0] tot=700.94ms | PLE=4.48 HC=75.41 GDN=68.75 QSA=18.30 MoE=533.70 LMH=0.30
+[PROFILE M=29 b=0] tot=647.13ms | PLE=4.51 HC=73.71 GDN=64.38 QSA=18.32 MoE=485.91 LMH=0.31
+[PROFILE M=29 b=0] tot=641.26ms | PLE=4.18 HC=73.61 GDN=64.24 QSA=18.29 MoE=480.65 LMH=0.28
+```
+
+MoE still dominates (75% of prefill) but the non-DPAS grouped kernels cut it from
+1155 ms to ~485 ms, so prefill is 41-45 tok/s now instead of 18.5-22. The decode
+step costs ~50 ms (`PLE=0.27 HC=11.5 GDN=10.3 QSA=4.1 MoE=23.5 LMH=0.3`).
+These numbers describe a **numerically wrong** model on DG2 (see above); they
+measure the harness, not a working port.
+
+### Next steps to make DG2 actually compute
+
+1. IGC bug: minimal reproducer is `tests/dg2_dpas_m1_oracle.sh`; the missing
+   piece is `GenXDPAS` lowering for float DPAS on XeHPG, and the SIMD16 int8
+   `dpas.8x8` needs to be split into two SIMD8 instructions. Until a fixed IGC
+   ships, no DPAS kernel can run on DG2.
+2. Port-side alternative if IGC is not fixed: emulate the six
+   `intel_sub_group_*_matrix_mad_*` builtins with FMA for `XE_TARGET_DG2`
+   (same shape as `kernels/dg2_block_io.h`), or move the hot linears to
+   sub-group-8 kernels (the int8 DPAS *is* correct at sub-group 8, measured
+   above), or route XeBit3/XeBit4 linears to the existing non-DPAS `_prerot`
+   family and keep DPAS out of the DG2 pack entirely.
+3. The 2-D block-IO shim, module loading, 27/27 kernels, the HTTP server and the
+   MoE slot cache are all fine; the DPAS gap is the only remaining blocker for
+   correct output.
 
 ## Xe2 LSC 2-D block I/O (how the kernels compile at all)
 
@@ -275,3 +363,19 @@ docker run -d --name xe --network host --device /dev/dri \
 `--device 0` must be the discrete card - the log line
 `[L0] Device 0: ... (pci=0x5690, ... arch=acm_g10 ...)` confirms it. Do not run
 another GPU client (llama.cpp/ollama) at the same time.
+
+Add `-e XE_QWEN4_XMX_DENSE=0 -e XE_NO_MOE_DEC_FAST=1` to keep the DPAS kernels
+out of the graph (see the fallback section above); the server then returns finite
+tokens, but the text is garbage until the DPAS gap is closed.
+
+## DPAS oracle
+
+```bash
+tests/dg2_dpas_m1_oracle.sh      # A770M only, Docker, exit 0 = DPAS works
+```
+
+It compiles the probes and a real `qwen4_ops.cl` module for `dg2-g10-a0` inside
+the image, dispatches on the discrete card (pci 0x5690, refuses anything else)
+and compares plain DPAS k16 (B from an immediate and from memory), the engine's
+`qwen4_x4_bf16_dpas_m1/m8/m16` GEMV kernels against a CPU model of the XeBit4
+packing, and the int8 `k32` DPAS at sub-group 16 and 8.
