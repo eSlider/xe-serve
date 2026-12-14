@@ -171,9 +171,14 @@ is involved.
   `r6:2`, which nothing ever wrote.
 
 Same for every DG2 device string tried (`dg2-g10`, `dg2-g10-a0`, `dg2-g11`,
-`dg2-g12`, `acm-g10`, `dg2`): 0 `dpas`. `pvc` (Xe-HPC) and `bmg-g21` emit it.
-Xe-HPG hardware *does* support FP16/BF16 DPAS (Xe-HPG whitepaper), so this is a
-compiler gap, not a hardware limit.
+`dg2-g12`, `acm-g10`, `dg2`): 0 `dpas`, also with
+`-cl-intel-256-GRF-per-thread`, with `-cl-std=CL2.0` and in a sub-group-8
+kernel. `pvc` (Xe-HPC) and `bmg-g21` emit it. Xe-HPG hardware *does* support
+FP16/BF16 DPAS - "16 XMX engines ... accessed using the new Dot Product
+Accumulate Systolic (DPAS) instruction. It supports FP16, BF16, INT8, INT4 and
+INT2"
+([Xe-HPG whitepaper](https://cdrdv2-public.intel.com/758302/introduction-to-the-xe-hpg-architecture-white-paper.pdf))
+- so this is a compiler gap, not a hardware limit.
 
 ### Evidence 2 - numbers from the A770M, expected vs got
 
