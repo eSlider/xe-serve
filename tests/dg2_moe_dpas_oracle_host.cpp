@@ -6,6 +6,11 @@
 //   - qwen4_moe_w3a8_dpas_tile64_bf16 / tile128_bf16 (gate_up / down + Perm)
 //   - qwen4_moe_w3a8_gu_silu_had128_actq8_i512 / _i640
 //   - qwen4_moe_x3_gu_silu_prerot_fast / _down_red_prerot_fast (bf16 SG8)
+//   - qwen4_moe_x3_gu_silu_bf16_xmx_grp_routed / _down_bf16_xmx_grp_routed
+//     (grouped M=2..8 SG8 verify, PR #145 group-table layout) vs M=1 fast
+//     per-pair kernels (bit-exact rows) and CPU reference, plus group_m8
+//     table layout check. The optional second module argument runs the
+//     grouped suite against the decode128 module too.
 // Every case is compared with a CPU model of the XeBit3 SWAR 3-bit unpack,
 // integer GEMM, scale/bias epilogue, SiLU/FWHT-128/actq8 and bf16 decode.
 // Docker only, discrete card only.
@@ -190,7 +195,8 @@ struct Dev {
         pr.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
         if (zeKernelGetProperties(k, &pr) == ZE_RESULT_SUCCESS &&
             (std::strstr(name, "w3a8_dpas_tile") || std::strstr(name, "w3a8_gu_silu") ||
-             std::strstr(name, "x3_gu_silu_prerot_fast") || std::strstr(name, "x3_down_red_prerot_fast"))) {
+             std::strstr(name, "x3_gu_silu_prerot_fast") || std::strstr(name, "x3_down_red_prerot_fast") ||
+             std::strstr(name, "x3_gu_silu_bf16_xmx_grp_routed") || std::strstr(name, "x3_down_bf16_xmx_grp_routed"))) {
             std::printf("  [kernel %s] reqSubGroup=%u localMem=%u private=%u spill=%u\n",
                         name, pr.requiredSubgroupSize,
                         pr.localMemSize, pr.privateMemSize, pr.spillMemSize);
@@ -881,11 +887,308 @@ bool run_fast_down_case(Dev& D, int M, int N, int K, int E, bool verbose) {
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// 4. Grouped M=2..8 XeBit3 SG8 verify oracle (PR #145 group-table layout)
+// ---------------------------------------------------------------------------
+std::vector<int> make_grp_cpu(const std::vector<int>& Ids, int M, int top_k, int E, int gs) {
+    std::vector<int> Grp((size_t)3 * gs, 0);
+    for (int i = 0; i < gs; ++i) { Grp[i] = -1; Grp[gs + i] = 0; Grp[2 * gs + i] = 0; }
+    const int P = M * top_k;
+    int n = 0;
+    for (int q = 0; q < P && q < gs; ++q) {
+        const int idq = Ids[q];
+        const int e = (idq >= 0 && idq < E) ? idq : -1;
+        if (e < 0) continue;
+        bool lead = true;
+        for (int j = 0; j < q; ++j) {
+            const int idj = Ids[j];
+            const int ej = (idj >= 0 && idj < E) ? idj : -1;
+            if (ej == e) { lead = false; break; }
+        }
+        if (!lead) continue;
+        uint32_t mask = 0, slot = 0;
+        for (int j = q; j < P; ++j) {
+            const int idj = Ids[j];
+            const int ej = (idj >= 0 && idj < E) ? idj : -1;
+            if (ej == e) {
+                const int t = j / top_k;
+                mask |= 1u << t;
+                slot |= (uint32_t)(j - t * top_k) << (4 * t);
+            }
+        }
+        Grp[n] = e; Grp[gs + n] = (int)mask; Grp[2 * gs + n] = (int)slot;
+        ++n;
+    }
+    return Grp;
+}
+
+bool check_group_kernel(Dev& D, const std::vector<int>& Ids, const std::vector<int>& grp_cpu,
+                        int M, int top_k, int E, int gs, void** pGrp_out, bool verbose) {
+    const int P = M * top_k;
+    std::vector<int> grp_gpu(grp_cpu.size(), 0);
+    void* pIds = D.alloc(Ids.size() * 4);
+    void* pGrp = D.alloc(grp_cpu.size() * 4);
+    std::memcpy(pIds, Ids.data(), Ids.size() * 4);
+    ze_kernel_handle_t kg = D.kernel("qwen4_moe_group_m8");
+    const std::vector<const void*> ptrs = {pIds, pGrp};
+    const std::vector<int> ints = {P, E, top_k};
+    D.launch(kg, (uint32_t)gs, 1, 1, ptrs, ints);
+    std::memcpy(grp_gpu.data(), pGrp, grp_gpu.size() * 4);
+    int bad = 0;
+    for (size_t i = 0; i < grp_cpu.size(); ++i) if (grp_gpu[i] != grp_cpu[i]) {
+        if (bad < 3) std::printf("  group kernel mismatch idx=%zu exp=%d got=%d\n", i, grp_cpu[i], grp_gpu[i]);
+        ++bad;
+    }
+    const bool ok = bad == 0;
+    std::printf("  %-32s M=%d P=%d E=%d gs=%d groups_bad=%d %s\n",
+                "qwen4_moe_group_m8", M, P, E, gs, bad, ok ? "PASS" : "FAIL");
+    zeKernelDestroy(kg);
+    zeMemFree(D.ctx, pIds);
+    if (pGrp_out) *pGrp_out = pGrp;
+    else zeMemFree(D.ctx, pGrp);
+    (void)verbose;
+    return ok;
+}
+
+bool run_grp_gu_case(Dev& D, int M, int I, int K, int E, bool verbose) {
+    const int P = M * 8;
+    const int N2 = 2 * I;
+    const int w_rows = (K / 32) * 3;
+    const int k64 = K / 64;
+    std::vector<uint16_t> X((size_t)M * K);
+    std::vector<uint32_t> W((size_t)E * w_rows * N2);
+    std::vector<uint16_t> U((size_t)E * k64 * N2);
+    std::vector<float> Drow((size_t)E * N2), Bias((size_t)E * N2);
+    std::vector<int> Ids(P);
+    for (auto& v : X) v = bf16_from_f32(0.5f * rnd_sym());
+    for (auto& v : W) v = rnd();
+    for (auto& v : U) v = (uint16_t)rnd();
+    for (auto& v : Drow) v = 3e-4f * (0.5f + rnd_unit());
+    for (auto& v : Bias) v = 0.05f * rnd_sym();
+    // repeated experts across tokens to exercise grouping (not just 64 unique)
+    for (int i = 0; i < P; ++i) Ids[i] = (int)(rnd() % (uint32_t)E);
+
+    std::vector<float> ref((size_t)P * I);
+    for (int p = 0; p < P; ++p) {
+        const int e = Ids[p];
+        const uint16_t* xr = &X[(size_t)(p / 8) * K];
+        for (int c = 0; c < I; ++c) {
+            auto eval_col = [&](int col) -> double {
+                double a = 0.0;
+                for (int blk = 0; blk < K / 128; ++blk) {
+                    const int wk0 = blk * 12, uk0 = blk * 2;
+                    const uint16_t u0 = U[((size_t)e * k64 + uk0) * N2 + col];
+                    const uint16_t u1 = U[((size_t)e * k64 + uk0 + 1) * N2 + col];
+                    for (int b32 = 0; b32 < 4; ++b32) {
+                        const uint16_t u4 = (b32 < 2) ? u0 : u1;
+                        const int sh0 = (b32 & 1) * 8;
+                        const double sc0 = (double)(((u4 >> sh0) & 0xFu) + 1u);
+                        const double sc1 = (double)(((u4 >> (sh0 + 4)) & 0xFu) + 1u);
+                        int qv[32];
+                        unpack_x3_k32(W[((size_t)e * w_rows + wk0 + b32 * 3 + 0) * N2 + col],
+                                      W[((size_t)e * w_rows + wk0 + b32 * 3 + 1) * N2 + col],
+                                      W[((size_t)e * w_rows + wk0 + b32 * 3 + 2) * N2 + col],
+                                      1, 1, qv);
+                        double d0 = 0.0, d1 = 0.0;
+                        const int kbase = blk * 128 + b32 * 32;
+                        for (int k = 0; k < 16; ++k) d0 += (double)bf16_to_f32(xr[kbase + k]) * (double)qv[k];
+                        for (int k = 0; k < 16; ++k) d1 += (double)bf16_to_f32(xr[kbase + 16 + k]) * (double)qv[16 + k];
+                        a = std::fma(sc0, d0, a);
+                        a = std::fma(sc1, d1, a);
+                    }
+                }
+                return a;
+            };
+            const double g = (double)Drow[(size_t)e * N2 + c] * eval_col(c) + (double)Bias[(size_t)e * N2 + c];
+            const double u = (double)Drow[(size_t)e * N2 + I + c] * eval_col(I + c) + (double)Bias[(size_t)e * N2 + I + c];
+            const float gv = bf16_to_f32(bf16_from_f32((float)g));
+            const float uv = bf16_to_f32(bf16_from_f32((float)u));
+            ref[(size_t)p * I + c] = (gv / (1.0f + std::exp(-gv))) * uv;
+        }
+    }
+
+    std::vector<int> grp_cpu = make_grp_cpu(Ids, M, 8, E, 64);
+    void* pGrp = nullptr;
+    bool ok = check_group_kernel(D, Ids, grp_cpu, M, 8, E, 64, &pGrp, false);
+
+    void* pX = D.alloc(X.size() * 2);
+    void* pW = D.alloc(W.size() * 4);
+    void* pU = D.alloc(U.size() * 2);
+    void* pD = D.alloc(Drow.size() * 4);
+    void* pB = D.alloc(Bias.size() * 4);
+    void* pIds = D.alloc(Ids.size() * 4);
+    void* pOutFast = D.alloc((size_t)P * I * 2);
+    void* pOutGrp = D.alloc((size_t)P * I * 2);
+    std::memcpy(pX, X.data(), X.size() * 2);
+    std::memcpy(pW, W.data(), W.size() * 4);
+    std::memcpy(pU, U.data(), U.size() * 2);
+    std::memcpy(pD, Drow.data(), Drow.size() * 4);
+    std::memcpy(pB, Bias.data(), Bias.size() * 4);
+    std::memcpy(pIds, Ids.data(), Ids.size() * 4);
+
+    const uint32_t gx = (uint32_t)((I + 15) / 16);
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_gu_silu_prerot_fast");
+        const std::vector<const void*> ptrs = {pX, pW, pU, pD, pB, pIds, pOutFast};
+        const std::vector<int> ints = {I, K, E, 8};
+        D.launch(k, 128, gx, (uint32_t)P, ptrs, ints);
+        zeKernelDestroy(k);
+    }
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_gu_silu_bf16_xmx_grp_routed");
+        const std::vector<const void*> ptrs = {pX, pW, pU, pD, pB, pGrp, pOutGrp};
+        const std::vector<int> ints = {I, K, M};
+        D.launch(k, 128, gx, (uint32_t)P, ptrs, ints);
+        if (verbose) {
+            double ms = 0.0;
+            D.launch_timed(k, 128, gx, (uint32_t)P, ptrs, ints, 10, &ms);
+            std::printf("    timing: %.3f ms/launch\n", ms);
+        }
+        zeKernelDestroy(k);
+    }
+    const uint16_t* got_fast = (const uint16_t*)pOutFast;
+    const uint16_t* got_grp = (const uint16_t*)pOutGrp;
+    CaseStats st;
+    cmp_bf16(got_grp, ref, ref.size(), 0.03, &st, "gu_grp");
+    int bitdiff = 0;
+    for (size_t i = 0; i < (size_t)P * I; ++i) if (got_grp[i] != got_fast[i]) ++bitdiff;
+    ok = ok && st.bad == 0 && st.nonfinite == 0 && bitdiff == 0;
+    std::printf("  %-32s M=%d P=%3d I=%3d K=%4d E=%2d bitdiff=%d exact=%d/%d max_rel=%.3g bad=%d %s\n",
+                "x3_gu_silu_bf16_xmx_grp_routed", M, P, I, K, E, bitdiff, st.exact, st.total,
+                st.max_rel, st.bad + st.nonfinite, ok ? "PASS" : "FAIL");
+    zeMemFree(D.ctx, pX); zeMemFree(D.ctx, pW); zeMemFree(D.ctx, pU);
+    zeMemFree(D.ctx, pD); zeMemFree(D.ctx, pB); zeMemFree(D.ctx, pIds);
+    zeMemFree(D.ctx, pOutFast); zeMemFree(D.ctx, pOutGrp); zeMemFree(D.ctx, pGrp);
+    return ok;
+}
+
+bool run_grp_down_case(Dev& D, int M, int N, int K, int E, bool verbose) {
+    const int P = M * 8;
+    const int w_rows = (K / 32) * 3;
+    const int k64 = K / 64;
+    std::vector<uint16_t> Act((size_t)P * K);
+    std::vector<uint32_t> W((size_t)E * w_rows * N);
+    std::vector<uint16_t> U((size_t)E * k64 * N);
+    std::vector<float> Drow((size_t)E * N), Bias((size_t)E * N);
+    std::vector<int> Ids(P);
+    std::vector<float> Weights(P);
+    std::vector<uint16_t> ShOut((size_t)M * N);
+    std::vector<float> ShGate(M);
+    for (auto& v : Act) v = bf16_from_f32(0.5f * rnd_sym());
+    for (auto& v : W) v = rnd();
+    for (auto& v : U) v = (uint16_t)rnd();
+    for (auto& v : Drow) v = 3e-4f * (0.5f + rnd_unit());
+    for (auto& v : Bias) v = 0.05f * rnd_sym();
+    for (int i = 0; i < P; ++i) Ids[i] = (int)(rnd() % (uint32_t)E);
+    if (P > 5) Ids[5] = -1; // invalid pair: fast sets zero, grouped omits it
+    for (auto& v : Weights) v = 0.15f * rnd_unit();
+    for (auto& v : ShOut) v = bf16_from_f32(0.5f * rnd_sym());
+    for (auto& v : ShGate) v = 0.3f + 0.5f * rnd_unit();
+
+    std::vector<float> ref((size_t)M * N);
+    for (int m = 0; m < M; ++m) for (int col = 0; col < N; ++col) {
+        double sum = 0.0;
+        for (int ek = 0; ek < 8; ++ek) {
+            const int p = m * 8 + ek, e = Ids[p];
+            if (e < 0 || e >= E) continue;
+            const uint16_t* xr = &Act[(size_t)p * K];
+            double a = 0.0;
+            for (int blk = 0; blk < K / 128; ++blk) {
+                const int wk0 = blk * 12, uk0 = blk * 2;
+                const uint16_t u0 = U[((size_t)e * k64 + uk0) * N + col];
+                const uint16_t u1 = U[((size_t)e * k64 + uk0 + 1) * N + col];
+                for (int b32 = 0; b32 < 4; ++b32) {
+                    const uint16_t u4 = (b32 < 2) ? u0 : u1;
+                    const int sh0 = (b32 & 1) * 8;
+                    const double sc0 = (double)(((u4 >> sh0) & 0xFu) + 1u);
+                    const double sc1 = (double)(((u4 >> (sh0 + 4)) & 0xFu) + 1u);
+                    int qv[32];
+                    unpack_x3_k32(W[((size_t)e * w_rows + wk0 + b32 * 3 + 0) * N + col],
+                                  W[((size_t)e * w_rows + wk0 + b32 * 3 + 1) * N + col],
+                                  W[((size_t)e * w_rows + wk0 + b32 * 3 + 2) * N + col], 1, 1, qv);
+                    double d0 = 0.0, d1 = 0.0;
+                    const int kbase = blk * 128 + b32 * 32;
+                    for (int k = 0; k < 16; ++k) d0 += (double)bf16_to_f32(xr[kbase + k]) * (double)qv[k];
+                    for (int k = 0; k < 16; ++k) d1 += (double)bf16_to_f32(xr[kbase + 16 + k]) * (double)qv[16 + k];
+                    a = std::fma(sc0, d0, a);
+                    a = std::fma(sc1, d1, a);
+                }
+            }
+            const float out_e = bf16_to_f32(bf16_from_f32(
+                (float)std::fma(a, (double)Drow[(size_t)e * N + col], (double)Bias[(size_t)e * N + col])));
+            sum += (double)out_e * (double)Weights[p];
+        }
+        const float sh = bf16_to_f32(ShOut[(size_t)m * N + col]) * ShGate[m];
+        ref[(size_t)m * N + col] = (float)sum + sh;
+    }
+
+    std::vector<int> grp_cpu = make_grp_cpu(Ids, M, 8, E, 64);
+    void* pGrp = nullptr;
+    bool ok = check_group_kernel(D, Ids, grp_cpu, M, 8, E, 64, &pGrp, false);
+
+    void* pAct = D.alloc(Act.size() * 2);
+    void* pW = D.alloc(W.size() * 4);
+    void* pU = D.alloc(U.size() * 2);
+    void* pD = D.alloc(Drow.size() * 4);
+    void* pB = D.alloc(Bias.size() * 4);
+    void* pIds = D.alloc(Ids.size() * 4);
+    void* pWt = D.alloc(Weights.size() * 4);
+    void* pSh = D.alloc(ShOut.size() * 2);
+    void* pSg = D.alloc(ShGate.size() * 4);
+    void* pOutFast = D.alloc((size_t)M * N * 2);
+    void* pOutGrp = D.alloc((size_t)M * N * 2);
+    std::memcpy(pAct, Act.data(), Act.size() * 2);
+    std::memcpy(pW, W.data(), W.size() * 4);
+    std::memcpy(pU, U.data(), U.size() * 2);
+    std::memcpy(pD, Drow.data(), Drow.size() * 4);
+    std::memcpy(pB, Bias.data(), Bias.size() * 4);
+    std::memcpy(pIds, Ids.data(), Ids.size() * 4);
+    std::memcpy(pWt, Weights.data(), Weights.size() * 4);
+    std::memcpy(pSh, ShOut.data(), ShOut.size() * 2);
+    std::memcpy(pSg, ShGate.data(), ShGate.size() * 4);
+
+    const uint32_t gx = (uint32_t)((N + 15) / 16);
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_down_red_prerot_fast");
+        const std::vector<const void*> ptrs = {pAct, pW, pU, pD, pB, pIds, pWt, pSh, pSg, pOutFast};
+        const std::vector<int> ints = {N, K, E};
+        D.launch(k, 256, gx, (uint32_t)M, ptrs, ints);
+        zeKernelDestroy(k);
+    }
+    {
+        ze_kernel_handle_t k = D.kernel("qwen4_moe_x3_down_bf16_xmx_grp_routed");
+        const std::vector<const void*> ptrs = {pAct, pW, pU, pD, pB, pSh, pIds, pGrp, pWt, pSg, pOutGrp};
+        const std::vector<int> ints = {N, K, E, M};
+        D.launch(k, 256, gx, 1, ptrs, ints);
+        if (verbose) {
+            double ms = 0.0;
+            D.launch_timed(k, 256, gx, 1, ptrs, ints, 10, &ms);
+            std::printf("    timing: %.3f ms/launch\n", ms);
+        }
+        zeKernelDestroy(k);
+    }
+    const uint16_t* got_fast = (const uint16_t*)pOutFast;
+    const uint16_t* got_grp = (const uint16_t*)pOutGrp;
+    CaseStats st;
+    cmp_bf16(got_grp, ref, ref.size(), 0.03, &st, "down_grp");
+    int bitdiff = 0;
+    for (size_t i = 0; i < (size_t)M * N; ++i) if (got_grp[i] != got_fast[i]) ++bitdiff;
+    ok = ok && st.bad == 0 && st.nonfinite == 0 && bitdiff == 0;
+    std::printf("  %-32s M=%d N=%4d K=%4d E=%2d bitdiff=%d exact=%d/%d max_rel=%.3g bad=%d %s\n",
+                "x3_down_bf16_xmx_grp_routed", M, N, K, E, bitdiff, st.exact, st.total,
+                st.max_rel, st.bad + st.nonfinite, ok ? "PASS" : "FAIL");
+    zeMemFree(D.ctx, pAct); zeMemFree(D.ctx, pW); zeMemFree(D.ctx, pU);
+    zeMemFree(D.ctx, pD); zeMemFree(D.ctx, pB); zeMemFree(D.ctx, pIds);
+    zeMemFree(D.ctx, pWt); zeMemFree(D.ctx, pSh); zeMemFree(D.ctx, pSg);
+    zeMemFree(D.ctx, pOutFast); zeMemFree(D.ctx, pOutGrp); zeMemFree(D.ctx, pGrp);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <qwen4_moe_kernels_dg2.bin>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <qwen4_moe_kernels_dg2.bin> [qwen4_moe_kernels_decode128_dg2.bin]\n", argv[0]);
         return 2;
     }
     Dev D;
@@ -918,6 +1221,23 @@ int main(int argc, char** argv) {
     run(run_fast_gu_case(D, 17, 640, 512, 16, 8, false));
     run(run_fast_down_case(D, 1, 2048, 512, 16, true));
     run(run_fast_down_case(D, 2, 784, 256, 16, false));
+
+    auto run_grouped_suite = [&](bool verbose) {
+        run(run_grp_gu_case(D, 2, 512, 2048, 16, false));
+        run(run_grp_gu_case(D, 8, 512, 2048, 16, verbose));
+        run(run_grp_gu_case(D, 5, 512, 2048, 16, false));
+        run(run_grp_gu_case(D, 8, 640, 512, 16, false));
+        run(run_grp_down_case(D, 2, 2048, 512, 16, false));
+        run(run_grp_down_case(D, 8, 2048, 512, 16, verbose));
+        run(run_grp_down_case(D, 5, 784, 256, 16, false));
+    };
+    std::printf("\n==== DG2 SG8 MoE grouped M=2..8 verify oracle (PR #145 layout, 256-GRF) ====\n");
+    run_grouped_suite(true);
+    if (argc >= 3) {
+        D.module(argv[2]);
+        std::printf("\n==== DG2 SG8 MoE grouped M=2..8 verify oracle (decode128 module) ====\n");
+        run_grouped_suite(false);
+    }
 
     std::printf("\n==== SUMMARY ====\n%d/%d cases FAILED\n", fail, total);
     return fail ? 1 : 0;

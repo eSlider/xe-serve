@@ -3,7 +3,8 @@
 # Copyright 2026 xe-serve contributors
 #
 # Builds and runs the DG2 SG8 XeBit3 MoE DPAS numeric oracle on the local Arc
-# A770/A770M. Docker only, discrete card only (pci 0x5690).
+# A770/A770M, including the grouped M=2..8 verify kernels. Docker only,
+# discrete card only (pci 0x5690).
 #
 #   tests/dg2_moe_dpas_oracle.sh
 set -euo pipefail

@@ -55,7 +55,12 @@ def check_kernel_abi():
     for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
         bn = os.path.basename(path)
         flag_sets = cl_flags.get(bn, {()})
-        for defs in sorted(flag_sets):
+        # DG2-only kernels live under #if defined(XE_TARGET_DG2); scan both
+        # preprocessor views so literal lookups for acm_g10 validate too.
+        views = set(flag_sets)
+        for defs in flag_sets:
+            views.add(tuple(defs) + ("-DXE_TARGET_DG2",))
+        for defs in sorted(views):
             r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, path], capture_output=True, text=True)
             for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", r.stdout):
                 args = [a.strip() for a in m.group(2).split(",") if a.strip()]

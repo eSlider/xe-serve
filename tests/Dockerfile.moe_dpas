@@ -18,4 +18,7 @@ CMD set -eux; \
     ocloc compile -file /oracle/kernels/qwen4_moe_kernels.cl -device 0x5690 -64 \
       --format zebin -output moe -output_no_suffix -out_dir /tmp \
       -options "-I /oracle/kernels -cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread -DXE_TARGET_DG2"; \
-    /oracle/host /tmp/moe.bin
+    ocloc compile -file /oracle/kernels/qwen4_moe_kernels.cl -device 0x5690 -64 \
+      --format zebin -output moe128 -output_no_suffix -out_dir /tmp \
+      -options "-I /oracle/kernels -cl-std=CL3.0 -cl-mad-enable -DXE_TARGET_DG2"; \
+    /oracle/host /tmp/moe.bin /tmp/moe128.bin
