@@ -621,6 +621,10 @@ public:
             residency_mode_label_ = "mmap-fast";
             double cur_gib = (have_rl && rl.rlim_cur != RLIM_INFINITY) ? ((double)rl.rlim_cur / 1073741824.0) : -1.0;
             std::fprintf(stderr,
+                         "[Qwen4-PLE] WARNING: mlock failed (RLIMIT_MEMLOCK=%.2f GiB < %.2f GiB table) — falling back to unpinned mmap-fast (-35 to -40 tok/s penalty!). "
+                         "Run `ulimit -l unlimited` or add `memlock unlimited` to /etc/security/limits.d/.\n",
+                         cur_gib, (double)mapped_size_ / 1073741824.0);
+            std::fprintf(stderr,
                          "[Qwen4-PLE] Loaded %s (%s, %.2f GiB, %llu rows, residency=mmap-fast, mlock=no-rlimit[%.2f GiB]; "
                          "set `ulimit -l unlimited` for mlock=yes)\n",
                          path.c_str(), fname, (double)table_bytes / (1024.0 * 1024.0 * 1024.0),

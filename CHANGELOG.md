@@ -44,6 +44,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - Qwen4 MTP, Glimpse/DFlash and structured forced runs now stop each verify span before the first sparse QSA position in CLI and HTTP decode. This keeps dense rows on the same attention path as serial decode and prevents divergent greedy output near 2K tokens.
+- Qwen4 PLE loading now prints an explicit stderr warning with `ulimit -l unlimited` remediation when `RLIMIT_MEMLOCK` prevents `mlock()` on the table and the loader falls back to unpinned `mmap-fast`.
 - **EXL3 Qwen4 starts cleanly without `--no-vision` or `--no-mtp`.** Upstream `turboderp/Qwen4-35B-A3B-exl3` checkpoints embed `F16` / trellis `model.visual.*` tensors and an EXL3-quantized `mtp3.safetensors` that failed BF16/XeBit4 validation at startup. When auto-discovered (no explicit `--vision`/`--image` or `--mtp-weights`), `xe-serve` now auto-disables each with a clear stderr notice and continues cleanly; explicit `--vision`, `--image`, or `--mtp-weights` still fail closed.
 - **`tests/release_smoke_matrix.py` on EXL3:** `--mtp-weights` no longer reaches the `--dflash` stage (the two cannot combine), `--no-vision` is added for EXL3 checkpoints, and `quant_format` is detected next to `quant_method`. `14/14` stages pass on EXL3 4.17.
 - **Packaging:** `tools/package_release_bundle.sh` expects `87` kernel files (`29` modules x `3`), and `install.sh`, `src/version.hpp` and `CMakeLists.txt` pin `v0.15.0` with the SHA-256 above.
