@@ -743,28 +743,89 @@ best speculative arm on the default streaming-cache config (21.5-25.0 t/s vs
   adapted files are Apache-2.0 (marfrit/arcint); no arcint kernel code is
   copied into xe-serve for this task.
 - Host dispatch in `src/qwen4_model.cpp`: `routed_grp_x3` for XeBit3
-  `M=2..8`, `top_k=8`, `gs=64`, fast SM8 kernels present, using
+  `M=2..8`, `top_k=8`, `gs=64`, fast SG8 kernels present, using
   `try_get_kernel` fallbacks. It reuses `qwen4_moe_group_m8` /
   `qwen4_router_gemv_topk8_group_m8` and the `[3*64]` group table. It is
   disabled by `XE_NO_MOE_DEC_FAST=1` / `XE_MOE_GRP_VERIFY=0`; M=1 and older
   kernel packs keep the existing per-pair path; `--moe-cache-slots` group
-  tables are rebuilt over slot ids as before.
+  tables are rebuilt over slot ids as before. The group table stores one
+  top-k slot nibble per token per unique expert, matching distinct router
+  top-k experts per token.
 - Grid/local match PR #145: gate+up `(ceil(I/16), P, 1)` local 128
   (16 SG8: 4 K-split x 2 up x 2 column halves), down `(ceil(N/16), 1, 1)`
   local 256 (32 SG8: 16 task slots x 2 column halves). Per-expert K order and
   epilogue reduction match `qwen4_moe_x3_gu_silu_prerot_fast` /
   `qwen4_moe_x3_down_red_prerot_fast`, so grouped M=2..8 rows are bit-identical
   with M=1 serial rows.
-- Xe2 targets are unchanged (no new Xe2 kernels; 89-kernel gate unchanged).
-  On `acm_g10` the module count is also 89 now (the two Xe2-only W4A8 flat-LSC
-  tile kernels are excluded, and the two grouped kernels are added).
-  CPU-only ocloc build for `bmg_g21,bmg_g31,acm_g10` (30/30 modules) reports
-  both new kernels `grf=128/256`, `spill=0`, `slm=4096/8192 B`,
-  `reqSubGroup=8`, `has_dpas=true`, disassembly `dpas.8x8 (8|M0)` = 16 static
-  instructions each.
+- Xe2 targets are unchanged (no new Xe2 kernels; 89-kernel gate unchanged,
+  bmg_g21/bmg_g31 strict 0-spill gates green). On `acm_g10`
+  `qwen4_moe_kernels` is also 89 now (the two Xe2-only W4A8 flat-LSC tile
+  kernels are excluded, and the two grouped kernels are added). Full ocloc
+  build for `bmg_g21,bmg_g31,acm_g10`: **31/31 modules, 0 `[SKIP]`**;
+  `qwen4_dg2_sg8` 6/6 and T5/T8b modules unchanged; single 89-kernel counts on
+  both `qwen4_moe_kernels` and `qwen4_moe_kernels_decode128` for all targets
+  (relaxed gate on acm_g10). Both new kernels in the 256-GRF and 128-GRF
+  modules have `grf=256/128`, `reqSubGroup=8`, `has_dpas=true`, no spill or
+  private memory fields (0/0), `slm=4096/8192 B`, and disassembly
+  `dpas.8x8 (8|M0)` (17 static instructions each, 0 other dpas forms).
+  Existing acm_g10 relaxed-gate spills remain legacy only: `qwen4_moe_kernels`
+  13/89 (worst 22720 B) and `_decode128` 29/71 checked (worst 11264 B).
 - Oracle: `tests/dg2_moe_dpas_oracle.sh` / `tests/Dockerfile.moe_dpas`
   compile the 256-GRF module and the 128-GRF decode module and run
-  `tests/dg2_moe_dpas_oracle_host.cpp` on the A770M (GPU window, not run in
-  this CPU prep). It checks the `qwen4_moe_group_m8` table against a CPU
-  compaction and compares grouped gate+up and down+reduce with the M=1 fast
-  per-pair kernels (`bitdiff == 0`) and CPU references for M=2/5/8.
+  `tests/dg2_moe_dpas_oracle_host.cpp` on the A770M (only dGPU render node
+  exposed). **28/28 cases PASS** on pci `0x5690`; grouped gate+up and
+  down+reduce M=2/5/8 match the M=1 fast per-pair kernels with **bitdiff=0**
+  and CPU references on both modules; `qwen4_moe_group_m8` table check
+  `groups_bad=0`. The oracle generates distinct top-k experts per token (the
+  router contract the bitmask/nibble group table represents), with repeated
+  experts across tokens to exercise grouping.
+- A770M real verify A/B, flags `--kv-quant int8 --max-seq 8192
+  --moe-cache-slots auto --moe-host-gb 14 --no-vision`, `XE_DFLASH_ADAPTIVE_K=0`,
+  29-token chat prompt `"Say hello in one short sentence."`, `max_tokens=32`,
+  median of 3 fresh-process CLI runs (cold MoE expert H2D in prefill).
+  `on` = default grouped, `off` = `XE_MOE_GRP_VERIFY=0`, `fb` = 1-run
+  `XE_NO_MOE_DEC_FAST=1` reference. All runs (36 on + 36 off + 12 fb) had
+  **ndiff=0** vs plain and across repeats/variants; output text matched
+  `"Hello! It's great to meet you."`. TS profile confirmed the grouped
+  kernels launch for MTP/DFlash verify (40 launches each per verify step) on
+  the `--moe-cache-slots` slot-id path (`slots=5461`).
+
+| ctx | arm | prefill t/s on/off/fb | decode t/s on/off/fb | verify ms on/off/fb | accept on |
+|---|---|---|---|---|---|
+| 29 | plain | 29.3 / 28.9 / 28.7 | 16.33 / 15.92 / 14.59 | - | - |
+| 29 | MTP K=3 | 29.1 / 29.1 / 28.7 | 13.93 / 13.17 / 13.29 | 105.9 / 112.8 / 111.2 | 25.0% |
+| 29 | DFlash K=3 | 29.6 / 28.9 / 29.1 | 20.27 / 20.54 / 20.37 | 128.4 / 126.7 / 127.7 | 66.7% |
+| 29 | DFlash K=7 | 28.8 / 29.1 / 29.1 | 17.37 / 17.31 / 16.85 | 173.2 / 173.7 / 178.6 | 34.7% |
+| 485 | plain | 86.9 / 88.0 / 87.9 | 16.54 / 17.01 / 16.01 | - | - |
+| 485 | MTP K=3 | 84.0 / 84.6 / 84.5 | 19.06 / 20.57 / 19.40 | 97.6 / 89.1 / 95.1 | 48.6% |
+| 485 | DFlash K=3 | 88.1 / 88.3 / 88.3 | 25.03 / 26.65 / 25.61 | 112.4 / 105.0 / 109.8 | 75.0% |
+| 485 | DFlash K=7 | 87.7 / 88.2 / 88.4 | 12.92 / 12.85 / 14.40 | 249.4 / 250.7 / 249.9 | 41.5% |
+| 1849 | plain | 173.9 / 173.7 / 173.7 | 17.05 / 17.06 / 16.03 | - | - |
+| 1849 | MTP K=3 | 164.6 / 164.3 / 164.7 | 17.68 / 18.18 / 16.93 | 98.7 / 95.5 / 96.2 | 42.1% |
+| 1849 | DFlash K=3 | 153.9 / 154.0 / 153.8 | 26.89 / 27.37 / 26.50 | 114.3 / 112.1 / 116.2 | 84.6% |
+| 1849 | DFlash K=7 | 154.0 / 154.0 / 153.9 | 14.91 / 14.84 / 16.61 | 280.9 / 281.8 / 293.0 | 50.0% |
+
+  Grouped verify is broadly neutral on this 256-expert workload: slightly
+  faster on MTP K=3 at ctx29 (-6% verify), ~2-6% verify slowdown on some
+  ctx485/1849 speculative cells, and flat at DFlash K=7; unique-expert share
+  is already high for P<=64 and the native SG8 DPAS tiles compute 8 rows per
+  unique expert. M=1 plain decode is unchanged; all switches fall back
+  cleanly with bit-identical tokens.
+
+- Profile on the warm path (`XE_SERVE_PROFILE=1`): plain server run 2/3
+  `[PROFILE M=29] tot=185.19/183.67ms | PLE=9.87/9.35 HC=35.69/34.39
+  GDN=42.69/42.79 QSA=15.06/14.90 MoE=77.64/78.00 LMH=4.23/4.24`, matching
+  T5 `tot=184.50ms, MoE=77.41`. Verify `[PROFILE M=4]` with DFlash K=3
+  `tot=118.6-159.1ms | HC~22.2 GDN~29.6 QSA~9.6 MoE=48.0-88.8 LMH~8.6`
+  (grouped on) vs `tot=118.4-160.1ms MoE=48.5-89.2` (off); the first step
+  includes cache fill. Warm plain server without profile: run 1 cold
+  988.8ms/29.33 t/s, runs 2/3 warm 160.3/161.8ms = **180.96/179.29 t/s
+  prefill**, decode **18.85/18.83 t/s**, text correct — not regressed vs T5
+  (168-180 t/s, decode 18.78-18.86 t/s). DFlash server smoke
+  `serve --dflash --dflash-k 3`: warm prefill 179.54 t/s, decode 28.19 t/s,
+  `spec_drafted=24 spec_accepted=16`, text `"Hello! It's great to meet you."`.
+- Long-prompt safety: ctx 718 fresh CLI plain/MTP K=3/DFlash K=3 =
+  prefill 113.5/110.4/114.6 t/s, decode 16.98/20.82/27.92 t/s, ndiff=0; ctx
+  1849 covered in the table above; no `DEVICE_LOST` or Level Zero errors in
+  any of the 84 benchmark runs (72 grouped on/off + 12 fallback); throwaway
+  containers removed and llama stack restored healthy.
