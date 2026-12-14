@@ -569,10 +569,12 @@ int main(int argc, char** argv) {
 
     const Shape cases[] = {
         // Small-M dump_i32==2 (W3A16 digit rows) + tails.
+        {"xebit3_dpas_m8_sk4",       4,  2,   64, 128, 2, true},  // engine M=2
         {"xebit3_dpas_m8_sk4",       8,  4,  128, 128, 2, true},
         {"xebit3_dpas_m8_sk4",       6,  3,   33, 192, 2, false},
         {"xebit3_dpas_m16_sk4",     16,  8,   64, 192, 2, true},
         {"xebit3_dpas_m16_sk4",     10,  5,   17, 128, 2, false},
+        {"xebit3_dpas_m16_sk4",     16, 16,   65, 192, 0, true},  // engine M=16 W3A8
         // sk8_wgn1 variants (qwen3 hybrid narrow-N path).
         {"xebit3_dpas_m8_sk8_wgn1",  8,  4,   32, 448, 2, true},
         {"xebit3_dpas_m16_sk8_wgn1",16,  8,   17, 512, 2, false},
@@ -589,6 +591,7 @@ int main(int argc, char** argv) {
         {"xebit3_dpas_m128_n16",    128,128,  256, 128, 0, false},
         // 256Mx256N at lx=256 (m_tile=128) and lx=512 (m_tile=256).
         {"xebit3_dpas_m256_n256",    65, 65,  257, 192, 0, true},
+        {"xebit3_dpas_m256_n256",   128,128,  256, 128, 0, true},  // engine M=128
         {"xebit3_dpas_m256_n256",   129,129,  257, 192, 0, false},
         {"xebit3_dpas_m256_n256",   256,256,  256, 128, 0, true},
         {"xebit3_dpas_m256_n256",   256,256, 8192, 128, 0, true}, // lx=512 (gx*ceil(M/256)=32)
