@@ -652,6 +652,8 @@ public:
     ze_kernel_handle_t k_moe_x4_dn_fast_m2_             = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_routed_ = nullptr;
+    ze_kernel_handle_t k_moe_x3_gu_bf16_xmx_grp_routed_ = nullptr;
+    ze_kernel_handle_t k_moe_x3_dn_bf16_xmx_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_routed_m16_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_routed_m16_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_had128_fast_         = nullptr;

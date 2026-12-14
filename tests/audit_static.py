@@ -50,10 +50,13 @@ def check_kernel_abi():
     k_sigs = {}
     for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
         bn = os.path.basename(path)
-        r = subprocess.run(["gcc", "-E", "-P", "-x", "c", path], capture_output=True, text=True)
-        for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", r.stdout):
-            args = [a.strip() for a in m.group(2).split(",") if a.strip()]
-            k_sigs[m.group(1)] = (bn, len(args))
+        # DG2-only kernels live under #if defined(XE_TARGET_DG2); scan both
+        # preprocessor views so literal lookups for acm_g10 validate too.
+        for extra in ([], ["-DXE_TARGET_DG2"]):
+            r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *extra, path], capture_output=True, text=True)
+            for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", r.stdout):
+                args = [a.strip() for a in m.group(2).split(",") if a.strip()]
+                k_sigs[m.group(1)] = (bn, len(args))
     mismatches = []
     missing_literals = []
     checked = 0

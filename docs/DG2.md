@@ -725,3 +725,44 @@ slots and gives 33.1 t/s prefill / 22.75 t/s decode. For T8 recommend the
 resident `--no-kv-unified` config for plain decode (30 t/s); DFlash K=3 is the
 best speculative arm on the default streaming-cache config (21.5-25.0 t/s vs
 16.4-17.2 plain).
+
+## T8c (#87): grouped M=2..8 XeBit3 routed-MoE verify
+
+- Adds two DG2-only SG8 kernels under `#if defined(XE_TARGET_DG2)` in
+  `kernels/qwen4_moe_kernels.cl`:
+  `qwen4_moe_x3_gu_silu_bf16_xmx_grp_routed` and
+  `qwen4_moe_x3_down_bf16_xmx_grp_routed`. Host grouping/group-table layout
+  and kernel names follow `SergiioB/xe-serve#145` (Apache-2.0); the kernel
+  bodies are native SG8 `dpas.8x8` rewrites with coalesced 1-D loads (no SG16
+  short/short8 DPAS, no 2D block I/O). T2c arcint row-set (int8 activation
+  quantization + route tiles) was evaluated and is not used for M<=8 because
+  it changes the arithmetic order and needs extra activation/route buffers,
+  breaking bitwise M-invariance with the M=1 bf16 DPAS decode path. The T2c
+  adapted files are Apache-2.0 (marfrit/arcint); no arcint kernel code is
+  copied into xe-serve for this task.
+- Host dispatch in `src/qwen4_model.cpp`: `routed_grp_x3` for XeBit3
+  `M=2..8`, `top_k=8`, `gs=64`, fast SM8 kernels present, using
+  `try_get_kernel` fallbacks. It reuses `qwen4_moe_group_m8` /
+  `qwen4_router_gemv_topk8_group_m8` and the `[3*64]` group table. It is
+  disabled by `XE_NO_MOE_DEC_FAST=1` / `XE_MOE_GRP_VERIFY=0`; M=1 and older
+  kernel packs keep the existing per-pair path; `--moe-cache-slots` group
+  tables are rebuilt over slot ids as before.
+- Grid/local match PR #145: gate+up `(ceil(I/16), P, 1)` local 128
+  (16 SG8: 4 K-split x 2 up x 2 column halves), down `(ceil(N/16), 1, 1)`
+  local 256 (32 SG8: 16 task slots x 2 column halves). Per-expert K order and
+  epilogue reduction match `qwen4_moe_x3_gu_silu_prerot_fast` /
+  `qwen4_moe_x3_down_red_prerot_fast`, so grouped M=2..8 rows are bit-identical
+  with M=1 serial rows.
+- Xe2 targets are unchanged (no new Xe2 kernels; 89-kernel gate unchanged).
+  On `acm_g10` the module count is also 89 now (the two Xe2-only W4A8 flat-LSC
+  tile kernels are excluded, and the two grouped kernels are added).
+  CPU-only ocloc build for `bmg_g21,bmg_g31,acm_g10` (30/30 modules) reports
+  both new kernels `grf=128/256`, `spill=0`, `slm=4096/8192 B`,
+  `reqSubGroup=8`, `has_dpas=true`, disassembly `dpas.8x8 (8|M0)` = 16 static
+  instructions each.
+- Oracle: `tests/dg2_moe_dpas_oracle.sh` / `tests/Dockerfile.moe_dpas`
+  compile the 256-GRF module and the 128-GRF decode module and run
+  `tests/dg2_moe_dpas_oracle_host.cpp` on the A770M (GPU window, not run in
+  this CPU prep). It checks the `qwen4_moe_group_m8` table against a CPU
+  compaction and compares grouped gate+up and down+reduce with the M=1 fast
+  per-pair kernels (`bitdiff == 0`) and CPU references for M=2/5/8.
