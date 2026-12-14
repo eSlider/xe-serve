@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+# Image for the DG2 XeHP/SG8 DPAS oracle: ocloc (dg2-g10 / pci 0x5690), a C++
+# host compiler and the Level Zero runtime.
+#
+# Built by tests/dg2_dpas_xehp_oracle.sh.
+FROM ubuntu:26.04
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates intel-ocloc libigdfcl2 libze-dev libze1 \
+      libze-intel-gpu1 libigc2 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /oracle
+COPY dg2_dpas_xehp_oracle.cl /oracle/
+COPY dg2_dpas_xehp_oracle_host.cpp /oracle/
+RUN g++ -O2 -o /oracle/host /oracle/dg2_dpas_xehp_oracle_host.cpp -lze_loader
+CMD set -eux; \
+    ocloc compile -file /oracle/dg2_dpas_xehp_oracle.cl -device 0x5690 -64 \
+      --format zebin -output xehp_oracle -output_no_suffix -out_dir /tmp \
+      -options "-I /oracle/kernels -cl-std=CL3.0 -DXE_TARGET_DG2"; \
+    /oracle/host /tmp/xehp_oracle.spv
