@@ -312,7 +312,24 @@ inline uint64_t estimate_dflash_vram_reserve_bytes(const std::string& dflash_dir
     // DFlash-2 configs are not XeDraft configs (`dflash_config` instead of `xedraft_config`).
     // Its loader converts to INT8/compact-head and the loaded VRAM is bounded by the safetensors
     // bytes (A770M measured: 0.66 GiB loaded vs 0.736 GiB file); no generic +512 MiB fallback.
-    if (root.has("dflash_config")) return safetensors_bytes;
+    // The default compact INT8 head reads the fixed 64K rows of the target INT8 lm_head in place
+    // (only the 4K ring is copied), so its reserve drops by default_compact_v * hidden bytes.
+    if (root.has("dflash_config")) {
+        uint64_t reserve = safetensors_bytes;
+        const char* hi = std::getenv("XE_DFLASH_HEAD_INPLACE");
+        const bool head_inplace = !(hi != nullptr && std::string(hi) == "0");
+        const char* cv = std::getenv("XE_DFLASH_COMPACT_V");
+        if (head_inplace && (cv == nullptr || cv[0] == '\0') &&
+            root.has("hidden_size") && root.at("hidden_size").is_integral_number() &&
+            root.has("vocab_size") && root.at("vocab_size").is_integral_number()) {
+            const uint64_t H = (uint64_t)root.at("hidden_size").i64;
+            const uint64_t V = (uint64_t)root.at("vocab_size").i64;
+            const uint64_t compact_v = (V > 65536) ? 65536ULL : 0ULL;
+            const uint64_t saved = compact_v * H;
+            reserve = (reserve > saved) ? (reserve - saved) : 0ULL;
+        }
+        return reserve;
+    }
 
     auto env_opt = [](const char* s) -> int {
         if (s == nullptr || s[0] == '\0') return -1;

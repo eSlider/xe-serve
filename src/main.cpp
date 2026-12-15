@@ -10243,6 +10243,22 @@ static int run_main(int argc, char** original_argv) {
             const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
             chunk = (cap_gib > 0.0 && cap_gib <= 10.0) ? 512 : 1024;
         }
+        {
+            // DFlash-2 on a 16 GiB full-res card: the default in-place compact head frees ~128 MiB, which lets the
+            // resident expert pool fit with a 512-row chunk (256-row default/flag used to be the max). Keep smaller
+            // chunks on lower-VRAM cards and partial/131K paths unless explicitly requested.
+            const char* ac = std::getenv("XE_DFLASH_AUTO_CHUNK");
+            const char* hi = std::getenv("XE_DFLASH_HEAD_INPLACE");
+            const bool auto_on = !(ac != nullptr && std::string(ac) == "0");
+            const bool inplace_on = !(hi != nullptr && std::string(hi) == "0");
+            if (auto_on && inplace_on && !dflash_dir.empty() && moe_cache.enabled && max_seq <= 8192 &&
+                l0.total_vram_bytes_ >= (15ULL << 30) && l0.total_vram_bytes_ < (20ULL << 30) &&
+                (chunk == 256 || (prefill_chunk == 0 && chunk > 512))) {
+                chunk = 512;
+                std::fprintf(stderr, "[Qwen4] DFlash full-res: raising prefill chunk %d -> 512 (in-place compact head frees VRAM)\n",
+                             prefill_chunk > 0 ? prefill_chunk : 1024);
+            }
+        }
         if (moe_cache.enabled) {
             // VRAM the slots must leave free for allocations made after the engine: Vision and the DFlash drafter.
             // vram keeps the historical 1 GiB for the resident weights; ram needs only one encode's transient.
