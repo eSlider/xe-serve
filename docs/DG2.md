@@ -1436,6 +1436,53 @@ Decode 4K 4096 gen32 medians: plain 51.32 -> 60.52 tok/s (+17.9%), partial
 20.70 -> 21.96 (+6.1%), DFlash 104.31 -> 109.71 (+5.2%); 512 decode unchanged.
 `qwen4_dg2_sg8` on `acm_g10` is 15/15 kernels with 0 spills.
 
+### Follow-up quality and warm-prefix receipt
+
+Official `--eval-seq-logits` path (`tests/quality_gate_suite.py --kl-compare`)
+on Qwen4 `XeBit3` plain full-res, base `7602296` vs T18 head, with the same
+fixed token-id windows and the same plain flags. Two inputs:
+`eval_2048p512.bin` (`S=2,L=2560,P=2048`, prose+code fixture tokens, sha256
+`ab710080b84db4...`) and `eval_4096p512.bin` (`S=1,L=4608,P=4096`, mixed
+prose+code stream, sha256 `2be3e1a2d42074...`). The 2K and 4K scoring spans
+exercise the `score_stride >= 1024` QSA indexer path.
+
+| eval input | output shape | scored rows | base/new logits sha256 | KL mean / max | max abs diff | differing elements | official ref/cand PPL | true next-token PPL |
+|---|---|---:|---|---:|---:|---:|---:|---:|
+| 2x2560 P=2048 | 2x512x248320 | 1022 | `d4d28c6b9d38...` both | 0 / 0 | 0.0 | 0 / 254,279,680 | 1.28294 / 1.28294 | 1.88394 (1022 tok, NLL 0.63336) |
+| 1x4608 P=4096 | 1x512x248320 | 511 | `c1a687f75584...` both | 0 / 0 | 0.0 | 0 / 127,139,840 | 1.49142 / 1.49142 | 3.21117 (511 tok, NLL 1.16664) |
+
+Logits are byte-identical base vs T18 head (`top1_match=1`, `dppl=0`), so the
+quality receipt is unchanged; these are base-vs-head comparisons, not a new
+BF16-gold KL measurement.
+
+Warm-prefix latency (T18 head, A770M, greedy gen=32 streaming, 3-run medians,
+3 distinct chains per arm): `A` is a unique prompt of length `Lctx`; `B=A+ext`
+adds 64 distinct tokens and hits A's end snapshot; cold is the exact same `B`
+on a fresh server with a cold cache. `U` is an unrelated prompt of the same
+length as `B`, sent immediately after warm `B` while the background snapshot
+may still be finishing.
+
+| config / ctx | warm `cache_status` / `cache_n` | reused tokens (of B) | TTFT hit vs cold (ms) | wall hit vs cold (ms) | decode hit vs cold (tok/s) | gap0 hit vs cold (ms) | hidden hit vs cold (ms) | hit vs cold hashes |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| plain 512 | snapshot 3/3, 512 | 512/576 (88.9%) | 208.86 vs 510.58 (2.45x, -59.1%) | 707.16 vs 1002.53 (1.42x, -29.5%) | 62.36 vs 63.05 | 21.27 vs 21.38 | 0.42 vs 0.57 | 3/3 bit-exact |
+| DFlash 512 | snapshot 3/3, 512 | 512/576 (88.9%) | 203.33 vs 708.82 (3.49x, -71.3%) | 521.44 vs 1046.98 (2.01x, -50.2%) | 104.27 vs 101.48 | 46.18 vs 45.71 | 8.21 vs 7.92 | 3/3 bit-exact |
+| plain 4096 | snapshot 3/3, 4096 | 4096/4160 (98.5%) | 228.14 vs 2842.24 (12.46x, -92.0%) | 734.80 vs 3355.76 (4.57x, -78.1%) | 61.25 vs 61.05 | 25.06 vs 25.07 | 0.50 vs 0.46 | 3/3 bit-exact |
+| DFlash 4096 | snapshot 3/3, 4096 | 4096/4160 (98.5%) | 238.16 vs 4540.15 (19.06x, -94.8%) | 582.56 vs 4879.78 (8.38x, -88.1%) | 92.22 vs 92.30 | 50.38 vs 50.70 | 8.23 vs 8.37 | 3/3 bit-exact |
+| partial/131K 4096 | snapshot 3/3, 4096 | 4096/4160 (98.5%) | 318.48 vs 3290.78 (10.33x, -90.3%) | 1756.66 vs 4740.40 (2.70x, -62.9%) | 21.56 vs 21.39 | 54.49 vs 54.82 | 0.27 vs 0.21 | 3/3 bit-exact |
+
+All 15/15 warm B requests hit (`cache_status=snapshot`), all 15/15 cold B
+requests missed (`cache_n=0`), no OOM/errors. `U` requests all missed
+(`cache_n=0`); TTFT delta vs cold B was within +5.8 ms down to -4.8 ms and wall
+delta within -5.5% to +1.2% (the -5.5% DFlash 512 case is a higher DFlash
+accept rate on U, 100% vs 84.6%), so an unmatched request is not blocked by a
+pending background snapshot. DFlash's residual ~23 ms `df_ctx` ingest appears
+on the full 4096-token `A` prompt (warm A hidden median 23.54 ms) and is not
+caused by the snapshot: warm `B=4160` has only a 64-token tail ingest
+(hidden 8.23 ms, same as cold B 8.37 ms). Base DFlash cold hashes on the same
+three 4160-token prompts equal the T18-head hashes (plain vs DFlash tails
+differ on 2/3 of these synthetic prompts on both base and head, so that is
+pre-existing and not a T18 regression).
+
 ### Rejected / not implemented
 
 - **Decode prepack second weight copy:** dense XeBit4 `q_pack` is ~690 MiB;
