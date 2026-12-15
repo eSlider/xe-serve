@@ -1499,3 +1499,62 @@ pre-existing and not a T18 regression).
   devices in one context with P2P or pinned-host bounce, with no network
   transport. PP also rejects `--dflash`/`--mtp`, so remote LAN sharding is not
   implemented or recommended.
+
+## T19 (#116): continuous DG2 optimization loop (batches 1–3)
+
+All changes are opt-in or validated defaults on local A770M (`card1`/`renderD129`, pci 0x5690, acm_g10),
+Docker only, one GPU client, `arc-xe` stopped, remote untouched. Kernel pack unchanged from T18
+(`bmg_g21,bmg_g31,acm_g10`, Xe2 strict 0-spill; `qwen4_dg2_sg8` 15/15 acm_g10 0-spill).
+
+### Accepted changes
+
+- **`ae91ca9` DFlash DG2 ingest batch:** fallback 8-row W8A8 slices submitted as one 256-row command list
+  (`XE_DFLASH_INGEST_BATCH=1` default). Hidden ~23→13 ms; DFlash 4096 prefill +1.6%.
+- **`542d5d8` DFlash layer-major prefill (opt-in):** `XE_DFLASH_LAYER_MAJOR=1`, tap stride per group
+  (`XE_DFLASH_LM_GROUP_CHUNKS`, default 6), per-group ingest/checkpoint return; +3% prefill at chunk256,
+  hidden higher; left opt-in because dense/HC/GDN/QSA remain M=256. On chunk1024 group2 is neutral.
+- **`3588d02` DFlash in-place compact head + chunk 512:** Qwen4 DFlash2 defaults to the in-place INT8
+  head (`XE_DFLASH_HEAD_INPLACE=1`): fixed 64K rows read target INT8 lm_head, only 4K ring copied,
+  saving 128.2 MiB. Reserve estimate accounts for it; 15–20 GiB full-res auto chunk 256→512/1024
+  (`XE_DFLASH_AUTO_CHUNK=0` opt-out).
+- **`99587c6` HC phase-alias + conditional row-set scratch:** transient HC buffers live in the HC phase
+  arena; `d_moe_rs_*` allocated only with `XE_MOE_ROWSET` / `XE_MOE_ROWSET_MIN_M>0`. Frees ~37 MiB at
+  M=1024; enables full-res DFlash chunk 1024 (all 256 experts resident, 12.30 of 12.32 GiB free,
+  total 14.97/15.11 GiB).
+- **`5a5904e` plain full-res auto chunk 1024:** 512/default chunks raised to 1024 on 15–20 GiB full-res
+  cards (`XE_QWEN4_AUTO_CHUNK=0` opt-out). Chunk 2048 is faster (~+2–3%) but changes one near-tie greedy
+  token on an 8K prompt, so it remains explicit `--prefill-chunk 2048` only.
+- **`63599e1` DFlash m16 ingest slices + 1024-row scratch:** full 16-row blocks use the existing
+  `q4df_i8_dpas_m16_*` kernels (rm8 fallback for remainders), scratch cap `XE_DFLASH_INGEST_ROWS=1024`
+  (`XE_DFLASH_INGEST_M16=0` disables m16). Hidden 43.5→31.1 ms @4096, 23.4→17.4 ms @512; bit-exact.
+- **`0ca587c` partial/131K default chunk 2048:** default partial prefill chunk 1024→2048 (same opt-out
+  `XE_QWEN4_AUTO_CHUNK=0`); S=5461 MoE slots retained, KV pool adapts; +4.9% prefill @4K.
+- **`0533104`, `1b4443e` memory hygiene:** GDN WY/qkv_conv/qn/kn/gate scratch sized to the DG2 L2-pipe
+  sub-range (512 rows) instead of M (phase arena 162.6→121.2 MiB @M1536, GDN 108.4→74.3 @M1024);
+  `d_mid_o_/d_mid_ml_` moved to QSA phase arena and `d_emb_in_` to PLE phase arena (~20 MiB saved @M1024).
+
+### Real-sampling KPI (3-run medians, T=1.0, top_p=0.95, top_k=20, seed=42; default T15 flags auto chunks now)
+
+| workload | T18 baseline | T19 head |
+|---|---|---|
+| plain 512 | dec 61.38, wall 846 ms | dec 61.58, TTFT 339.8 ms, wall 843.5 ms |
+| plain 4096 | pre 1520, dec 59.86, TTFT 2697, wall 3226 ms | **pre 1699.3, dec 59.65, TTFT 2413.8, wall 2932.2 ms** |
+| plain 8000 | pre 1443.3, dec 59.39, TTFT 5546.5, wall 6070.3 ms | **pre 1616.1, dec 59.38, TTFT 4954.3, wall 5477.0 ms** |
+| DFlash K3 512 | pre 1045.8, dec 114.39, TTFT 501, wall 795.2 ms | **pre 1528.3, dec 117.95, TTFT 337.6, wall 617.9 ms** |
+| DFlash K3 4096 | pre 977.2, dec 103.04, TTFT 4200, wall 4521.2 ms | **pre 1617.7, dec 104.8, TTFT 2535.7, wall 2856.5 ms** |
+| partial/131K 4096 greedy | pre 1474.6, dec 21.96, wall 4193.8 ms | **pre 1546.8, dec 21.96, wall 4064.1 ms** |
+| C=4 `--max-seq 4096` throughput | ~46–47 agg C=1 seq | **69.05 agg tok/s** |
+
+Parity: `t16_bench parity` 29/512/4096 = `7708ba08a67e` / `e30276de3d33` / `978c3bbfdc5e` for plain,
+partial and DFlash; plain 8000 chunk1024 greedy salts match baseline (`3213400ef588` /
+`41a8a5a56149` / `8e8682d038df`). `tests/audit_static.py` and CPU suites pass; no kernel changes.
+
+### Rejected / neutral findings
+
+- SG8 W8A8 ingest `q4df_i8_dpas_mchunk_sg8` (RB=4): 0-spill and oracle pass, but load-instruction-bound
+  (11.4 ms / 256 rows), no gain over split-K m8/m16 slices.
+- DFlash ingest m16 nosplit for N=2048/512: hidden 32→107–188 ms (occupancy loss); keep ks8/ks16.
+- DFlash layer-major at chunk1024 group2: neutral; hidden ingest dominates.
+- Plain auto chunk 2048: parity flip on one 8000-token greedy salt (`e68a6b5da322` vs `41a8a5a56149`),
+  kept opt-in only.
+- Scheduler C=2 single request penalty now ~1.3% vs C=1 (hashes match); no extra fast path needed.
