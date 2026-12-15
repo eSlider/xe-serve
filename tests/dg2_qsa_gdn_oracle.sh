@@ -22,7 +22,8 @@ done
 ctx=$(mktemp -d "${TMPDIR:-/tmp}/qsa-gdn-dpas.XXXXXX")
 trap 'rm -rf "$ctx"' EXIT
 mkdir -p "$ctx/kernels"
-cp "$repo/kernels/qwen4_dg2_sg8.cl" "$repo/kernels/dg2_qsa_gdn_sg8.h" "$repo/kernels/dg2_hf_dpas_sg8.h" "$ctx/kernels/"
+cp "$repo/kernels/qwen4_dg2_sg8.cl" "$repo/kernels/dg2_qsa_gdn_sg8.h" "$repo/kernels/dg2_hf_dpas_sg8.h" \
+   "$repo/kernels/dg2_moe_rowset_sg8.h" "$repo/kernels/dg2_moe_xebit3_decode.h" "$ctx/kernels/"
 cp "$repo/tests/dg2_qsa_gdn_oracle_host.cpp" "$repo/tests/Dockerfile.qsa_gdn" "$ctx/"
 img=xe-qsa-gdn-dpas:dg2
 docker build -q -f "$ctx/Dockerfile.qsa_gdn" -t "$img" "$ctx" >/dev/null

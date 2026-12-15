@@ -956,6 +956,7 @@ inline void hc_dg2_comb_inj_slots_inv(
     const int lane = lid & 15;
     const int nblk = (int)get_local_size(0) >> 4;
     const int hs_stride = H >> 1;
+    const int pb_stride = H >> 3;
 
     uint4 hv[4], pv[4], iv[4];
     float inj_s[4];
@@ -968,7 +969,7 @@ inline void hc_dg2_comb_inj_slots_inv(
     for (int t = 0; t < NT; ++t) {
         hv[t] = ((global const uint4*)hr)[(long)t * hs_stride + lid];
         if (has_prev) {
-            pv[t] = ((global const uint4*)pb)[(long)t * hs_stride + lid];
+            pv[t] = ((global const uint4*)pb)[(long)t * pb_stride + lid];
             inj_s[t] = pinj[t * 4];
         }
     }

@@ -11,6 +11,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /oracle
 COPY kernels/dg2_qsa_gdn_sg8.h /oracle/kernels/
 COPY kernels/dg2_hf_dpas_sg8.h /oracle/kernels/
+COPY kernels/dg2_moe_rowset_sg8.h /oracle/kernels/
+COPY kernels/dg2_moe_xebit3_decode.h /oracle/kernels/
 COPY kernels/qwen4_dg2_sg8.cl /oracle/kernels/
 COPY dg2_qsa_gdn_oracle_host.cpp /oracle/
 RUN g++ -O2 -std=c++17 -o /oracle/host /oracle/dg2_qsa_gdn_oracle_host.cpp -lze_loader && \

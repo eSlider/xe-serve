@@ -13,6 +13,7 @@ WORKDIR /oracle
 COPY kernels/dg2_block_io.h /oracle/kernels/
 COPY kernels/dg2_dpas.h /oracle/kernels/
 COPY kernels/dg2_hc_sg8.h /oracle/kernels/
+COPY kernels/dg2_lmh_sg8.h /oracle/kernels/
 COPY kernels/qwen4_i8_tiers.cl /oracle/kernels/
 COPY dg2_hc_dpas_oracle_host.cpp /oracle/
 RUN g++ -O2 -o /oracle/host /oracle/dg2_hc_dpas_oracle_host.cpp -lze_loader
