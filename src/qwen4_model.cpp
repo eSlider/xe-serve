@@ -2225,6 +2225,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     }
     k_idx_kpool_pack_       = l0_.try_get_kernel(qsa_gdn_mod, "qwen4_qsa_indexer_kpool_pack_bf16");
     k_idx_score_xmx_nb4_pk_ = l0_.try_get_kernel(qsa_gdn_mod, "qwen4_qsa_indexer_score_xmx_bf16_nb4_pk");
+    k_idx_score_exact_      = l0_.try_get_kernel(qsa_gdn_mod, "qwen4_qsa_indexer_score_exact_bf16");
     k_hc_comb_norm_q8_inj_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_inj_bf16");
     k_hc_comb_norm_q8_inj_ar_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_inj_ar_bf16");
     k_hc_comb_norm_q8_inj_ar_host_ = l0_.get_kernel(mod_q4_128_, "qwen4_hc_comb_norm_actq8_inj_ar_host_bf16");
@@ -7180,6 +7181,9 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                     l0_.launch(k_idx_score_xmx_nb4_, (uint32_t)((score_stride + 255) / 256), nb4_gy, 1, nb4_lx, 1, 1,
                                iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
                 }
+            } else if (k_idx_score_exact_ != nullptr && M <= step_decode_rows_ && score_stride >= 1024) {
+                l0_.launch(k_idx_score_exact_, (uint32_t)((score_stride + 63) / 64), (uint32_t)qm, 1, 64, 1, 1,
+                           iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
             } else if (M > step_decode_rows_ || score_stride >= 1024) {
                 l0_.launch(k_idx_score_xmx_, (uint32_t)((score_stride + 63) / 64), (uint32_t)((qm + 15) / 16), 1, 128, 1, 1,
                            iq_tile, lw.idx_k_pool, pos_tile, d_idx_scores_, qm, score_stride);
@@ -16199,7 +16203,10 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                         }
                     } else {
                         int score_stride = bucket_score_stride(b_m);
-                        if (verify && score_stride >= 1024) {
+                        if (k_idx_score_exact_ != nullptr && score_stride >= 1024) {
+                            l0_.launch(k_idx_score_exact_, (uint32_t)((score_stride + 63) / 64), (uint32_t)n, 1, 64, 1, 1,
+                                       iq_m, sl.idx_k_pool[state_l], pos_m, d_idx_scores_, n, score_stride);
+                        } else if (verify && score_stride >= 1024) {
                             l0_.launch(k_idx_score_xmx_, (uint32_t)((score_stride + 63) / 64), (uint32_t)((n + 15) / 16), 1, 128, 1, 1,
                                        iq_m, sl.idx_k_pool[state_l], pos_m, d_idx_scores_, n, score_stride);
                         } else {
