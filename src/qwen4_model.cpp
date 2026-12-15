@@ -3860,10 +3860,11 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     ph_hc.add(&d_hc_partial_inj_, (size_t)M * cfg_.hc_count * 4 * sizeof(float));
 
     ph_ple.add(&d_emb_in_,  (size_t)M * H * 2);
+    ph_ple.add(&d_ple_gvn_big_, (size_t)M * hc_dim * 2);
     ph_ple.add(&d_ple_key_, (size_t)M * hc_dim * 2);
     ph_ple.add(&d_ple_val_, (size_t)M * H * 2);
     ph_ple.add(&d_ple_gv_,  (size_t)M * hc_dim * 2);
-    d_ple_gvn_     = l0_.alloc_device((size_t)M * hc_dim * 2, 64);
+    d_ple_gvn_     = l0_.alloc_device((size_t)max_decode_batch_ * hc_dim * 2, 64);
 
     // The DG2 prefill GDN WY path (launch_gdn_wy_l2_pipe) processes the chunk in <=512-row sub-ranges and
     // passes the per-sub-range scratch (qkv_conv, qn/kn/dec/bet, wy_*) from offset 0; the large chunk buffers
@@ -4001,7 +4002,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     }
 
     // Dense DPAS scratch
-    d_xi8_         = l0_.alloc_device((size_t)2 * M * max_lin_k, 64);
+    // Linear scratch: M rows for prefill; the only 2*M-row user is the <=8-row W4A16 digit-split decode path (2*M<=16).
+    d_xi8_         = l0_.alloc_device((size_t)std::max(M, 16) * max_lin_k, 64);
     if (t6_dg2_) {
         // DG2 T6 staging for BF16 DPAS pack and packed INT8 dense activations. Sized for at most
         // 512 rows per chunk (64-row aligned padding) so long prefill chunks are processed in slices.
@@ -10667,9 +10669,9 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, Mc, H, cfg_.ple_embed_dim);
                     l0_.launch(k_ple_gate_norm_, (uint32_t)(H == 2048 && Mc >= 128 ? 1 : 4), (uint32_t)Mc, 1, 256, 1, 1,
                                d_ple_key_, d_ple_val_, hc_state, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
-                               d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
+                               d_ple_gv_, d_ple_gvn_big_, H, cfg_.rms_norm_eps);
                     int commit_only_0 = 0;
-                    launch_ple_conv(d_ple_gv_, d_ple_gvn_, lw.ple_conv1d_w, lw.ple_conv_ring, hc_state,
+                    launch_ple_conv(d_ple_gv_, d_ple_gvn_big_, lw.ple_conv1d_w, lw.ple_conv_ring, hc_state,
                                     d_positions_, Mc, cfg_.hc_dim(), commit_flag, commit_only_0);
                 }
 
@@ -12223,11 +12225,12 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     auto run_ple = [&](const Q4LayerWeights& lw) {
         launch_ple_linear(d_ple_in_, lw.ple_key_proj, d_ple_key_, M, cfg_.hc_dim(), cfg_.ple_embed_dim, exact_m1);
         launch_ple_linear(d_ple_in_, lw.ple_val_proj, d_ple_val_, M, H, cfg_.ple_embed_dim, exact_m1);
+        void* ple_gvn = (M <= max_decode_batch_) ? d_ple_gvn_ : d_ple_gvn_big_;
         l0_.launch(k_ple_gate_norm_, (uint32_t)(H == 2048 && M >= 128 ? 1 : 4), (uint32_t)M, 1, 256, 1, 1,
                    d_ple_key_, d_ple_val_, d_hc_state_, lw.ple_norm_key, lw.ple_norm_query, lw.ple_norm_conv,
-                   d_ple_gv_, d_ple_gvn_, H, cfg_.rms_norm_eps);
+                   d_ple_gv_, ple_gvn, H, cfg_.rms_norm_eps);
         int commit_only_0 = 0;
-        launch_ple_conv(d_ple_gv_, d_ple_gvn_, lw.ple_conv1d_w, lw.ple_conv_ring, d_hc_state_,
+        launch_ple_conv(d_ple_gv_, ple_gvn, lw.ple_conv1d_w, lw.ple_conv_ring, d_hc_state_,
                         d_positions_, M, cfg_.hc_dim(), commit_flag, commit_only_0);
     };
 

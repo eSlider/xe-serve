@@ -327,6 +327,11 @@ inline uint64_t estimate_dflash_vram_reserve_bytes(const std::string& dflash_dir
             const uint64_t compact_v = (V > 65536) ? 65536ULL : 0ULL;
             const uint64_t saved = compact_v * H;
             reserve = (reserve > saved) ? (reserve - saved) : 0ULL;
+            if (const char* cut = std::getenv("XE_DFLASH_RESERVE_CUT_MB")) {
+                const uint64_t mb = (uint64_t)std::max(0, std::atoi(cut));
+                const uint64_t bytes = mb << 20;
+                reserve = (reserve > bytes) ? (reserve - bytes) : 0ULL;
+            }
         }
         return reserve;
     }

@@ -1119,7 +1119,8 @@ public:
     void* d_ple_key_ = nullptr;     // [M, 8192] BF16
     void* d_ple_val_ = nullptr;     // [M, 2048] BF16
     void* d_ple_gv_ = nullptr;      // [M, 8192] BF16
-    void* d_ple_gvn_ = nullptr;     // [M, 8192] BF16
+    void* d_ple_gvn_ = nullptr;     // [<=max_decode_batch, 8192] BF16 persistent verify rows
+    void* d_ple_gvn_big_ = nullptr; // [M, 8192] BF16 PLE phase buffer for prefill chunks
 
     // GDN scratch
     void* d_qkvz_ = nullptr;        // [M, 12288] BF16
