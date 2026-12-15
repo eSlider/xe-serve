@@ -913,4 +913,498 @@ HC_DG2_SG8 kernel void qwen4_hc_up_w8g32_pre_v3(
     }
 }
 
+
+// =========================================================================
+// T13 B70_HC_TRAFFIC analogue: prefill HC without writing the BF16 normed Xn
+// plane.  qwen4_hc_comb_norm_inj_inv_bf16 performs the same combine/norm/inject
+// math as qwen4_hc_comb_norm_inj_bf16 but stores only inv_rms[M,4] (FP32) in
+// place of hc_normed[M,4H] BF16.  The down and up prefill kernels recompute
+// Xn = bf16((residual * inv) * (1 + norm_w)) from the untouched combined
+// residual (hc_state) with the exact combine operand order, so every bit of
+// the down/up math matches the baseline (no FP16-plane rounding trade).
+// Opt-in on host via XE_HC_TRAFFIC=1 (g32 HC prefill, H=2048, M>8).
+// =========================================================================
+inline void hc_dg2_unpack8(const uint4 u, float* v) {
+    v[0] = as_float((u.x & 0xFFFFu) << 16); v[1] = as_float(u.x & 0xFFFF0000u);
+    v[2] = as_float((u.y & 0xFFFFu) << 16); v[3] = as_float(u.y & 0xFFFF0000u);
+    v[4] = as_float((u.z & 0xFFFFu) << 16); v[5] = as_float(u.z & 0xFFFF0000u);
+    v[6] = as_float((u.w & 0xFFFFu) << 16); v[7] = as_float(u.w & 0xFFFF0000u);
+}
+
+inline uint4 hc_dg2_xn_pack8(const uint4 rv, const uint4 nwv, const float inv) {
+    float x[8], w[8], y[8];
+    hc_dg2_unpack8(rv, x);
+    hc_dg2_unpack8(nwv, w);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) y[j] = (x[j] * inv) * (1.0f + w[j]);
+    return (uint4)(
+        (uint)q4t_f32_to_bf16(y[0]) | ((uint)q4t_f32_to_bf16(y[1]) << 16),
+        (uint)q4t_f32_to_bf16(y[2]) | ((uint)q4t_f32_to_bf16(y[3]) << 16),
+        (uint)q4t_f32_to_bf16(y[4]) | ((uint)q4t_f32_to_bf16(y[5]) << 16),
+        (uint)q4t_f32_to_bf16(y[6]) | ((uint)q4t_f32_to_bf16(y[7]) << 16));
+}
+
+__attribute__((always_inline))
+inline void hc_dg2_comb_inj_slots_inv(
+    global ushort* hr, global const ushort* pb, global const ushort* wr, global const ushort* wj,
+    global float* inv, global float* part, global const float* pinj,
+    local float* sg_sq, local float* sg_inj,
+    const int NT, const int H, const int has_prev, const int has_inj, const float eps
+) {
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    const int nblk = (int)get_local_size(0) >> 4;
+    const int hs_stride = H >> 1;
+
+    uint4 hv[4], pv[4], iv[4];
+    float inj_s[4];
+    const uint4 wv = ((global const uint4*)wr)[lid];
+    if (has_inj) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) iv[k] = ((global const uint4*)(wj + (long)k * (4L * H)))[lid];
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        hv[t] = ((global const uint4*)hr)[(long)t * hs_stride + lid];
+        if (has_prev) {
+            pv[t] = ((global const uint4*)pb)[(long)t * hs_stride + lid];
+            inj_s[t] = pinj[t * 4];
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float x[8];
+        hc_dg2_unpack8(hv[t], x);
+        if (has_prev) {
+            float p[8];
+            hc_dg2_unpack8(pv[t], p);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) x[j] = fma(p[j], inj_s[t], x[j]);
+            hv[t] = (uint4)(
+                (uint)q4t_f32_to_bf16(x[0]) | ((uint)q4t_f32_to_bf16(x[1]) << 16),
+                (uint)q4t_f32_to_bf16(x[2]) | ((uint)q4t_f32_to_bf16(x[3]) << 16),
+                (uint)q4t_f32_to_bf16(x[4]) | ((uint)q4t_f32_to_bf16(x[5]) << 16),
+                (uint)q4t_f32_to_bf16(x[6]) | ((uint)q4t_f32_to_bf16(x[7]) << 16));
+            ((global uint4*)hr)[(long)t * hs_stride + lid] = hv[t];
+            hc_dg2_unpack8(hv[t], x);
+        }
+        float sum_sq = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sum_sq = fma(x[j], x[j], sum_sq);
+        sum_sq = sub_group_reduce_add(sum_sq);
+        if (lane == 0) sg_sq[t * 32 + sg] = sum_sq;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (sg == t) {
+            float s = sub_group_reduce_add((lane < nblk) ? sg_sq[t * 32 + lane] : 0.0f);
+            if (nblk > 16) s += sub_group_reduce_add((16 + lane < nblk) ? sg_sq[t * 32 + 16 + lane] : 0.0f);
+            if (lane == 0) sg_sq[t * 32] = rsqrt(s / (float)H + eps);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float w[8];
+    hc_dg2_unpack8(wv, w);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float inv_r = sg_sq[t * 32];
+        if (lid == 0) inv[(long)t * 4] = inv_r;
+        float x[8], nv[8];
+        hc_dg2_unpack8(hv[t], x);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) nv[j] = x[j] * inv_r * (1.0f + w[j]);
+        if (has_inj) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float q[8];
+                hc_dg2_unpack8(iv[k], q);
+                float a = fma(nv[0], q[0], 0.0f);
+                #pragma unroll
+                for (int j = 1; j < 8; ++j) a = fma(nv[j], q[j], a);
+                a = sub_group_reduce_add(a);
+                if (lane == 0) sg_inj[(t * 4 + k) * 32 + sg] = a;
+            }
+        }
+    }
+    if (has_inj) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (sg < 4) {
+                float s = sub_group_reduce_add((lane < nblk) ? sg_inj[(t * 4 + sg) * 32 + lane] : 0.0f);
+                if (nblk > 16) s += sub_group_reduce_add((16 + lane < nblk) ? sg_inj[(t * 4 + sg) * 32 + 16 + lane] : 0.0f);
+                if (lane == 0) part[t * 16 + sg] = s;
+            }
+        }
+    }
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_hc_comb_norm_inj_inv_bf16(
+    global ushort*       restrict hc_state,
+    global const ushort* restrict prev_blk,
+    global const float*  restrict prev_inj,
+    global const ushort* restrict norm_w,
+    global const ushort* restrict w_inj,
+    global float*        restrict inv_out,       // [M, 4] FP32 rsqrt(mean-square + eps)
+    global float*        restrict partial_inj,   // [M, 4, 4] FP32
+    const int H,
+    const int has_prev,
+    const int has_inj,
+    const float eps,
+    const int n_tok
+) {
+    const int s    = (int)get_group_id(0);
+    const int tpw  = (n_tok > (int)get_num_groups(1)) ? 4 : 1;
+    const int m    = (int)get_group_id(1) * tpw;
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    const int nthr = (int)get_local_size(0);
+    local float sg_sq[4][32];
+    local float sg_inj[4][4][32];
+
+    const long off = (long)m * (4 * H) + (long)s * H;
+    global ushort* hr = hc_state + off;
+    global const ushort* wr = norm_w + (long)s * H;
+
+    if (nthr * 8 == H) {
+        global const ushort* wj = w_inj + (long)s * H;
+        global const ushort* pb = has_prev ? (prev_blk + (long)m * H) : (global const ushort*)0;
+        global const float* pinj = has_prev ? (prev_inj + (long)m * 4 + s) : (global const float*)0;
+        global float* part = partial_inj + ((long)m * 4 + s) * 4;
+        global float* inv = inv_out + (long)m * 4 + s;
+        if (tpw == 4 && m + 4 <= n_tok) {
+            hc_dg2_comb_inj_slots_inv(hr, pb, wr, wj, inv, part, pinj, &sg_sq[0][0], &sg_inj[0][0][0],
+                                      4, H, has_prev, has_inj, eps);
+        } else {
+            for (int t = 0; t < min(tpw, n_tok - m); ++t) {
+                if (t > 0) barrier(CLK_LOCAL_MEM_FENCE);
+                hc_dg2_comb_inj_slots_inv(hr + (long)t * (4 * H), pb + (long)t * H, wr, wj,
+                                          inv + (long)t * 4, part + t * 16, pinj + t * 4,
+                                          &sg_sq[0][0], &sg_inj[0][0][0], 1, H, has_prev, has_inj, eps);
+            }
+        }
+        return;
+    }
+
+    const float inj_s = has_prev ? prev_inj[(long)m * 4 + s] : 0.0f;
+    global const ushort* pb = has_prev ? (prev_blk + (long)m * H) : (global const ushort*)0;
+    float sum_sq = 0.0f;
+    for (int i = lid; i < H; i += 256) {
+        float v = q4t_bf16_to_f32(hr[i]);
+        if (has_prev) {
+            v = fma(q4t_bf16_to_f32(pb[i]), inj_s, v);
+            ushort hb = q4t_f32_to_bf16(v);
+            hr[i] = hb;
+            v = q4t_bf16_to_f32(hb);
+        }
+        sum_sq = fma(v, v, sum_sq);
+    }
+    sum_sq = sub_group_reduce_add(sum_sq);
+    if (lane == 0) sg_sq[0][sg] = sum_sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = sub_group_reduce_add(sg_sq[0][lane]);
+        if (lane == 0) sg_sq[0][0] = rsqrt(t / (float)H + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float inv_r = sg_sq[0][0];
+    if (lid == 0) inv_out[(long)m * 4 + s] = inv_r;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    int hc_dim = 4 * H;
+    long woff = (long)s * H;
+    for (int i = lid; i < H; i += 256) {
+        float v = q4t_bf16_to_f32(hr[i]);
+        float sc = 1.0f + q4t_bf16_to_f32(wr[i]);
+        ushort nb = q4t_f32_to_bf16(v * inv_r * sc);
+        if (has_inj) {
+            float nf = q4t_bf16_to_f32(nb);
+            a0 = fma(nf, q4t_bf16_to_f32(w_inj[0L * hc_dim + woff + i]), a0);
+            a1 = fma(nf, q4t_bf16_to_f32(w_inj[1L * hc_dim + woff + i]), a1);
+            a2 = fma(nf, q4t_bf16_to_f32(w_inj[2L * hc_dim + woff + i]), a2);
+            a3 = fma(nf, q4t_bf16_to_f32(w_inj[3L * hc_dim + woff + i]), a3);
+        }
+    }
+    if (has_inj) {
+        a0 = sub_group_reduce_add(a0); a1 = sub_group_reduce_add(a1);
+        a2 = sub_group_reduce_add(a2); a3 = sub_group_reduce_add(a3);
+        if (lane == 0) {
+            sg_inj[0][0][sg] = a0; sg_inj[0][1][sg] = a1;
+            sg_inj[0][2][sg] = a2; sg_inj[0][3][sg] = a3;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sg < 4) {
+            float t = sub_group_reduce_add(sg_inj[0][sg][lane]);
+            if (lane == 0) partial_inj[((long)m * 4 + s) * 4 + sg] = t;
+        }
+    }
+}
+
+// Down proj + SiLU recomputing Xn from residual + inv + norm_w (bit-identical to
+// reading the BF16 Xn plane that qwen4_hc_comb_norm_inj_inv_bf16 skips writing).
+HC_DG2_SG8 kernel void qwen4_hc_down_w8g32_pre_s16_xn(
+    global const ushort* restrict Res_bf16,
+    global const uint*   restrict W_vnni,
+    global const ushort* restrict S_g32,
+    global const ushort* restrict Norm_w,
+    global const float*  restrict Inv,
+    global const float*  restrict partial_inj,
+    global ushort*       restrict Y_lr,
+    global float*        restrict inj_out,
+    const int M,
+    const int N,
+    const int K,
+    const int has_inj
+) {
+    const int nb   = (int)get_group_id(0);
+    const int m0   = (int)get_group_id(1) * 8;
+    const int lid  = (int)get_local_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int sk   = sg >> 1;
+    const int sn   = sg & 1;
+
+    if (has_inj && nb == 0 && lid < 8) {
+        const int gm = m0 + lid;
+        if (gm < M) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const long b = (long)gm * 16 + r;
+                const float t = partial_inj[b + 0] + partial_inj[b + 4] +
+                                partial_inj[b + 8] + partial_inj[b + 12];
+                inj_out[(long)gm * 4 + r] = 2.0f / (1.0f + native_exp(-(t * 0.25f)));
+            }
+        }
+    }
+    if (nb * 16 >= N) return;
+
+    const int k32_tot = K >> 5;
+    const int col     = nb * 16 + sn * 8 + lane;
+    global const uint*   w_nb8 = W_vnni + (long)(nb * 2 + sn) * k32_tot * 64;
+    global const ushort* s_nb  = S_g32  + (long)nb * k32_tot * 16;
+
+    const int H = K >> 2;
+    const int stream_elems = H >> 1;
+    local ushort A_slm[8][8][256] __attribute__((aligned(64)));
+    local uint4* A_v = (local uint4*)&A_slm[0][0][0];
+    const int kb_sk = k32_tot >> 3;
+    const int kb_sk_off = sk * kb_sk;
+    float8 acc = (float8)(0.0f);
+    for (int cbase = 0; cbase < stream_elems; cbase += 256) {
+        const int chunk_vecs = min(32, (stream_elems - cbase) >> 3);
+        const int total_vec = 8 * 8 * chunk_vecs;
+        for (int idx = lid; idx < total_vec; idx += 128) {
+            const int vec = idx % chunk_vecs;
+            const int t   = idx / chunk_vecs;
+            const int row = t & 7;
+            const int ksk = t >> 3;
+            const int gm  = m0 + row;
+            uint4 v = (uint4)(0u);
+            if (gm < M) {
+                const int stream = ksk >> 1;
+                const int col_in = (ksk & 1) * stream_elems + cbase;
+                const uint4 rv = ((const global uint4*)(Res_bf16 + (long)gm * K + ksk * stream_elems + cbase))[vec];
+                const uint4 nw = ((const global uint4*)(Norm_w + (long)stream * H + col_in))[vec];
+                const float inv = Inv[(long)gm * 4 + stream];
+                v = hc_dg2_xn_pack8(rv, nw, inv);
+            }
+            A_v[(ksk * 8 + row) * 32 + vec] = v;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int jmax = min(8, (stream_elems - cbase) >> 5);
+        for (int j = 0; j < jmax; ++j) {
+            const int kb = kb_sk_off + (cbase >> 5) + j;
+            const uint8 wv = hc_dg2_load_w8_sg8(w_nb8, kb);
+            const float sc = q4t_bf16_to_f32(hc_dg2_load_s_g32(s_nb, kb, sn));
+            const int8 b0 = q4t_i8x16_to_bf16(wv.lo);
+            const int8 b1 = q4t_i8x16_to_bf16(wv.hi);
+            int8 a0 = (int8)(0);
+            int8 a1 = (int8)(0);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const local uint* prow = (const local uint*)&A_slm[sk][m][0];
+                a0[m] = (int)prow[j * 16 + lane];
+                a1[m] = (int)prow[j * 16 + 8 + lane];
+            }
+            float8 g = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float8)(0.0f));
+            g = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, g);
+            acc = fma(g, (float8)(sc), acc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    local float red[8][2][8][8] __attribute__((aligned(64)));
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) red[sk][sn][r][lane] = acc[r];
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (sk == 0) {
+        float8 x;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            float sm = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) sm += red[k][sn][r][lane];
+            x[r] = sm * 0.25f;
+        }
+        float y[8];
+        vstore8(x / (1.0f + native_exp(-x)), 0, y);
+        if (col < N) {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int gm = m0 + r;
+                if (gm < M) Y_lr[(long)gm * N + col] = q4t_f32_to_bf16(y[r]);
+            }
+        }
+    }
+}
+
+// Up proj + sigmoid 4-stream mix recomputing Xn from residual + inv + norm_w.
+HC_DG2_SG8 kernel void qwen4_hc_up_w8g32_pre_v3_xn(
+    global const ushort* restrict Y_lr,
+    global const uint*   restrict W_up_vnni,
+    global const ushort* restrict S_up_g32,
+    global const ushort* restrict Res_bf16,
+    global const ushort* restrict Norm_w,
+    global const float*  restrict Inv,
+    global ushort*       restrict mixed_out,
+    const int M,
+    const int H,
+    const int K_lr
+) {
+    const int n_wg   = (int)get_group_id(0) * 32;
+    const int m0     = (int)get_group_id(1) * 32;
+    const int lid    = (int)get_local_id(0);
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int s      = sg >> 2;
+    const int hblk   = sg & 3;
+    const int d      = n_wg + hblk * 8 + lane;
+    const int h8     = H >> 3;
+    const int h16    = H >> 4;
+    const int nb16   = (n_wg >> 4) + (hblk >> 1);
+    const int sn     = hblk & 1;
+    const int nb16g  = s * h16 + nb16;
+    const int nb8    = s * h8 + (n_wg >> 3) + hblk;
+
+    local ushort A_slm[32 * 320] __attribute__((aligned(64)));
+    local float  sig_slm[4][4][4][64] __attribute__((aligned(64)));
+
+    const int n_vec = K_lr >> 3;
+    const int total_vec = 32 * n_vec;
+    for (int idx = lid; idx < total_vec; idx += 128) {
+        const int r = idx / n_vec;
+        const int v = idx - r * n_vec;
+        const int gm = m0 + r;
+        uint4 val = (uint4)(0u);
+        if (gm < M) val = ((global const uint4*)(Y_lr + (long)gm * K_lr))[v];
+        ((local uint4*)A_slm)[idx] = val;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const bool live = (s * h16 + nb16 < 4 * h16) && (d < H);
+    float8 c0 = (float8)(0.0f);
+    float8 c1 = (float8)(0.0f);
+    float8 c2 = (float8)(0.0f);
+    float8 c3 = (float8)(0.0f);
+    if (live) {
+        const int nkb = K_lr >> 5;
+        global const uint*   w_nb8 = W_up_vnni + (long)nb8 * nkb * 64;
+        global const ushort* s_nb  = S_up_g32  + (long)nb16g * nkb * 16;
+        for (int kb = 0; kb < nkb; ++kb) {
+            const uint8 wv = hc_dg2_load_w8_sg8(w_nb8, kb);
+            const float sc = q4t_bf16_to_f32(hc_dg2_load_s_g32(s_nb, kb, sn));
+            const int8 b0 = q4t_i8x16_to_bf16(wv.lo);
+            const int8 b1 = q4t_i8x16_to_bf16(wv.hi);
+            const int k0 = kb << 5;
+            {
+                const int8 a0 = hc_dg2_load_a_m8_local(A_slm, K_lr, 0, k0, lane);
+                float8 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float8)(0.0f));
+                const int8 a1 = hc_dg2_load_a_m8_local(A_slm, K_lr, 0, k0 + 16, lane);
+                t = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, t);
+                c0 = fma(t, (float8)(sc), c0);
+            }
+            {
+                const int8 a0 = hc_dg2_load_a_m8_local(A_slm, K_lr, 8, k0, lane);
+                float8 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float8)(0.0f));
+                const int8 a1 = hc_dg2_load_a_m8_local(A_slm, K_lr, 8, k0 + 16, lane);
+                t = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, t);
+                c1 = fma(t, (float8)(sc), c1);
+            }
+            {
+                const int8 a0 = hc_dg2_load_a_m8_local(A_slm, K_lr, 16, k0, lane);
+                float8 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float8)(0.0f));
+                const int8 a1 = hc_dg2_load_a_m8_local(A_slm, K_lr, 16, k0 + 16, lane);
+                t = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, t);
+                c2 = fma(t, (float8)(sc), c2);
+            }
+            {
+                const int8 a0 = hc_dg2_load_a_m8_local(A_slm, K_lr, 24, k0, lane);
+                float8 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float8)(0.0f));
+                const int8 a1 = hc_dg2_load_a_m8_local(A_slm, K_lr, 24, k0 + 16, lane);
+                t = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, t);
+                c3 = fma(t, (float8)(sc), c3);
+            }
+        }
+        const float8 g0 = (float8)(1.0f) / ((float8)(1.0f) + native_exp(-c0));
+        const float8 g1 = (float8)(1.0f) / ((float8)(1.0f) + native_exp(-c1));
+        const float8 g2 = (float8)(1.0f) / ((float8)(1.0f) + native_exp(-c2));
+        const float8 g3 = (float8)(1.0f) / ((float8)(1.0f) + native_exp(-c3));
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            sig_slm[s][hblk][0][r * 8 + lane] = g0[r];
+            sig_slm[s][hblk][1][r * 8 + lane] = g1[r];
+            sig_slm[s][hblk][2][r * 8 + lane] = g2[r];
+            sig_slm[s][hblk][3][r * 8 + lane] = g3[r];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (d < H) {
+        const int rg = s;
+        const int row_base = m0 + rg * 8;
+        if (row_base < M) {
+            const float nw0 = 1.0f + q4t_bf16_to_f32(Norm_w[0 * H + d]);
+            const float nw1 = 1.0f + q4t_bf16_to_f32(Norm_w[1 * H + d]);
+            const float nw2 = 1.0f + q4t_bf16_to_f32(Norm_w[2 * H + d]);
+            const float nw3 = 1.0f + q4t_bf16_to_f32(Norm_w[3 * H + d]);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int gm = row_base + r;
+                if (gm < M) {
+                    const int idx = r * 8 + lane;
+                    const float g0 = sig_slm[0][hblk][rg][idx];
+                    const float g1 = sig_slm[1][hblk][rg][idx];
+                    const float g2 = sig_slm[2][hblk][rg][idx];
+                    const float g3 = sig_slm[3][hblk][rg][idx];
+                    const long hbase = (long)gm * (4 * H) + d;
+                    const float x0 = q4t_bf16_to_f32(Res_bf16[hbase + 0 * H]);
+                    const float x1 = q4t_bf16_to_f32(Res_bf16[hbase + 1 * H]);
+                    const float x2 = q4t_bf16_to_f32(Res_bf16[hbase + 2 * H]);
+                    const float x3 = q4t_bf16_to_f32(Res_bf16[hbase + 3 * H]);
+                    const float iv0 = Inv[(long)gm * 4 + 0];
+                    const float iv1 = Inv[(long)gm * 4 + 1];
+                    const float iv2 = Inv[(long)gm * 4 + 2];
+                    const float iv3 = Inv[(long)gm * 4 + 3];
+                    const float h0 = q4t_bf16_to_f32(q4t_f32_to_bf16((x0 * iv0) * nw0));
+                    const float h1 = q4t_bf16_to_f32(q4t_f32_to_bf16((x1 * iv1) * nw1));
+                    const float h2 = q4t_bf16_to_f32(q4t_f32_to_bf16((x2 * iv2) * nw2));
+                    const float h3 = q4t_bf16_to_f32(q4t_f32_to_bf16((x3 * iv3) * nw3));
+                    float a = 0.0f;
+                    a = fma(g0, h0, a);
+                    a = fma(g1, h1, a);
+                    a = fma(g2, h2, a);
+                    a = fma(g3, h3, a);
+                    mixed_out[(long)gm * H + d] = q4t_f32_to_bf16(a * 0.25f);
+                }
+            }
+        }
+    }
+}
+
 #endif // XE_TARGET_DG2

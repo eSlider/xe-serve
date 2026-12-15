@@ -512,6 +512,9 @@ public:
     ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk4_m8_  = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk4_m8 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk4_m16_ = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk4_m16 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8g32_pre_s16_      = nullptr; // qwen4_hc_down_w8g32_pre_s16 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_comb_norm_inj_inv_       = nullptr; // T13 DG2 SG8 HC combine with inv_o output (XE_HC_TRAFFIC)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_s16_xn_   = nullptr; // T13 DG2 SG8 HC down recomputing Xn (XE_HC_TRAFFIC)
+    ze_kernel_handle_t k_hc_up_w8g32_pre_v3_xn_      = nullptr; // T13 DG2 SG8 HC up recomputing Xn (XE_HC_TRAFFIC)
     ze_kernel_handle_t k_hc_down_w8g32_pre_n64_      = nullptr; // qwen4_hc_down_w8g32_pre_n64 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8g32_pre_v3_         = nullptr; // qwen4_hc_up_w8g32_pre_v3 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m64_n64_  = nullptr; // qwen4_hc_down_w8g32_pre_m64_n64 (256-GRF, 0-spill, bit-exact 64M)
@@ -594,6 +597,8 @@ public:
     ze_kernel_handle_t k_i8_gemm_fast_        = nullptr;
     ze_kernel_handle_t k_idx_score_xmx_       = nullptr;
     ze_kernel_handle_t k_idx_score_xmx_nb4_   = nullptr; // prefill variant, 32 groups per subgroup; nullptr with XE_QSA_IDX_SCORE_NB4=0
+    ze_kernel_handle_t k_idx_kpool_pack_      = nullptr; // T13 DG2 indexer K_pool 8x8 transpose (XE_IDX_KPACK=1)
+    ze_kernel_handle_t k_idx_score_xmx_nb4_pk_= nullptr; // T13 DG2 indexer score from packed K_pool
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_host_ = nullptr;
@@ -632,6 +637,7 @@ public:
     ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_g12_  = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_   = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_qh_ = nullptr; // T13 DG2 hoisted-Q variant (XE_QSA_QHOIST=1)
     ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_g12_ = nullptr;
     ze_kernel_handle_t k_gdn_wy_prep_         = nullptr;
     ze_kernel_handle_t k_gdn_conv_wy_prep_    = nullptr;
@@ -693,6 +699,9 @@ public:
     ze_kernel_handle_t k_moe_w4a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile128_    = nullptr;
+    // T13 opt-in DG2 SG8 W3A8 tile kernels with 32-row weight-unpack reuse (XE_MOE_TILE_R32=1).
+    ze_kernel_handle_t k_moe_w3a8_tile64_r32_  = nullptr;
+    ze_kernel_handle_t k_moe_w3a8_tile128_r32_ = nullptr;
     // Track 2: qwen4_moe_w4a8_gu_silu_had128_actq8[_i128|_i256|_i384] in slot I / 128 - 1 (I = 128..512).
     ze_kernel_handle_t k_moe_w4a8_gu_silu_[4]    = {nullptr, nullptr, nullptr, nullptr};
     ze_kernel_handle_t k_moe_w4a8_gu_silu_v3_[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -908,6 +917,7 @@ public:
     void* d_ple_in_ = nullptr;      // [M, 2048] BF16 (H2D from host N-gram gather)
     void* d_hc_state_ = nullptr;    // [M, 8192] BF16
     void* d_hc_norm_ = nullptr;
+    void* d_hc_inv_ = nullptr;      // T13 XE_HC_TRAFFIC: [M,4] FP32 rsqrt(mean-square+eps)
     void* d_hc_norm_i8_ = nullptr;
     void* d_hc_norm_sx_ = nullptr;
     void* d_hc_lr_i8_   = nullptr; // [M, 256] INT8
@@ -1127,6 +1137,7 @@ public:
     void* d_idx_qk_ = nullptr;      // [M, 640] BF16
     void* d_idx_q_ = nullptr;       // [M, 512] BF16
     void* d_idx_scores_ = nullptr;  // [rows, max_seq_/4] FP32, qwen4_idx_scores_floats(max_batch_, max_groups) floats
+    void* d_idx_k_pack_ = nullptr; // T13: packed indexer K_pool [8][round_up(max_groups,32)][8] uint
     void* d_idx_sel_ = nullptr;     // [max_batch_, 512] I32
     void* d_idx_topk_hist_ = nullptr; // [min(M, kQsaTopkHistRows), 2048] U32, zero between top-512 launches
     void* d_idx_topk_cand_ = nullptr; // [kQsaTopkCandRegions, 2048] I32 per-slice candidates
@@ -1746,7 +1757,14 @@ private:
     // tile size for both projections, so a tile is only used when each projection has a kernel
     // for it.
     ze_kernel_handle_t moe_tile_kernel(const Q4MoE& m, bool use_t128) const {
-        if (m.bits == 3) return use_t128 ? k_moe_w3a8_tile128_ : k_moe_w3a8_tile64_;
+        if (m.bits == 3) {
+            static const bool tile_r32 = env_flag_on("XE_MOE_TILE_R32");
+            if (tile_r32 && l0_.arch_tag_ == "acm_g10") {
+                ze_kernel_handle_t kr = use_t128 ? k_moe_w3a8_tile128_r32_ : k_moe_w3a8_tile64_r32_;
+                if (kr != nullptr) return kr;
+            }
+            return use_t128 ? k_moe_w3a8_tile128_ : k_moe_w3a8_tile64_;
+        }
         return use_t128 ? k_moe_w4a8_tile128_ : k_moe_w4a8_tile64_;
     }
     // Work-group column coverage of the routed tile prefill kernel. DG2 SG8 W3A8
