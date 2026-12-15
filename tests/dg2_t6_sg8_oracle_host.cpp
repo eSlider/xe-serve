@@ -277,6 +277,39 @@ int compare_bf16(const char* label, const std::vector<uint16_t>& got,
     return bad;
 }
 
+void dense_x4_ref(int M, int N, int K,
+                   const std::vector<uint32_t>& q, const std::vector<uint16_t>& u,
+                   const std::vector<float>& dr, const std::vector<float>& bias,
+                   const std::vector<int8_t>& A, const std::vector<float>& Sx,
+                   std::vector<uint16_t>& Yref) {
+    Yref.assign((size_t)M * N, 0);
+    for (int n = 0; n < N; ++n) {
+        std::vector<int> Wn(K);
+        for (int j32 = 0; j32 < K / 32; ++j32) {
+            const uint16_t u16 = u[(size_t)(j32 >> 1) * N + n];
+            const int sh = (j32 & 1) ? 8 : 0;
+            const int ul = ((u16 >> sh) & 0xF) + 1;
+            const int uh = ((u16 >> (sh + 4)) & 0xF) + 1;
+            for (int wr = 0; wr < 4; ++wr) {
+                const uint32_t word = q[(size_t)(4 * j32 + wr) * N + n];
+                const int sc = (wr < 2) ? ul : uh;
+                for (int b = 0; b < 4; ++b) {
+                    const int lo = (int)((word >> (8 * b)) & 0xF) - 8;
+                    const int hi = (int)((word >> (8 * b + 4)) & 0xF) - 8;
+                    Wn[j32 * 32 + wr * 8 + b] = lo * sc;
+                    Wn[j32 * 32 + wr * 8 + 4 + b] = hi * sc;
+                }
+            }
+        }
+        for (int m = 0; m < M; ++m) {
+            long long acc = 0;
+            for (int k = 0; k < K; ++k) acc += (long long)A[(size_t)m * K + k] * Wn[k];
+            float fv = std::fma((float)acc, Sx[(size_t)m] * dr[(size_t)n], bias[(size_t)n]);
+            Yref[(size_t)m * N + n] = f32_to_bf16(fv);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -533,6 +566,64 @@ int main(int argc, char** argv) {
         zeKernelDestroy(k);
     }
 
+    // ---- 5b. T14 XeBit4 dense prefill M/N-reuse variants (K=512) ----
+    for (int arm = 0; arm < 3; ++arm) {
+        const int M = (arm == 2) ? 65 : 37;
+        const int N = (arm == 1) ? 256 : 128;
+        const int K = 512;
+        const int tmm = (arm == 2) ? 64 : 32;
+        const int tp = ((M + tmm - 1) / tmm) * tmm;
+        std::vector<uint32_t> q((size_t)(K / 8) * N);
+        std::vector<uint16_t> u((size_t)(K / 64) * N);
+        for (auto& v : q) v = rnd();
+        for (auto& v : u) v = (uint16_t)rnd();
+        std::vector<float> dr((size_t)N), bias((size_t)N);
+        for (auto& v : dr) v = 0.01f + 0.05f * (rnd() & 0xFF) / 255.0f;
+        for (auto& v : bias) v = rnd_sym() * 0.1f;
+        std::vector<int8_t> A((size_t)M * K);
+        for (auto& v : A) v = (int8_t)((int)(rnd() % 255u) - 127);
+        std::vector<float> Sx((size_t)M);
+        for (auto& v : Sx) v = 0.002f + 0.008f * (rnd() & 0xFF) / 255.0f;
+        std::vector<int8_t> xq((size_t)(K / 32) * tp * 32, 0);
+        for (int t = 0; t < M; ++t)
+            for (int j = 0; j < K / 32; ++j)
+                std::memcpy(&xq[((size_t)j * tp + t) * 32], &A[(size_t)t * K + j * 32], 32);
+        std::vector<uint16_t> Yref, Ybase((size_t)M * N), Ynew((size_t)M * N);
+        dense_x4_ref(M, N, K, q, u, dr, bias, A, Sx, Yref);
+        void* dQ = D.alloc(q.size() * 4); void* dU = D.alloc(u.size() * 2);
+        void* dDr = D.alloc(dr.size() * 4); void* dB = D.alloc(bias.size() * 4);
+        void* dSx = D.alloc(Sx.size() * 4); void* dXq = D.alloc(xq.size());
+        void* dY = D.alloc(Ynew.size() * 2);
+        D.copy(dQ, q.data(), q.size() * 4); D.copy(dU, u.data(), u.size() * 2);
+        D.copy(dDr, dr.data(), dr.size() * 4); D.copy(dB, bias.data(), bias.size() * 4);
+        D.copy(dSx, Sx.data(), Sx.size() * 4); D.copy(dXq, xq.data(), xq.size());
+        int m = M, n = N, kk = K, tpp = tp;
+        void *pq=dQ,*pu=dU,*pd=dDr,*pb=dB,*px=dXq,*ps=dSx,*py=dY;
+        auto run = [&](const char* kname, uint32_t gx, uint32_t gy,
+                       std::vector<uint16_t>& out) {
+            auto k = get_kernel(m_ops, kname,
+                {{&pq,8},{&pu,8},{&pd,8},{&pb,8},{&px,8},{&ps,8},{&py,8},
+                 {&m,4},{&n,4},{&kk,4},{&tpp,4}}, 64,1,1);
+            ze_group_count_t gc{gx, gy, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), kname);
+            D.exec();
+            D.copy(out.data(), dY, out.size() * 2);
+            zeKernelDestroy(k);
+        };
+        run("qwen4_dense_x4_i8_sg8_t32", (uint32_t)((M + 31) / 32), (uint32_t)((N + 63) / 64), Ybase);
+        const char* kname = (arm == 0) ? "qwen4_dense_x4_i8_sg8_m32n128" :
+                            (arm == 1) ? "qwen4_dense_x4_i8_sg8_m32n256" :
+                                         "qwen4_dense_x4_i8_sg8_m64n128";
+        run(kname,
+            (uint32_t)((M + tmm - 1) / tmm), (uint32_t)(N / 128), Ynew);
+        int bdiff = 0;
+        for (size_t i = 0; i < Ynew.size(); ++i) if (Ynew[i] != Ybase[i]) ++bdiff;
+        std::printf("[T14 dense %s M=%d N=%d K=512] bit-exact vs t32 diffs=%d\n",
+                    kname + 18, M, N, bdiff);
+        failures += bdiff ? 1 : 0;
+        failures += compare_bf16("Y_ref", Ynew, Yref, 2e-2, 2e-2);
+    }
+
     // ---- 6. XeBit4 dense decode SG8 m1/m4/m8 (M=1..8,N=32,K=128) ----
     {
         const int N = 32, K = 128;
@@ -645,6 +736,51 @@ int main(int argc, char** argv) {
         std::printf("[BF16 partial-N %s M=%d N=%d K=%d]\n", kname, M, N, K);
         failures += compare_bf16("Y", Ygot, Yref, 2e-2, 2e-2);
         zeKernelDestroy(gk);
+    }
+
+    // ---- 7b. T14 BF16 M/N-reuse m64n64 vs t64 bit-exact (M=65,N=257,K=512) ----
+    {
+        const int M = 65, N = 257, K = 512;
+        std::vector<uint16_t> X((size_t)M * K), W((size_t)N * K), Yref((size_t)M * N);
+        std::vector<uint16_t> Ybase((size_t)M * N), Ynew((size_t)M * N);
+        for (auto& v : X) v = f32_to_bf16(rnd_sym());
+        for (auto& v : W) v = f32_to_bf16(rnd_sym());
+        for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int kx = 0; kx < K; ++kx)
+                acc = std::fma(bf16_to_f32(X[(size_t)m * K + kx]), bf16_to_f32(W[(size_t)n * K + kx]), acc);
+            Yref[(size_t)m * N + n] = f32_to_bf16(acc);
+        }
+        std::vector<uint32_t> Ap; pack_bf16(X, M, K, Ap);
+        void* dX = D.alloc(X.size() * 2); void* dA = D.alloc(Ap.size() * 4);
+        void* dW = D.alloc(W.size() * 2); void* dY = D.alloc(Ynew.size() * 2);
+        D.copy(dX, X.data(), X.size() * 2); D.copy(dW, W.data(), W.size() * 2);
+        {
+            int m = M, kk = K;
+            auto pk = get_kernel(m_ops, "qwen4_bf16_pack_sg8",
+                {{&dX,8},{&dA,8},{&m,4},{&kk,4}}, 64,1,1);
+            ze_group_count_t pg{(uint32_t)(((M + 63) / 64) * (K >> 4)), 1, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, pk, &pg, nullptr, 0, nullptr), "pack bf16 mreuse");
+            D.exec(); zeKernelDestroy(pk);
+        }
+        int m = M, n = N, kk = K;
+        auto run = [&](const char* kn, uint32_t lx, uint32_t gx, uint32_t gy,
+                       std::vector<uint16_t>& out) {
+            auto gk = get_kernel(m_ops, kn,
+                {{&dA,8},{&dW,8},{&dY,8},{&m,4},{&n,4},{&kk,4}}, lx,1,1);
+            ze_group_count_t gc{gx, gy, 1};
+            check(zeCommandListAppendLaunchKernel(D.list, gk, &gc, nullptr, 0, nullptr), kn);
+            D.exec();
+            D.copy(out.data(), dY, out.size() * 2);
+            zeKernelDestroy(gk);
+        };
+        run("qwen4_bf16_gemm_sg8_t64", 128, (uint32_t)((N + 127) / 128), (uint32_t)((M + 63) / 64), Ybase);
+        run("qwen4_bf16_gemm_sg8_m64n64", 64, (uint32_t)((N + 63) / 64), (uint32_t)((M + 63) / 64), Ynew);
+        int bdiff = 0;
+        for (size_t i = 0; i < Ynew.size(); ++i) if (Ynew[i] != Ybase[i]) ++bdiff;
+        std::printf("[T14 BF16 m64n64 M=65 N=257 K=512] bit-exact vs t64 diffs=%d\n", bdiff);
+        failures += bdiff ? 1 : 0;
+        failures += compare_bf16("Y_ref", Ynew, Yref, 2e-2, 2e-2);
     }
 
     // ---- 8. BF16 lm_head SG8 partial last subgroup (V=257) ----

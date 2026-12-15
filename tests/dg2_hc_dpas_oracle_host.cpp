@@ -418,7 +418,7 @@ int main(int argc, char** argv) {
     }
     const std::string mod_path = argv[1];
     const int H = 2048, N_down = 256, K_down = 8192, K_lr = 256;
-    const int M_MAX = 29;
+    const int M_MAX = 65;
     auto gen_bf16 = [](size_t n, float scale) {
         std::vector<uint16_t> v(n);
         for (auto& x : v) x = f32_to_bf16(rnd_sym() * scale);
@@ -525,6 +525,40 @@ int main(int argc, char** argv) {
         failures += bad ? 1 : 0;
         zeKernelDestroy(kd);
 
+        // T14 M/N-reuse down kernel vs baseline/CPU, M=29 and M=1 row invariance.
+        ze_kernel_handle_t kd2 = create_kernel("qwen4_hc_down_w8g32_pre_m32n32");
+        m_run = M;
+        set_args(kd2, {{&dX, 8}, {&dWdown, 8}, {&dSdown, 8}, {&dPI, 8}, {&dYlr, 8}, {&dInj, 8},
+                       {&m_run, 4}, {&n, 4}, {&kk, 4}, {&has_inj, 4}});
+        check(zeKernelSetGroupSize(kd2, 128, 1, 1), "grp pre down mreuse");
+        gc = {(uint32_t)((N_down + 31) / 32), (uint32_t)((M + 31) / 32), 1};
+        D.copy(dYlr, Y_got.data(), Y_got.size() * 2);
+        check(zeCommandListAppendLaunchKernel(D.list, kd2, &gc, nullptr, 0, nullptr), "launch pre down mreuse");
+        D.exec();
+        std::vector<uint16_t> Y_mr((size_t)M * N_down);
+        std::vector<float> inj_mr((size_t)M * 4);
+        D.copy(Y_mr.data(), dYlr, Y_mr.size() * 2);
+        D.copy(inj_mr.data(), dInj, inj_mr.size() * 4);
+        int mrdiff = 0;
+        for (size_t i = 0; i < Y_mr.size(); ++i) if (Y_mr[i] != Y_got[i]) ++mrdiff;
+        for (size_t i = 0; i < inj_mr.size(); ++i) if (inj_mr[i] != inj_got[i]) ++mrdiff;
+        std::printf("[T14 prefill down M/N-reuse M=29 N=256 K=8192]\n");
+        std::printf("  bit-exact vs s16 diffs=%d\n", mrdiff);
+        failures += mrdiff ? 1 : 0;
+        failures += compare_bf16("Y_lr_ref", Y_mr, Y_ref, 2e-2, 2e-2);
+        m_run = 1;
+        check(zeKernelSetArgumentValue(kd2, 6, sizeof(int), &m_run), "arg M mreuse");
+        gc = {(uint32_t)((N_down + 31) / 32), 1, 1};
+        check(zeCommandListAppendLaunchKernel(D.list, kd2, &gc, nullptr, 0, nullptr), "launch pre down mreuse m1");
+        D.exec();
+        std::vector<uint16_t> Y_mr1((size_t)N_down);
+        D.copy(Y_mr1.data(), dYlr, Y_mr1.size() * 2);
+        bad = row_diff_bf16(Y_mr1, Y_mr, N_down);
+        std::printf("  M-invariance prefill down mreuse (M=29 row0 == M=1 row0): %s (%d/%d diff)\n",
+                    bad ? "FAIL" : "PASS", bad, N_down);
+        failures += bad ? 1 : 0;
+        zeKernelDestroy(kd2);
+
         ze_kernel_handle_t ku = create_kernel("qwen4_hc_up_w8g32_pre_v3");
         int h = H, klr = K_lr;
         m_run = M;
@@ -552,6 +586,41 @@ int main(int argc, char** argv) {
                     bad ? "FAIL" : "PASS", bad, H);
         failures += bad ? 1 : 0;
         zeKernelDestroy(ku);
+    }
+
+    // ---------------- T14 prefill up M=64 reuse (M=65 vs old/CPU) ----------------
+    {
+        const int M = 65;
+        ze_kernel_handle_t ku = create_kernel("qwen4_hc_up_w8g32_pre_v3");
+        int m_run = M, h = H, klr = K_lr;
+        set_args(ku, {{&dYin, 8}, {&dWup, 8}, {&dSup, 8}, {&dHn, 8}, {&dOut, 8},
+                      {&m_run, 4}, {&h, 4}, {&klr, 4}});
+        check(zeKernelSetGroupSize(ku, 128, 1, 1), "grp pre up v3 m65");
+        ze_group_count_t gc{(uint32_t)((H + 31) / 32), (uint32_t)((M + 31) / 32), 1};
+        check(zeCommandListAppendLaunchKernel(D.list, ku, &gc, nullptr, 0, nullptr), "launch pre up v3 m65");
+        D.exec();
+        std::vector<uint16_t> out_old((size_t)M * H);
+        D.copy(out_old.data(), dOut, out_old.size() * 2);
+        zeKernelDestroy(ku);
+
+        ze_kernel_handle_t kum = create_kernel("qwen4_hc_up_w8g32_pre_v3_m64");
+        set_args(kum, {{&dYin, 8}, {&dWup, 8}, {&dSup, 8}, {&dHn, 8}, {&dOut, 8},
+                       {&m_run, 4}, {&h, 4}, {&klr, 4}});
+        check(zeKernelSetGroupSize(kum, 128, 1, 1), "grp pre up m64");
+        gc = {(uint32_t)((H + 31) / 32), (uint32_t)((M + 63) / 64), 1};
+        check(zeCommandListAppendLaunchKernel(D.list, kum, &gc, nullptr, 0, nullptr), "launch pre up m64");
+        D.exec();
+        std::vector<uint16_t> out_new((size_t)M * H);
+        D.copy(out_new.data(), dOut, out_new.size() * 2);
+        int updiff = 0;
+        for (size_t i = 0; i < out_new.size(); ++i) if (out_new[i] != out_old[i]) ++updiff;
+        std::printf("[T14 prefill up M=64-reuse M=65 H=2048 K_lr=256]\n");
+        std::printf("  bit-exact vs v3 diffs=%d\n", updiff);
+        failures += updiff ? 1 : 0;
+        std::vector<uint16_t> out_ref2;
+        ref_up(Y_in, M, H, K_lr, q_up, s_up, hn, out_ref2);
+        failures += compare_bf16("mixed_ref", out_new, out_ref2, 2e-2, 2e-2);
+        zeKernelDestroy(kum);
     }
 
     // ---------------- T13 HC_TRAFFIC recompute chain (M=29) ----------------
