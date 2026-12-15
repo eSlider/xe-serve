@@ -780,6 +780,161 @@ HC_DG2_SG8 kernel void qwen4_hc_down_w8g32_pre_s16(
 }
 
 // =========================================================================
+// 9g-SG8M. W8G32 Prefill HC Down Proj + SiLU with M/N reuse (T14).
+//     WG: 32 rows x 32 N columns, 16 SG8 = 8 K-splits x 2 N-halves.
+//     Each SG holds G=4 row blocks (32 rows) x HN=2 N blocks (16 cols) =
+//     8 float8 accumulators; each W8 packed load is reused across 4 row
+//     blocks and the SLM A tile is shared across both N-halves and both N
+//     blocks.  Grid: (ceil(N/32), ceil(M/32), 1), Local: (128,1,1).
+//     Requires N % 32 == 0, K % 512 == 0.  K-split ranges and the final
+//     ascending sk=0..7 reduction order match qwen4_hc_down_w8g32_pre_s16,
+//     so the result is bit-identical (and M-invariant row-wise).
+//     SLM: 32 KiB (A tile [8 sk][32 rows][64 bf16] reused as reduce buffer).
+// =========================================================================
+HC_DG2_SG8 kernel void qwen4_hc_down_w8g32_pre_m32n32(
+    global const ushort* restrict X_bf16,
+    global const uint*   restrict W_vnni,
+    global const ushort* restrict S_g32,
+    global const float*  restrict partial_inj,
+    global ushort*       restrict Y_lr,
+    global float*        restrict inj_out,
+    const int M,
+    const int N,
+    const int K,
+    const int has_inj
+) {
+    const int nbg  = (int)get_group_id(0);
+    const int m0   = (int)get_group_id(1) * 32;
+    const int lid  = (int)get_local_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int sk   = sg >> 1;
+    const int sn   = sg & 1;
+
+    if (has_inj && nbg == 0 && lid < 32) {
+        const int gm = m0 + lid;
+        if (gm < M) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const long b = (long)gm * 16 + r;
+                const float t = partial_inj[b + 0] + partial_inj[b + 4] +
+                                partial_inj[b + 8] + partial_inj[b + 12];
+                inj_out[(long)gm * 4 + r] = 2.0f / (1.0f + native_exp(-(t * 0.25f)));
+            }
+        }
+    }
+
+    const int k32_tot = K >> 5;
+    const int kb_sk   = k32_tot >> 3;
+    const int kb_off  = sk * kb_sk;
+    const int stream_elems = K >> 3;   // K/8 = H/2
+    const int nb0     = nbg * 2;
+
+    global const uint* w_nb8_0 = W_vnni + (long)(nb0 * 2 + sn) * k32_tot * 64;
+    global const uint* w_nb8_1 = W_vnni + (long)((nb0 + 1) * 2 + sn) * k32_tot * 64;
+    global const ushort* s_nb_0 = S_g32 + (long)nb0 * k32_tot * 16;
+    global const ushort* s_nb_1 = S_g32 + (long)(nb0 + 1) * k32_tot * 16;
+
+    // Packed DPAS A layout [sk 8][rowblock 4][k16-in-chunk 4][m 8][pair-lane 8]
+    // = 8192 uint = 32 KiB, reused as the reduction buffer after compute.
+    local uint slm_buf[8192] __attribute__((aligned(64)));
+    local uint4* A_v = (local uint4*)slm_buf;
+
+    float8 acc[4][2];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        acc[g][0] = (float8)(0.0f);
+        acc[g][1] = (float8)(0.0f);
+    }
+
+    for (int cbase = 0; cbase < stream_elems; cbase += 64) {
+        // Stage 8 K-split streams x 32 rows x 64 bf16 (32 KiB) directly in
+        // DPAS A-operand blocks so block_read8 loads each 8x16 operand at once.
+        for (int v = lid; v < 2048; v += 128) {
+            const int hlf = v & 1;
+            const int k16  = (v >> 1) & 3;
+            const int m    = (v >> 3) & 7;
+            const int g    = (v >> 6) & 3;
+            const int ksk  = v >> 8;
+            const int gm   = m0 + g * 8 + m;
+            uint4 val = (uint4)(0u);
+            if (gm < M) {
+                val = *((const global uint4*)(X_bf16 + (long)gm * K +
+                        ksk * stream_elems + cbase + k16 * 16 + hlf * 8));
+            }
+            const int block = ((ksk * 4 + g) * 4 + k16);
+            A_v[block * 16 + m * 2 + hlf] = val;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const int jmax = min(2, (stream_elems - cbase) >> 5);
+        for (int j = 0; j < jmax; ++j) {
+            const int kb = kb_off + (cbase >> 5) + j;
+            const int k16a = j * 2;
+            const int k16b = k16a + 1;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                global const uint*   w_nb8 = (h == 0) ? w_nb8_0 : w_nb8_1;
+                global const ushort* s_nb  = (h == 0) ? s_nb_0 : s_nb_1;
+                const uint8 wv = hc_dg2_load_w8_sg8(w_nb8, kb);
+                const float sc = q4t_bf16_to_f32(hc_dg2_load_s_g32(s_nb, kb, sn));
+                const int8 b0 = q4t_i8x16_to_bf16(wv.lo);
+                const int8 b1 = q4t_i8x16_to_bf16(wv.hi);
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    const int ba = ((sk * 4 + g) * 4 + k16a) * 64;
+                    const int bb = ((sk * 4 + g) * 4 + k16b) * 64;
+                    const int8 a0 = as_int8(intel_sub_group_block_read8(
+                        (local const uint*)(slm_buf + ba)));
+                    const int8 a1 = as_int8(intel_sub_group_block_read8(
+                        (local const uint*)(slm_buf + bb)));
+                    float8 t = intel_sub_group_bf16_bf16_matrix_mad_k16(
+                        a0, b0, (float8)(0.0f));
+                    t = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, t);
+                    acc[g][h] = fma(t, (float8)(sc), acc[g][h]);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    // Store partials into the same 32 KiB buffer: [sk 8][n8_in_wg 4][row 32][lane 8].
+    local float* red = (local float*)slm_buf;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int q = 2 * h + sn;
+            const long base = (((long)(sk * 4 + q) * 32 + g * 8) * 8) + lane;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) red[base + r * 8] = acc[g][h][r];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int g_out = sg >> 2;
+    const int q_out = sg & 3;
+    const int col   = nbg * 32 + q_out * 8 + lane;
+    if (col < N) {
+        const long row_base = (long)m0 + g_out * 8;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int gm = (int)row_base + r;
+            if (gm < M) {
+                float sm = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    sm += red[(((long)(k * 4 + q_out) * 32 + g_out * 8 + r) * 8) + lane];
+                }
+                const float x = sm * 0.25f;
+                const float y = x / (1.0f + native_exp(-x));
+                Y_lr[(long)gm * N + col] = q4t_f32_to_bf16(y);
+            }
+        }
+    }
+}
+
+// =========================================================================
 // 9h-SG8. W8G32 Prefill HC Up Proj + Sigmoid 4-Stream Mix
 //     WG tile: 32 rows x 32 H columns x 4 streams.
 //     Grid: (ceil(H/32), ceil(M/32), 1), Local: (128, 1, 1) = 16 SG8
@@ -811,18 +966,26 @@ HC_DG2_SG8 kernel void qwen4_hc_up_w8g32_pre_v3(
     const int nb16g  = s * h16 + nb16;
     const int nb8    = s * h8 + (n_wg >> 3) + hblk;
 
-    local ushort A_slm[32 * 320] __attribute__((aligned(64)));
-    local float  sig_slm[4][4][4][64] __attribute__((aligned(64)));
+    local uint  A_blk[4 * 20 * 64] __attribute__((aligned(64))); // <=20 KiB packed DPAS A
+    local float sig_slm[4][4][4][64] __attribute__((aligned(64)));
 
-    const int n_vec = K_lr >> 3;
-    const int total_vec = 32 * n_vec;
-    for (int idx = lid; idx < total_vec; idx += 128) {
-        const int r = idx / n_vec;
-        const int v = idx - r * n_vec;
-        const int gm = m0 + r;
+    const int nk16 = K_lr >> 4;
+    const int total_v = 4 * nk16 * 16; // rowblocks 4 * k16 blocks * m8 * half2
+    for (int v = lid; v < total_v; v += 128) {
+        const int hlf  = v & 1;
+        const int t    = v >> 1;
+        const int k16  = t % nk16;
+        const int rem  = t / nk16;
+        const int m    = rem & 7;
+        const int g    = rem >> 3;
+        const int gm   = m0 + g * 8 + m;
         uint4 val = (uint4)(0u);
-        if (gm < M) val = ((global const uint4*)(Y_lr + (long)gm * K_lr))[v];
-        ((local uint4*)A_slm)[idx] = val;
+        if (gm < M) {
+            val = *((const global uint4*)(Y_lr + (long)gm * K_lr +
+                                          k16 * 16 + hlf * 8));
+        }
+        const int block = g * nk16 + k16;
+        ((local uint4*)A_blk)[block * 16 + m * 2 + hlf] = val;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -841,31 +1004,41 @@ HC_DG2_SG8 kernel void qwen4_hc_up_w8g32_pre_v3(
             const int8 b0 = q4t_i8x16_to_bf16(wv.lo);
             const int8 b1 = q4t_i8x16_to_bf16(wv.hi);
             const int k0 = kb << 5;
+            const int k16b = kb * 2;
+            const int bbase = k16b * 64;
             {
-                const int8 a0 = hc_dg2_load_a_m8_local(A_slm, K_lr, 0, k0, lane);
+                const int8 a0 = as_int8(intel_sub_group_block_read8(
+                    (local const uint*)(A_blk + (0 * nk16) * 64 + bbase)));
                 float8 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float8)(0.0f));
-                const int8 a1 = hc_dg2_load_a_m8_local(A_slm, K_lr, 0, k0 + 16, lane);
+                const int8 a1 = as_int8(intel_sub_group_block_read8(
+                    (local const uint*)(A_blk + (0 * nk16) * 64 + bbase + 64)));
                 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, t);
                 c0 = fma(t, (float8)(sc), c0);
             }
             {
-                const int8 a0 = hc_dg2_load_a_m8_local(A_slm, K_lr, 8, k0, lane);
+                const int8 a0 = as_int8(intel_sub_group_block_read8(
+                    (local const uint*)(A_blk + (1 * nk16) * 64 + bbase)));
                 float8 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float8)(0.0f));
-                const int8 a1 = hc_dg2_load_a_m8_local(A_slm, K_lr, 8, k0 + 16, lane);
+                const int8 a1 = as_int8(intel_sub_group_block_read8(
+                    (local const uint*)(A_blk + (1 * nk16) * 64 + bbase + 64)));
                 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, t);
                 c1 = fma(t, (float8)(sc), c1);
             }
             {
-                const int8 a0 = hc_dg2_load_a_m8_local(A_slm, K_lr, 16, k0, lane);
+                const int8 a0 = as_int8(intel_sub_group_block_read8(
+                    (local const uint*)(A_blk + (2 * nk16) * 64 + bbase)));
                 float8 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float8)(0.0f));
-                const int8 a1 = hc_dg2_load_a_m8_local(A_slm, K_lr, 16, k0 + 16, lane);
+                const int8 a1 = as_int8(intel_sub_group_block_read8(
+                    (local const uint*)(A_blk + (2 * nk16) * 64 + bbase + 64)));
                 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, t);
                 c2 = fma(t, (float8)(sc), c2);
             }
             {
-                const int8 a0 = hc_dg2_load_a_m8_local(A_slm, K_lr, 24, k0, lane);
+                const int8 a0 = as_int8(intel_sub_group_block_read8(
+                    (local const uint*)(A_blk + (3 * nk16) * 64 + bbase)));
                 float8 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float8)(0.0f));
-                const int8 a1 = hc_dg2_load_a_m8_local(A_slm, K_lr, 24, k0 + 16, lane);
+                const int8 a1 = as_int8(intel_sub_group_block_read8(
+                    (local const uint*)(A_blk + (3 * nk16) * 64 + bbase + 64)));
                 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, t);
                 c3 = fma(t, (float8)(sc), c3);
             }
@@ -913,6 +1086,128 @@ HC_DG2_SG8 kernel void qwen4_hc_up_w8g32_pre_v3(
     }
 }
 
+
+// =========================================================================
+// 9h-SG8M. W8G32 Prefill HC Up Proj + Sigmoid 4-Stream Mix with M=64 reuse
+//     (T14).  Same 4 streams x 4 H-blocks (32 H cols) per 128-thread WG as
+//     qwen4_hc_up_w8g32_pre_v3, but 8 M=8 blocks (64 rows) per weight load.
+//     Grid: (ceil(H/32), ceil(M/64), 1), Local: (128,1,1).  SLM 40 KiB
+//     (A tile [64][<=320] BF16 overlaid with sigmoid exchange after compute).
+//     Bit-identical per output: same K ascending DPAS/FMA order and epilogue.
+// =========================================================================
+HC_DG2_SG8 kernel void qwen4_hc_up_w8g32_pre_v3_m64(
+    global const ushort* restrict Y_lr,
+    global const uint*   restrict W_up_vnni,
+    global const ushort* restrict S_up_g32,
+    global const ushort* restrict hn,
+    global ushort*       restrict mixed_out,
+    const int M,
+    const int H,
+    const int K_lr
+) {
+    const int n_wg   = (int)get_group_id(0) * 32;
+    const int m0     = (int)get_group_id(1) * 64;
+    const int lid    = (int)get_local_id(0);
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int s      = sg >> 2;
+    const int hblk   = sg & 3;
+    const int d      = n_wg + hblk * 8 + lane;
+    const int h8     = H >> 3;
+    const int h16    = H >> 4;
+    const int nb16   = (n_wg >> 4) + (hblk >> 1);
+    const int sn     = hblk & 1;
+    const int nb16g  = s * h16 + nb16;
+    const int nb8    = s * h8 + (n_wg >> 3) + hblk;
+
+    local uint slm_buf[10240] __attribute__((aligned(64))); // 40 KiB
+    local ushort* A_slm = (local ushort*)slm_buf;
+    local float*  sig_slm = (local float*)slm_buf; // [4][4][8][64]
+
+    const int n_vec = K_lr >> 3;
+    const int total_vec = 64 * n_vec;
+    for (int idx = lid; idx < total_vec; idx += 128) {
+        const int r = idx / n_vec;
+        const int v = idx - r * n_vec;
+        const int gm = m0 + r;
+        uint4 val = (uint4)(0u);
+        if (gm < M) val = ((global const uint4*)(Y_lr + (long)gm * K_lr))[v];
+        ((local uint4*)A_slm)[idx] = val;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const bool live = (s * h16 + nb16 < 4 * h16) && (d < H);
+    float8 c[8];
+    if (live) {
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) c[b] = (float8)(0.0f);
+        const int nkb = K_lr >> 5;
+        global const uint*   w_nb8 = W_up_vnni + (long)nb8 * nkb * 64;
+        global const ushort* s_nb  = S_up_g32  + (long)nb16g * nkb * 16;
+        for (int kb = 0; kb < nkb; ++kb) {
+            const uint8 wv = hc_dg2_load_w8_sg8(w_nb8, kb);
+            const float sc = q4t_bf16_to_f32(hc_dg2_load_s_g32(s_nb, kb, sn));
+            const int8 b0 = q4t_i8x16_to_bf16(wv.lo);
+            const int8 b1 = q4t_i8x16_to_bf16(wv.hi);
+            const int k0 = kb << 5;
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const int8 a0 = hc_dg2_load_a_m8_local(A_slm, K_lr, b * 8, k0, lane);
+                float8 t = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float8)(0.0f));
+                const int8 a1 = hc_dg2_load_a_m8_local(A_slm, K_lr, b * 8, k0 + 16, lane);
+                t = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, t);
+                c[b] = fma(t, (float8)(sc), c[b]);
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (live) {
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const float8 g = (float8)(1.0f) / ((float8)(1.0f) + native_exp(-c[b]));
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                sig_slm[((s * 4 + hblk) * 8 + b) * 64 + r * 8 + lane] = g[r];
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    if (d < H) {
+        #pragma unroll
+        for (int rb = 0; rb < 2; ++rb) {
+            const int rg = s + rb * 4;
+            const int row_base = m0 + rg * 8;
+            if (row_base < M) {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int gm = row_base + r;
+                    if (gm < M) {
+                        const int idx = r * 8 + lane;
+                        const long sb0 = ((0 * 4 + hblk) * 8 + rg) * 64 + idx;
+                        const long sb1 = ((1 * 4 + hblk) * 8 + rg) * 64 + idx;
+                        const long sb2 = ((2 * 4 + hblk) * 8 + rg) * 64 + idx;
+                        const long sb3 = ((3 * 4 + hblk) * 8 + rg) * 64 + idx;
+                        const float g0 = sig_slm[sb0];
+                        const float g1 = sig_slm[sb1];
+                        const float g2 = sig_slm[sb2];
+                        const float g3 = sig_slm[sb3];
+                        const ushort h0 = hn[(long)gm * (4 * H) + 0 * H + d];
+                        const ushort h1 = hn[(long)gm * (4 * H) + 1 * H + d];
+                        const ushort h2 = hn[(long)gm * (4 * H) + 2 * H + d];
+                        const ushort h3 = hn[(long)gm * (4 * H) + 3 * H + d];
+                        float a = 0.0f;
+                        a = fma(g0, q4t_bf16_to_f32(h0), a);
+                        a = fma(g1, q4t_bf16_to_f32(h1), a);
+                        a = fma(g2, q4t_bf16_to_f32(h2), a);
+                        a = fma(g3, q4t_bf16_to_f32(h3), a);
+                        mixed_out[(long)gm * H + d] = q4t_f32_to_bf16(a * 0.25f);
+                    }
+                }
+            }
+        }
+    }
+}
 
 // =========================================================================
 // T13 B70_HC_TRAFFIC analogue: prefill HC without writing the BF16 normed Xn

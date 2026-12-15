@@ -125,7 +125,8 @@ TARGETS = [
      14, True, None),
     # 142 = 150 - 8 dead pre-W8G32 HC/router/LM-head prototypes.
     # DG2 (acm_g10) adds 9 T6 SG8 kernels (bf16 pack/gemm t32/t64, bf16 lm_head,
-    # W8A8 lm_head, actq pack, dense x4 t8/t16/t32) -> see DEV_EXPECTED_COUNTS.
+    # W8A8 lm_head, actq pack, dense x4 t8/t16/t32); T14 adds 5
+    # (bf16 t8/m64n64, dense m32n128/m32n256/m64n128), see DEV_EXPECTED_COUNTS.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      142, True, None),
@@ -144,6 +145,9 @@ TARGETS = [
          "qwen4_topk64_", "qwen4_actq8_rows", "qwen4_i8_vnni_dpas_m8",
          "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
          "qwen4_gdn_core_m8", "qwen4_ue_",
+         "qwen4_bf16_pack_sg8", "qwen4_bf16_gemm_sg8_t32", "qwen4_bf16_gemm_sg8_t64",
+         "qwen4_bf16_gemm_sg8_t8", "qwen4_bf16_gemm_sg8_m64n64", "qwen4_actq_i8_pack_sg8",
+         "qwen4_dense_x4_i8_sg8_m32n128",
      )),
     # Packed INT4 QSA KV cache (--kv-quant int4): XMX prefill from the 256-GRF build, store/decode from 128-GRF.
     ("qwen4_kv_int4", "qwen4_kv_int4.cl",
@@ -178,6 +182,7 @@ TARGETS = [
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
          "qwen4_moe_actq8_scatter_had128", "qwen4_moe_reduce_add_shared_inv_w_bf16", "nh_moe_",
+         "qwen4_moe_w3a8_dpas_tile64_bf16_r32", "qwen4_moe_w3a8_dpas_tile128_bf16_r32",
      )),
     # GLM-5.3-Flash KDA/indexer/MLA helpers: one source, two GRF budgets.
     # 24 = 19 (removed 3 dead MLA expand/pad/compact kernels, added kda_prep, kda_step_prepped, kda_step_nobar and
@@ -286,14 +291,15 @@ import concurrent.futures
 # Per-device kernel count overrides for modules whose DG2 build has a different count
 # (DG2-only headers replace some Xe2 kernels and add T6 SG8 prefill kernels).
 DEV_EXPECTED_COUNTS = {
-    ("qwen4_ops", "acm_g10"): 159,
-    ("qwen4_ops_decode128", "acm_g10"): 159,
+    ("qwen4_ops", "acm_g10"): 164,
+    ("qwen4_ops_decode128", "acm_g10"): 164,
     # T13 opt-in DG2 W3A8 r32 tile variants (2 kernels in both GRF builds).
     ("qwen4_moe_kernels", "acm_g10"): 91,
     ("qwen4_moe_kernels_decode128", "acm_g10"): 91,
-    # T13 opt-in DG2 HC traffic kernels (+3 in both i8_tiers GRF builds).
-    ("qwen4_i8_tiers", "acm_g10"): 45,
-    ("qwen4_i8_tiers_decode128", "acm_g10"): 45,
+    # T13 opt-in DG2 HC traffic kernels (+3 in both i8_tiers GRF builds);
+    # T14 adds HC down m32n32 and HC up v3_m64 (+2) -> 47.
+    ("qwen4_i8_tiers", "acm_g10"): 47,
+    ("qwen4_i8_tiers_decode128", "acm_g10"): 47,
 }
 
 ocloc_bin = os.environ.get("OCLOC", "ocloc")
