@@ -118,10 +118,11 @@ TARGETS = [
          "hf_moe_i8_scatter",
      )),
     # DG2-only SG8 native-DPAS kernels (QSA/GDN/W4A8 prompt GEMM + T7 XeBit3 row-set MoE),
-    # isolated from qwen4_ops/hf_int4. 11 = 6 + 5 T7 row-set kernels.
+    # isolated from qwen4_ops/hf_int4. 11 = 6 + 5 T7 row-set kernels; T13 adds +3
+    # (QSA hoisted-Q prefill, indexer K_pool pack, indexer packed score) -> 14.
     ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     11, True, None),
+     14, True, None),
     # 142 = 150 - 8 dead pre-W8G32 HC/router/LM-head prototypes.
     # DG2 (acm_g10) adds 9 T6 SG8 kernels (bf16 pack/gemm t32/t64, bf16 lm_head,
     # W8A8 lm_head, actq pack, dense x4 t8/t16/t32) -> see DEV_EXPECTED_COUNTS.
@@ -217,6 +218,7 @@ TARGETS = [
          "qwen4_hc_down_w8a16_pre_s16", "qwen4_hc_down_w8a16_pre_n64", "qwen4_hc_up_w8a16_pre_v2", "qwen4_hc_up_w8a16_pre_v3",
          "qwen4_hc_down_w8g32_dec_sk4", "qwen4_hc_up_w8g32_dec_fast_sk4_m",
          "qwen4_hc_down_w8g32_pre_s16", "qwen4_hc_down_w8g32_pre_n64", "qwen4_hc_up_w8g32_pre_v3",
+         "qwen4_hc_down_w8g32_pre_s16_xn", "qwen4_hc_up_w8g32_pre_v3_xn",
      )),
     # Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl): one launch per step for all
     # concurrent slots. Pure 128-GRF decode kernels, so every kernel is on the all-kernel 0-spill gate.
@@ -286,6 +288,12 @@ import concurrent.futures
 DEV_EXPECTED_COUNTS = {
     ("qwen4_ops", "acm_g10"): 159,
     ("qwen4_ops_decode128", "acm_g10"): 159,
+    # T13 opt-in DG2 W3A8 r32 tile variants (2 kernels in both GRF builds).
+    ("qwen4_moe_kernels", "acm_g10"): 91,
+    ("qwen4_moe_kernels_decode128", "acm_g10"): 91,
+    # T13 opt-in DG2 HC traffic kernels (+3 in both i8_tiers GRF builds).
+    ("qwen4_i8_tiers", "acm_g10"): 45,
+    ("qwen4_i8_tiers_decode128", "acm_g10"): 45,
 }
 
 ocloc_bin = os.environ.get("OCLOC", "ocloc")

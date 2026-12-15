@@ -1226,6 +1226,14 @@ int main(int argc, char** argv) {
     run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile64_bf16", 64, 50, 4, 300, 64, true, 0, true, true, false));
     // tile128 with len=120 (>64 rows), N tail.
     run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile128_bf16", 128, 120, 4, 520, 128, true, 0, true, true, false));
+    // T13 opt-in r32 variants: 32-row weight-unpack reuse must match the same CPU oracle.
+    run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile64_bf16_r32", 64, 232, 256, 1024, 2048, false, 0, false, true, true));
+    run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile64_bf16_r32", 64, 232, 256, 2048, 512, true, 0, false, true, false));
+    run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile64_bf16_r32", 64, 37, 11, 789, 192, false, 1, false, true, false));
+    run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile64_bf16_r32", 64, 37, 11, 789, 192, false, 1, false, false, false));
+    run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile64_bf16_r32", 64, 50, 4, 300, 64, true, 0, true, true, false));
+    run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile128_bf16_r32", 128, 120, 4, 520, 128, true, 0, true, true, false));
+    run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile128_bf16_r32", 128, 512, 4, 260, 256, false, 1, true, true, false));
 
     std::printf("\n==== DG2 SG8 MoE W3A8 fused gate_up+SiLU+Had128+actq8 oracle ====\n");
     run(run_fused_case(D, "qwen4_moe_w3a8_gu_silu_had128_actq8_i512", 512, 64, 29, 8, 2048, 0, true));

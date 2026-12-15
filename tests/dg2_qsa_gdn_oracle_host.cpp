@@ -541,6 +541,40 @@ int main(int argc, char** argv) {
         std::printf("[QSA prefill INT8 dense M=29]\n");
         std::vector<uint16_t> got = run_qsa(pos, ug, um, ucnt, M, 0, n_wg);
         failures += compare_bf16("out_direct", got, out_ref, 4e-2, 4e-2);
+        std::printf("[QSA prefill INT8 dense M=29 hoisted-Q qh]\n");
+        {
+            std::vector<uint16_t> got_qh;
+            void* dq = L0.alloc_dev(q_in.size() * 2); L0.copy(dq, q_in.data(), q_in.size() * 2);
+            void* dk = L0.alloc_dev(k_cache.size()); L0.copy(dk, k_cache.data(), k_cache.size());
+            void* dv = L0.alloc_dev(v_cache.size()); L0.copy(dv, v_cache.data(), v_cache.size());
+            void* dks = L0.alloc_dev(ks.size() * 4); L0.copy(dks, ks.data(), ks.size() * 4);
+            void* dvs = L0.alloc_dev(vs.size() * 4); L0.copy(dvs, vs.data(), vs.size() * 4);
+            void* dug = L0.alloc_dev(ug.size() * 4); L0.copy(dug, ug.data(), ug.size() * 4);
+            void* dum = L0.alloc_dev(um.size()); L0.copy(dum, um.data(), um.size());
+            void* duc = L0.alloc_dev(ucnt.size() * 4); L0.copy(duc, ucnt.data(), ucnt.size() * 4);
+            void* dp = L0.alloc_dev(pos.size() * 4); L0.copy(dp, pos.data(), pos.size() * 4);
+            void* dout = L0.alloc_dev(q_in.size() * 2);
+            ze_kernel_handle_t k = create_kernel("qwen4_qsa_xmx_prefill_v2_i8_qh");
+            int mrun = M, hq = Hq, hkv = Hkv, is_sp = 0, hb = 0;
+            set_args(k, {{&dq, 8}, {&dk, 8}, {&dv, 8}, {&dks, 8}, {&dvs, 8},
+                         {&dug, 8}, {&dum, 8}, {&duc, 8}, {&dp, 8}, {&dout, 8},
+                         {&mrun, 4}, {&hq, 4}, {&hkv, 4}, {&scale, 4}, {&is_sp, 4}, {&hb, 4}});
+            check(zeKernelSetGroupSize(k, 256, 1, 1), "grp qsa qh");
+            ze_group_count_t gc{(uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1};
+            check(zeCommandListAppendLaunchKernel(L0.list, k, &gc, nullptr, 0, nullptr), "launch qsa qh");
+            L0.exec();
+            got_qh.resize((size_t)M * Hq * D);
+            L0.copy(got_qh.data(), dout, got_qh.size() * 2);
+            failures += compare_bf16("out_qh", got_qh, out_ref, 4e-2, 4e-2);
+            int nd = 0;
+            for (size_t i = 0; i < got.size(); ++i) if (got[i] != got_qh[i]) ++nd;
+            std::printf("  qh vs v2 bit-diffs=%d/%zu\n", nd, got.size());
+            failures += nd ? 1 : 0;
+            zeKernelDestroy(k);
+            zeMemFree(L0.ctx, dq); zeMemFree(L0.ctx, dk); zeMemFree(L0.ctx, dv);
+            zeMemFree(L0.ctx, dks); zeMemFree(L0.ctx, dvs); zeMemFree(L0.ctx, dug);
+            zeMemFree(L0.ctx, dum); zeMemFree(L0.ctx, duc); zeMemFree(L0.ctx, dp); zeMemFree(L0.ctx, dout);
+        }
 
         // Sparse tail-only regression: non-contiguous positions across different 4-token tail groups.
         std::printf("[QSA prefill INT8 sparse tail-only regression M=8 non-contiguous]\n");
@@ -677,6 +711,37 @@ int main(int argc, char** argv) {
         failures += compare_f32("scores", got, ref, 3e-2, 3e-2);
         zeKernelDestroy(k);
         zeMemFree(L0.ctx, diq); zeMemFree(L0.ctx, dkp); zeMemFree(L0.ctx, dp); zeMemFree(L0.ctx, ds);
+
+        std::printf("[T13 QSA indexer K_pool pack + packed score M=29 stride=512]\n");
+        const int Gstride = ((stride + 31) / 32) * 32;
+        std::vector<uint32_t> pk((size_t)8 * Gstride * 8, 0u);
+        void* dpk = L0.alloc_dev(pk.size() * 4);
+        ze_kernel_handle_t kpack = create_kernel("qwen4_qsa_indexer_kpool_pack_bf16");
+        int gmax = max_g, gs = Gstride;
+        set_args(kpack, {{&dkp, 8}, {&dpk, 8}, {&gmax, 4}, {&gs, 4}});
+        check(zeKernelSetGroupSize(kpack, 256, 1, 1), "grp pack");
+        ze_group_count_t gc_p{(uint32_t)((8LL * Gstride + 255) / 256), 1, 1};
+        check(zeCommandListAppendLaunchKernel(L0.list, kpack, &gc_p, nullptr, 0, nullptr), "launch pack");
+        L0.exec();
+        zeKernelDestroy(kpack);
+        void* dkp2 = L0.alloc_dev(kp.size() * 2); L0.copy(dkp2, kp.data(), kp.size() * 2);
+        void* ds2 = L0.alloc_dev((size_t)M * stride * 4);
+        ze_kernel_handle_t kscore = create_kernel("qwen4_qsa_indexer_score_xmx_bf16_nb4_pk");
+        int mrun2 = M, st2 = stride, gs2 = Gstride;
+        set_args(kscore, {{&diq, 8}, {&dpk, 8}, {&dp, 8}, {&ds2, 8}, {&mrun2, 4}, {&st2, 4}, {&gs2, 4}});
+        check(zeKernelSetGroupSize(kscore, 64, 1, 1), "grp pk score");
+        ze_group_count_t gc2{(uint32_t)((stride + 255) / 256), (uint32_t)((M + 7) / 8), 1};
+        check(zeCommandListAppendLaunchKernel(L0.list, kscore, &gc2, nullptr, 0, nullptr), "launch pk score");
+        L0.exec();
+        std::vector<float> got_pk((size_t)M * stride);
+        L0.copy(got_pk.data(), ds2, got_pk.size() * 4);
+        failures += compare_f32("scores_pk", got_pk, ref, 3e-2, 3e-2);
+        int ndp = 0;
+        for (size_t i = 0; i < got.size(); ++i) if (got[i] != got_pk[i]) ++ndp;
+        std::printf("  packed vs nb4 bit-diffs=%d/%zu\n", ndp, got.size());
+        failures += ndp ? 1 : 0;
+        zeKernelDestroy(kscore);
+        zeMemFree(L0.ctx, dpk); zeMemFree(L0.ctx, dkp2); zeMemFree(L0.ctx, ds2);
     }
 
     // ================= 3. GDN WY prep (M=96, partial last chunk) =================

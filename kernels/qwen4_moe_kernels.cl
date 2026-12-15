@@ -7308,6 +7308,162 @@ kernel void qwen4_moe_w3a8_dpas_tile128_bf16(
 }
 
 // -------------------------------------------------------------------------
+// Opt-in r32 variant (T13 W3A8 tile weight reuse): same contract/output bits
+// as qwen4_moe_w3a8_dpas_tile64/128_bf16, but each weight unpack is reused
+// across up to four 8-row DPAS blocks (32 rows). The original kernel reloads
+// and unpacks W/U for every 8-row block, so long-M tiles (len up to 128)
+// unpack the same expert weights 16x; r32 does it 4x (<=4 row blocks/pass).
+// Tiles with len <= 8 (small M) take the same single unpack pass.
+// -------------------------------------------------------------------------
+inline void q4_dg2_w3a8_tile_body_r32(
+    global const char*   Xi8,
+    global const float*  Sx,
+    global const uint*   W,
+    global const ushort* U,
+    global const float*  D,
+    global const float*  Bias,
+    global const int*    Perm,
+    global const int*    Tiles,
+    global const int*    NTiles,
+    global ushort*       C,
+    const int P, const int N, const int K, const int E
+) {
+    const int NS   = (N + 255) >> 8;
+    const int wg   = (int)get_group_id(0);
+    const int tile = wg / NS;
+    if (tile >= NTiles[0]) return;
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int colA_base = (wg - tile * NS) * 256 + sg * 16;
+    if (colA_base >= N) return;
+    const int e     = Tiles[3 * tile + 0];
+    const int start = Tiles[3 * tile + 1];
+    const int len   = Tiles[3 * tile + 2];
+    const int colA  = colA_base + lane;
+    const int colB  = colA_base + 8 + lane;
+    const int okA   = (colA < N);
+    const int okB   = (colB < N);
+
+    if (e >= E) {
+        for (int m = 0; m < len; ++m) {
+            const long dr = (Perm != 0) ? (long)Perm[start + m] : (long)(start + m);
+            if (okA) C[dr * N + colA] = (ushort)0;
+            if (okB) C[dr * N + colB] = (ushort)0;
+        }
+        return;
+    }
+
+    const int w_rows = (K >> 5) * 3;
+    const int k64    = K >> 6;
+    global const uint*   W_base = W + (long)e * w_rows * N;
+    global const ushort* U_base = U + (long)e * k64 * N;
+    global const float*  D_base = D + (long)e * N;
+    global const float*  B_base = (Bias != 0) ? (Bias + (long)e * N) : Bias;
+    const float dcA = (okA) ? D_base[colA] : 0.0f;
+    const float dcB = (okB) ? D_base[colB] : 0.0f;
+    const float bcA = (okA && B_base != 0) ? B_base[colA] : 0.0f;
+    const float bcB = (okB && B_base != 0) ? B_base[colB] : 0.0f;
+
+    for (int grp = 0; grp < len; grp += 32) {
+        const int rows = min(32, len - grp);
+        const int nrb  = (rows + 7) >> 3;
+        int8 acA0 = (int8)(0), acA1 = (int8)(0), acA2 = (int8)(0), acA3 = (int8)(0);
+        int8 acB0 = (int8)(0), acB1 = (int8)(0), acB2 = (int8)(0), acB3 = (int8)(0);
+        for (int kb = 0; kb < k64; ++kb) {
+            const int wb = kb * 6;
+            const uint uA = q4_dg2_ld_u(U_base, 0, kb, N, colA, okA);
+            const uint uB = q4_dg2_ld_u(U_base, 0, kb, N, colB, okB);
+            const uint wA0 = q4_dg2_ld_w(W_base, 0, wb + 0, N, colA, okA);
+            const uint wA1 = q4_dg2_ld_w(W_base, 0, wb + 1, N, colA, okA);
+            const uint wA2 = q4_dg2_ld_w(W_base, 0, wb + 2, N, colA, okA);
+            const uint wA3 = q4_dg2_ld_w(W_base, 0, wb + 3, N, colA, okA);
+            const uint wA4 = q4_dg2_ld_w(W_base, 0, wb + 4, N, colA, okA);
+            const uint wA5 = q4_dg2_ld_w(W_base, 0, wb + 5, N, colA, okA);
+            const int8 bA0 = q4_unpack_x3_k32_s8_us(wA0, wA1, wA2,
+                (ushort)((uA & 0xFu) + 1u), (ushort)(((uA >> 4) & 0xFu) + 1u));
+            const int8 bA1 = q4_unpack_x3_k32_s8_us(wA3, wA4, wA5,
+                (ushort)(((uA >> 8) & 0xFu) + 1u), (ushort)(((uA >> 12) & 0xFu) + 1u));
+            int8 bB0 = (int8)(0), bB1 = (int8)(0);
+            if (okB) {
+                const uint wB0 = q4_dg2_ld_w(W_base, 0, wb + 0, N, colB, 1);
+                const uint wB1 = q4_dg2_ld_w(W_base, 0, wb + 1, N, colB, 1);
+                const uint wB2 = q4_dg2_ld_w(W_base, 0, wb + 2, N, colB, 1);
+                const uint wB3 = q4_dg2_ld_w(W_base, 0, wb + 3, N, colB, 1);
+                const uint wB4 = q4_dg2_ld_w(W_base, 0, wb + 4, N, colB, 1);
+                const uint wB5 = q4_dg2_ld_w(W_base, 0, wb + 5, N, colB, 1);
+                bB0 = q4_unpack_x3_k32_s8_us(wB0, wB1, wB2,
+                    (ushort)((uB & 0xFu) + 1u), (ushort)(((uB >> 4) & 0xFu) + 1u));
+                bB1 = q4_unpack_x3_k32_s8_us(wB3, wB4, wB5,
+                    (ushort)(((uB >> 8) & 0xFu) + 1u), (ushort)(((uB >> 12) & 0xFu) + 1u));
+            }
+            #define Q4_DG2_R32_STEP(IDX, ROW0, NR) { \
+                const int8 _a0 = q4_dg2_load_a8(Xi8, K, (ROW0), (NR), kb * 64); \
+                const int8 _a1 = q4_dg2_load_a8(Xi8, K, (ROW0), (NR), kb * 64 + 32); \
+                acA##IDX = intel_sub_group_i8_i8_matrix_mad_k32(_a0, bA0, acA##IDX); \
+                acA##IDX = intel_sub_group_i8_i8_matrix_mad_k32(_a1, bA1, acA##IDX); \
+                if (okB) { \
+                    acB##IDX = intel_sub_group_i8_i8_matrix_mad_k32(_a0, bB0, acB##IDX); \
+                    acB##IDX = intel_sub_group_i8_i8_matrix_mad_k32(_a1, bB1, acB##IDX); \
+                } \
+            }
+            const int row0 = start + grp;
+            Q4_DG2_R32_STEP(0, row0 + 0, min(8, rows))
+            if (nrb > 1) Q4_DG2_R32_STEP(1, row0 + 8, min(8, rows - 8))
+            if (nrb > 2) Q4_DG2_R32_STEP(2, row0 + 16, min(8, rows - 16))
+            if (nrb > 3) Q4_DG2_R32_STEP(3, row0 + 24, min(8, rows - 24))
+            #undef Q4_DG2_R32_STEP
+        }
+        #define Q4_DG2_R32_STORE(IDX, ROW0, NR) { \
+            int _avA[8], _avB[8]; \
+            vstore8(acA##IDX, 0, _avA); \
+            vstore8(acB##IDX, 0, _avB); \
+            const int _row0 = (ROW0); \
+            const int _nr = (NR); \
+            _Pragma("unroll") \
+            for (int _r = 0; _r < 8; ++_r) { \
+                if (_r < _nr) { \
+                    const int _m = _row0 + _r; \
+                    const long _dr = (Perm != 0) ? (long)Perm[_m] : (long)_m; \
+                    const float _sx = Sx[_m]; \
+                    if (okA) C[_dr * N + colA] = intel_convert_bfloat16_as_ushort(fma((float)_avA[_r], _sx * dcA, bcA)); \
+                    if (okB) C[_dr * N + colB] = intel_convert_bfloat16_as_ushort(fma((float)_avB[_r], _sx * dcB, bcB)); \
+                } \
+            } \
+        }
+        const int row0s = start + grp;
+        Q4_DG2_R32_STORE(0, row0s + 0, min(8, rows))
+        if (nrb > 1) Q4_DG2_R32_STORE(1, row0s + 8, min(8, rows - 8))
+        if (nrb > 2) Q4_DG2_R32_STORE(2, row0s + 16, min(8, rows - 16))
+        if (nrb > 3) Q4_DG2_R32_STORE(3, row0s + 24, min(8, rows - 24))
+        #undef Q4_DG2_R32_STORE
+    }
+}
+
+Q4_DG2_REQ_SG8
+kernel void qwen4_moe_w3a8_dpas_tile64_bf16_r32(
+    global const char*   Xi8, global const float*  Sx,
+    global const uint*   W,   global const ushort* U,
+    global const float*  D,   global const float*  Bias,
+    global const int*    Perm, global const int* Tiles, global const int* NTiles,
+    global ushort*       C,
+    const int P, const int N, const int K, const int E
+) {
+    q4_dg2_w3a8_tile_body_r32(Xi8, Sx, W, U, D, Bias, Perm, Tiles, NTiles, C, P, N, K, E);
+}
+
+Q4_DG2_REQ_SG8
+kernel void qwen4_moe_w3a8_dpas_tile128_bf16_r32(
+    global const char*   Xi8, global const float*  Sx,
+    global const uint*   W,   global const ushort* U,
+    global const float*  D,   global const float*  Bias,
+    global const int*    Perm, global const int* Tiles, global const int* NTiles,
+    global ushort*       C,
+    const int P, const int N, const int K, const int E
+) {
+    q4_dg2_w3a8_tile_body_r32(Xi8, Sx, W, U, D, Bias, Perm, Tiles, NTiles, C, P, N, K, E);
+}
+
+// -------------------------------------------------------------------------
 // Fused XeBit3 gate_up + SiLU*up + FWHT-128 + INT8 actq8, SG8.
 // Same kernel names/args/grid/local as Xe2. FWHT-128 runs in SG8 with
 // 16 values/lane (offset = j*8 + lane), same bit-butterfly order 0..6 and

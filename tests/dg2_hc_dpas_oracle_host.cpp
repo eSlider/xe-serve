@@ -167,6 +167,45 @@ void ref_up(const std::vector<uint16_t>& Y_lr, int M, int H, int K_lr,
     }
 }
 
+// CPU model of qwen4_hc_comb_norm_inj_inv_bf16 fast path (H = 8 * threads, NT=4/1).
+void ref_combine_inv(std::vector<uint16_t>& hc_state, const std::vector<uint16_t>& prev_blk,
+                     const std::vector<float>& prev_inj, const std::vector<uint16_t>& norm_w,
+                     const std::vector<uint16_t>& w_inj, int M, int H, int has_prev, int has_inj,
+                     float eps, std::vector<float>& inv_out, std::vector<float>& partial_inj) {
+    inv_out.assign((size_t)M * 4, 0.0f);
+    partial_inj.assign((size_t)M * 16, 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int s = 0; s < 4; ++s) {
+            const size_t base = (size_t)(m * 4 + s) * H;
+            double sq = 0.0;
+            for (int i = 0; i < H; ++i) {
+                float x = bf16_to_f32(hc_state[base + i]);
+                if (has_prev) {
+                    const float p = bf16_to_f32(prev_blk[(size_t)m * H + i]);
+                    const float inj = prev_inj[(size_t)m * 4 + s];
+                    x = std::fma(p, inj, x);
+                    hc_state[base + i] = f32_to_bf16(x);
+                    x = bf16_to_f32(hc_state[base + i]);
+                }
+                sq += (double)x * (double)x;
+            }
+            const float inv = 1.0f / std::sqrt((float)(sq / (double)H) + eps);
+            inv_out[(size_t)m * 4 + s] = inv;
+            if (has_inj) {
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int i = 0; i < H; ++i) {
+                    const float x = bf16_to_f32(hc_state[base + i]);
+                    const float w = 1.0f + bf16_to_f32(norm_w[(size_t)s * H + i]);
+                    const float nv = (x * inv) * w;
+                    for (int k = 0; k < 4; ++k)
+                        acc[k] = std::fma(nv, bf16_to_f32(w_inj[(size_t)k * 4 * H + (size_t)s * H + i]), acc[k]);
+                }
+                for (int k = 0; k < 4; ++k) partial_inj[(size_t)m * 16 + s * 4 + k] = acc[k];
+            }
+        }
+    }
+}
+
 // Exact SG8 layout checks (CPU only).
 int self_test() {
     int fails = 0;
@@ -513,6 +552,151 @@ int main(int argc, char** argv) {
                     bad ? "FAIL" : "PASS", bad, H);
         failures += bad ? 1 : 0;
         zeKernelDestroy(ku);
+    }
+
+    // ---------------- T13 HC_TRAFFIC recompute chain (M=29) ----------------
+    {
+        const int M = 29;
+        // Residual (hn), norm_w (1+w weights), inv_rms [M,4], partial_inj.
+        std::vector<uint16_t> norm_w = gen_bf16((size_t)4 * H, 0.2f);
+        std::vector<float> inv((size_t)M * 4);
+        for (auto& x : inv) x = 0.6f + 0.8f * rnd_unit();
+        std::vector<uint16_t> Xn((size_t)M * 4 * H);
+        for (int m = 0; m < M; ++m)
+            for (int s = 0; s < 4; ++s)
+                for (int d = 0; d < H; ++d) {
+                    const float x = bf16_to_f32(hn[(size_t)(m * 4 + s) * H + d]);
+                    const float w = 1.0f + bf16_to_f32(norm_w[(size_t)s * H + d]);
+                    Xn[(size_t)(m * 4 + s) * H + d] = f32_to_bf16((x * inv[(size_t)m * 4 + s]) * w);
+                }
+        void* dNormW = D.alloc_dev(norm_w.size() * 2);
+        void* dInv = D.alloc_dev(inv.size() * 4);
+        void* dXn = D.alloc_dev(Xn.size() * 2);
+        D.copy(dNormW, norm_w.data(), norm_w.size() * 2);
+        D.copy(dInv, inv.data(), inv.size() * 4);
+        D.copy(dXn, Xn.data(), Xn.size() * 2);
+
+        // Baseline down/up reading the explicit BF16 Xn plane.
+        std::vector<uint16_t> Y_base((size_t)M * N_down), out_base((size_t)M * H);
+        std::vector<float> inj_base((size_t)M * 4);
+        ze_kernel_handle_t kd0 = create_kernel("qwen4_hc_down_w8g32_pre_s16");
+        int m_run = M, n = N_down, kk = K_down, has_inj = 1;
+        set_args(kd0, {{&dXn, 8}, {&dWdown, 8}, {&dSdown, 8}, {&dPI, 8}, {&dYlr, 8}, {&dInj, 8},
+                       {&m_run, 4}, {&n, 4}, {&kk, 4}, {&has_inj, 4}});
+        check(zeKernelSetGroupSize(kd0, 128, 1, 1), "grp base pre down");
+        ze_group_count_t gc{(uint32_t)((N_down + 15) / 16), (uint32_t)((M + 7) / 8), 1};
+        check(zeCommandListAppendLaunchKernel(D.list, kd0, &gc, nullptr, 0, nullptr), "launch base pre down");
+        D.exec();
+        D.copy(Y_base.data(), dYlr, Y_base.size() * 2);
+        D.copy(inj_base.data(), dInj, inj_base.size() * 4);
+        zeKernelDestroy(kd0);
+
+        // Traffic down recomputing Xn from residual + inv + norm_w.
+        std::vector<uint16_t> Y_xn((size_t)M * N_down);
+        std::vector<float> inj_xn((size_t)M * 4);
+        ze_kernel_handle_t kd1 = create_kernel("qwen4_hc_down_w8g32_pre_s16_xn");
+        set_args(kd1, {{&dHn, 8}, {&dWdown, 8}, {&dSdown, 8}, {&dNormW, 8}, {&dInv, 8},
+                       {&dPI, 8}, {&dYlr, 8}, {&dInj, 8},
+                       {&m_run, 4}, {&n, 4}, {&kk, 4}, {&has_inj, 4}});
+        check(zeKernelSetGroupSize(kd1, 128, 1, 1), "grp xn pre down");
+        check(zeCommandListAppendLaunchKernel(D.list, kd1, &gc, nullptr, 0, nullptr), "launch xn pre down");
+        D.exec();
+        D.copy(Y_xn.data(), dYlr, Y_xn.size() * 2);
+        D.copy(inj_xn.data(), dInj, inj_xn.size() * 4);
+        int bad = 0;
+        for (size_t i = 0; i < Y_xn.size(); ++i) if (Y_xn[i] != Y_base[i]) ++bad;
+        for (size_t i = 0; i < inj_xn.size(); ++i) if (inj_xn[i] != inj_base[i]) ++bad;
+        std::printf("[HC traffic down recompute Xn M=29 vs explicit BF16 Xn]\n");
+        std::printf("  bit-exact Y_lr+inj_out diffs=%d\n", bad);
+        failures += bad ? 1 : 0;
+        std::vector<uint16_t> Y_ref;
+        std::vector<float> inj_ref;
+        ref_down(Xn, M, N_down, K_down, q_down, s_down, partial_inj, 1, Y_ref, inj_ref);
+        failures += compare_bf16("Y_lr_ref", Y_xn, Y_ref, 2e-2, 2e-2);
+        failures += compare_f32("inj_out_ref", inj_xn, inj_ref, 1e-4);
+        zeKernelDestroy(kd1);
+
+        // Baseline up reading explicit Xn vs traffic up recomputing Xn.
+        ze_kernel_handle_t ku0 = create_kernel("qwen4_hc_up_w8g32_pre_v3");
+        int h = H, klr = K_lr;
+        set_args(ku0, {{&dYin, 8}, {&dWup, 8}, {&dSup, 8}, {&dXn, 8}, {&dOut, 8},
+                       {&m_run, 4}, {&h, 4}, {&klr, 4}});
+        check(zeKernelSetGroupSize(ku0, 128, 1, 1), "grp base pre up");
+        gc = {(uint32_t)((H + 31) / 32), (uint32_t)((M + 31) / 32), 1};
+        check(zeCommandListAppendLaunchKernel(D.list, ku0, &gc, nullptr, 0, nullptr), "launch base pre up");
+        D.exec();
+        std::vector<uint16_t> out_b((size_t)M * H);
+        D.copy(out_b.data(), dOut, out_b.size() * 2);
+        zeKernelDestroy(ku0);
+
+        ze_kernel_handle_t ku1 = create_kernel("qwen4_hc_up_w8g32_pre_v3_xn");
+        set_args(ku1, {{&dYin, 8}, {&dWup, 8}, {&dSup, 8}, {&dHn, 8}, {&dNormW, 8}, {&dInv, 8}, {&dOut, 8},
+                       {&m_run, 4}, {&h, 4}, {&klr, 4}});
+        check(zeKernelSetGroupSize(ku1, 128, 1, 1), "grp xn pre up");
+        check(zeCommandListAppendLaunchKernel(D.list, ku1, &gc, nullptr, 0, nullptr), "launch xn pre up");
+        D.exec();
+        std::vector<uint16_t> out_x((size_t)M * H);
+        D.copy(out_x.data(), dOut, out_x.size() * 2);
+        bad = 0;
+        for (size_t i = 0; i < out_x.size(); ++i) if (out_x[i] != out_b[i]) ++bad;
+        std::printf("[HC traffic up recompute Xn M=29 vs explicit BF16 Xn]\n");
+        std::printf("  bit-exact mixed_out diffs=%d\n", bad);
+        failures += bad ? 1 : 0;
+        std::vector<uint16_t> out_ref2;
+        ref_up(Y_in, M, H, K_lr, q_up, s_up, Xn, out_ref2);
+        failures += compare_bf16("mixed_ref", out_x, out_ref2, 2e-2, 2e-2);
+        zeKernelDestroy(ku1);
+        zeMemFree(D.ctx, dNormW); zeMemFree(D.ctx, dInv); zeMemFree(D.ctx, dXn);
+    }
+
+    // ---------------- T13 HC traffic combine inv output (M=5, 4-row slab + 1) ----------------
+    {
+        const int M = 5;
+        std::vector<uint16_t> hc_state = gen_bf16((size_t)M * 4 * H, 0.5f);
+        std::vector<uint16_t> prev_blk = gen_bf16((size_t)M * H, 0.5f);
+        std::vector<float> prev_inj((size_t)M * 4);
+        for (auto& x : prev_inj) x = rnd_sym() * 0.5f;
+        std::vector<uint16_t> norm_w = gen_bf16((size_t)4 * H, 0.2f);
+        std::vector<uint16_t> w_inj = gen_bf16((size_t)4 * 4 * H, 0.2f);
+        std::vector<uint16_t> state_ref = hc_state;
+        std::vector<float> inv_ref, part_ref;
+        ref_combine_inv(state_ref, prev_blk, prev_inj, norm_w, w_inj, M, H, 1, 1, 1e-6f, inv_ref, part_ref);
+        void* dState = D.alloc_dev(hc_state.size() * 2);
+        void* dPrev = D.alloc_dev(prev_blk.size() * 2);
+        void* dPrevInj = D.alloc_dev(prev_inj.size() * 4);
+        void* dNormW2 = D.alloc_dev(norm_w.size() * 2);
+        void* dWInj = D.alloc_dev(w_inj.size() * 2);
+        void* dInv2 = D.alloc_dev((size_t)M * 4 * 4);
+        void* dPart2 = D.alloc_dev((size_t)M * 16 * 4);
+        D.copy(dState, hc_state.data(), hc_state.size() * 2);
+        D.copy(dPrev, prev_blk.data(), prev_blk.size() * 2);
+        D.copy(dPrevInj, prev_inj.data(), prev_inj.size() * 4);
+        D.copy(dNormW2, norm_w.data(), norm_w.size() * 2);
+        D.copy(dWInj, w_inj.data(), w_inj.size() * 2);
+        ze_kernel_handle_t kc = create_kernel("qwen4_hc_comb_norm_inj_inv_bf16");
+        int h = H, has_prev = 1, has_inj = 1, n_tok = M;
+        float eps = 1e-6f;
+        set_args(kc, {{&dState, 8}, {&dPrev, 8}, {&dPrevInj, 8}, {&dNormW2, 8}, {&dWInj, 8},
+                      {&dInv2, 8}, {&dPart2, 8}, {&h, 4}, {&has_prev, 4}, {&has_inj, 4}, {&eps, 4}, {&n_tok, 4}});
+        check(zeKernelSetGroupSize(kc, 256, 1, 1), "grp comb inv");
+        ze_group_count_t gc{4, (uint32_t)((M + 3) / 4), 1};
+        check(zeCommandListAppendLaunchKernel(D.list, kc, &gc, nullptr, 0, nullptr), "launch comb inv");
+        D.exec();
+        std::vector<float> inv_got((size_t)M * 4), part_got((size_t)M * 16);
+        std::vector<uint16_t> state_got(hc_state.size());
+        D.copy(inv_got.data(), dInv2, inv_got.size() * 4);
+        D.copy(part_got.data(), dPart2, part_got.size() * 4);
+        D.copy(state_got.data(), dState, state_got.size() * 2);
+        std::printf("[HC traffic combine norm/inj + inv M=5]\n");
+        failures += compare_f32("inv_rms", inv_got, inv_ref, 2e-3);
+        failures += compare_f32("partial_inj", part_got, part_ref, 2e-3);
+        int sbad = 0;
+        for (size_t i = 0; i < state_got.size(); ++i) if (state_got[i] != state_ref[i]) ++sbad;
+        std::printf("  hc_state residual ndiff=%d/%zu\n", sbad, state_got.size());
+        failures += sbad ? 1 : 0;
+        zeKernelDestroy(kc);
+        zeMemFree(D.ctx, dState); zeMemFree(D.ctx, dPrev); zeMemFree(D.ctx, dPrevInj);
+        zeMemFree(D.ctx, dNormW2); zeMemFree(D.ctx, dWInj); zeMemFree(D.ctx, dInv2); zeMemFree(D.ctx, dPart2);
     }
 
     // ---------------- Decode/verify chain (down -> up, M=1 / M=8 / M=16) ----------------
