@@ -1041,3 +1041,85 @@ quantization, so tokens across the on/off paths can diverge (expected). The
 earlier T7 bring-up numbers (700+ t/s) were invalidated by the slot-bound bug
 and are superseded by this table. Row-set remains opt-in until its compute
 beats the cold-cache copy path.
+
+## T9/T8 (#72, fold #71): full-resident configs, context benchmark, and stability
+
+A770M (`pci=0x5690`, 15.11 GiB), Docker image built from this branch, image flags
+`--kv-quant int8 --moe-cache-slots auto --moe-host-gb 14 --no-vision`
+(`--max-seq 8192` unless noted), `--ngram-table ... --ngram-residency ram`,
+`--ulimit memlock=-1:-1`, only `/dev/dri/renderD129` + card1 exposed. All
+benchmark requests are greedy, unique prompt prefixes, `max_tokens=32`,
+`n=3` (medians); short-context chats are 29 tokens ("Say hello in one short
+sentence.") with 4 warm server requests.
+
+### Best configs (29-4K tokens, exact prompt-token arrays, 3 runs)
+
+`full-resident` = `--no-mtp --no-vision --no-kv-unified --vram-reserve-mb 512
+--prefill-chunk 512 --max-seq 8192`; DFlash full-res uses `--vram-reserve-mb 128
+--prefill-chunk 256 --dflash /dflash --dflash-k 3`; MTP full-res uses `--mtp-k 3
+--mtp-weights /ple/qwen4_mtp_1207_xebit4.safetensors --vram-reserve-mb 128`.
+
+| config | 29 pre/dec | 512 pre/dec | 1024 pre/dec | 2048 pre/dec | 4096 pre/dec |
+|---|---|---|---|---|---|
+| **Full-res + DFlash K=3** | 224.7 / **118.6** | 719.3 / **121.1** | 700.7 / **116.8** | 687.2 / **100.2** | 680.9 / **105.2** |
+| Full-res + MTP-1207 K=3 | 195.4 / 84.0 | 818.7 / 79.6 | 812.9 / 78.2 | 804.3 / 64.5 | 772.0 / 63.1 |
+| Full-res plain | 224.9 / 69.4 | **889.2** / 62.3 | **879.0** / 62.3 | **868.7** / 52.4 | **835.4** / 51.5 |
+| Partial + DFlash K=3 | 207.8 / 55.8 | 841.6 / 60.3 | 867.3 / 57.6 | 820.1 / 50.4 | 821.7 / 52.9 |
+| Partial + embedded MTP K=3 | 202.0 / 34.4 | 816.6 / 33.3 | 855.0 / 35.7 | 839.9 / 31.5 | 812.3 / 30.7 |
+| Partial plain (baseline) | 208.1 / 23.2 | 838.8 / 23.0 | 863.9 / 22.5 | 844.5 / 21.0 | 833.4 / 20.4 |
+
+Units: prefill / decode tok/s. Acceptance rates for full-res DFlash K=3:
+91.7% (29), 100% (512), 95.8% (1024), 95.7% (2048), 100% (4096); full-res
+MTP-1207 K=3: 59.4/63.3/63.3/54.5/54.5%. Partial baseline slows decode with
+context (23 -> 20.4); full-res DFlash stays ~100-121 tok/s to 4K.
+
+DFlash full-res at 29-token chat: 99.3 tok/s (accept 70%, K5 96.5, K7 90.6,
+K3 `XE_DFLASH_ADAPTIVE_K=0` 99.2); full-res MTP embedded chat: K1 79.8, K3 83.4,
+K5 77.5, K7 68.5; 1207 sidecar K3 89.4 (accept 66.7%), K7 81.1. Full-res plain
+chat 69.4. Partial baseline tuning at 29: default 23.0; `XE_MOE_ROUTE_OVERLAP=1`
+**24.6** (+7%); per-layer 22.8; rrip 23.2; `XE_MOE_CPU_COLD=fast` 22.2;
+`--moe-host-gb 16` 23.1; `--moe-hot-profile` 23.1 (no tier-2 prestaging with the
+full host mirror). PLE: host RLIMIT_MEMLOCK is 0.01 GiB; without Docker
+`--ulimit memlock=-1:-1` the new PR #146 warning fires and the 9.54 GiB table
+falls back to `mmap-fast`; with the ulimit it is `ram-pinned, mlock=yes`.
+`MemAvailable` after startup is ~27-28 GiB with full-resident MoE (no 12.3 GiB
+host mirror) and ~16 GiB with partial cache + full mirror.
+
+### DFlash-2 reserve fix (enables all-resident with drafter)
+
+`estimate_dflash_vram_reserve_bytes` previously returned
+`config_safetensors + 512 MiB` for DFlash-2 because its JSON has no
+`xedraft_config`. The RadixArk Qwen4 DFlash-2 drafter actually loads in
+0.66 GiB while its safetensors file is 0.736 GiB. For configs carrying
+`dflash_config`, the reserve is now the safetensors file size (still a safe
+upper bound), covered by `tests/test_xedraft_contract_cpu.cpp`. This makes all
+256 experts + DFlash fit in stock resident mode:
+
+- `--no-mtp --no-vision --no-kv-unified --vram-reserve-mb 128 --prefill-chunk 256 --dflash /dflash --dflash-k 3`
+  at `--max-seq 8192`: free before cache **12.31 GiB** (pinned 12.30), total
+  VRAM **14.97 / 15.11 GiB**, graph replay on (`M=1..4`), no OOM; at
+  `--max-seq 4096` free 12.35, total 14.93 GiB. Margin at 8192 is tight
+  (~0.14 GiB total); use 4096/chunk256 for extra headroom if needed.
+- MTP sidecar full-res at `--max-seq 8192`: free 12.50 GiB, total 14.86 GiB
+  (embedded MTP also fits; tested at 4096 free 12.64 GiB).
+- Plain full-res at `--max-seq 2048/4096/8192`: free 12.68/12.66/12.61 GiB,
+  decode 69.3-69.6 tok/s at all three.
+
+### Resident row-set A/B
+
+With all experts resident (no BCS expert H2D), `XE_MOE_ROWSET=1` (M>=64) is
+**4-5% slower** on prefill than the default T3 SG8 path: medians at 512/1024/
+2048/4096 tokens = 844/834/828/797 vs 889/879/869/835 tok/s; decode unchanged.
+No conditional default change; row-sets stay opt-in.
+
+### Long-prompt stability (#61)
+
+Fresh baseline server, `--max-seq 8192`, `--kv-quant int8 --moe-cache-slots
+auto --moe-host-gb 14 --no-vision`, 29-token warmup then:
+`char:2556` (568 tokens) x3, `char:4096` (911 tokens) x3, `tok:2048` x3,
+`tok:4096` x3 all passed (`gen=32`, cache_n=0 after warmup, no
+`0x70000001`/`0x70000003`/`DEVICE_LOST`/`OUT_OF_DEVICE_MEMORY` in logs).
+Similarly all six 3-run benchmark arms above passed at 4096 tokens. Greedy
+CLI parity (`--print-tokens --greedy`) at 29 tokens and 1056-token prompt:
+plain full-res, MTP-1207 K=3 full-res, and DFlash K=3 full-res all produced
+identical token IDs (`ndiff=0`).
