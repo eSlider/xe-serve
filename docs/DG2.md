@@ -1383,3 +1383,74 @@ int8 DPAS dense/MoE GEMMs (near observed ~13-15 TOP/s) and BF16 QSA/GDN-WY/HC
 work. Next step if more speed is needed: reduce BF16 QSA sparse-attention and
 GDN WY recurrence instruction/occupancy cost (the 128-GRF HC split delivered
 +23% end-to-end here), and consider direct gather+pack fusion for MoE A.
+
+## T18 (#112): async prefix snapshot and bit-exact SG8 decode QSA indexer
+
+Two changes validated on the A770M (3-run medians, fresh unique prompts,
+real sampling `temperature=1.0, top_p=0.95, top_k=20, seed=42`, greedy
+`ndiff=0` vs baseline):
+
+### Async prefix snapshot (`3934e23`)
+
+- `Qwen4Engine` now hands the end-of-request pinned-host snapshot copy
+  (`finish_async_rank_snapshot` -> `Q4PageBytes`) to a background thread after
+  `sync_bcs()` completes; the request returns without waiting for the host copy.
+  A pre-sized pinned staging buffer for 8K context (~0.17 GiB host RAM, +0 VRAM)
+  removes the first-request `zeMemAllocHost` stall inside TTFT. Background
+  results are published on the main thread; a matching prefix lookup waits only
+  when its tokens are a prefix of the incoming prompt.
+- `Qwen4DFlash2Drafter` stages its K/V ring snapshot on device and streams it
+  through BCS into the engine's pinned tail (`begin_async_kv_snapshot`,
+  `append_async_kv_snapshot_bcs`, `finish_kv_snapshot_host`); the synchronous
+  `save_dflash` after the first token is no longer on the critical path. Both
+  single-slot and scheduler paths flush non-blocking. Restore parity was checked
+  on prefix-extension chains (A 512 -> B 576 -> C 640: snapshot hits at
+  512/576, bit-exact B against cold B on plain and DFlash).
+
+| arm (greedy gen32) | wall base -> new | hidden wall-ttft-pred | first gap | decode tok/s |
+|---|---:|---:|---:|---:|
+| plain 512 | 865.44 -> 841.48 ms | 26.44 -> 0.55 ms | 21.4 -> 21.5 ms | 62.07 -> 62.15 |
+| plain 4096 | 3344.86 -> 3213.36 ms | 34.98 -> 0.51 ms | 27.8 -> 25.2 ms | 51.32 -> 60.52 |
+| DFlash 512 | 816.41 -> 789.20 ms | 55.68 -> 22.90 ms | 87.6 -> 61.0 ms | 119.13 -> 116.44 |
+| DFlash 4096 | 4572.21 -> 4500.54 ms | 73.10 -> 23.24 ms | 109.7 -> 66.3 ms | 104.31 -> 109.71 |
+| partial/131K 4096 | 4313.5 -> 4193.75 ms | 33.11 -> 0.26 ms | 56.7 -> 54.1 ms | 20.70 -> 21.96 |
+
+Real-sampling medians: plain 512 wall 872.67 -> 845.71 ms, decode
+61.33 -> 61.38 tok/s; plain 4096 wall 3348.99 -> 3225.96 ms, decode
+50.82 -> 59.63 tok/s (+17.3%); DFlash 512 wall 827.63 -> 795.22 ms;
+DFlash 4096 wall 4592.7 -> 4521.24 ms, decode 97.73 -> 103.04 tok/s.
+Greedy hashes at 29/512/4096 are unchanged (`3aed41688b8b`, `11de45f374f8`,
+`e30276de3d33`) for plain, partial/131K and DFlash. The residual ~23 ms DFlash
+hidden cost is the last-chunk `df_ctx` ingest (~20 ms; DG2 falls back to
+8-row W8A8 slices), not the snapshot; BCS overlap costs DFlash decode ~1-3%.
+
+### Bit-exact SG8 SIMT decode QSA indexer (`10a4e96`)
+
+On DG2 the decode/verify indexer score at `score_stride >= 1024` used the SG16
+`qwen4_qsa_indexer_score_xmx_bf16` FMA-shim kernel (spill 4000 B, private
+512 B; ~3.3 ms/token at 4K). `qwen4_qsa_indexer_score_exact_bf16`
+(`kernels/dg2_qsa_gdn_sg8.h`, 0 spill) is a SIMT kernel that follows the old
+kernel's exact FP32 FMA order (dims 0..127 ascending, then ReLU and head sum);
+a GPU oracle on random M=1/M=4 data at stride 1024 reports `bitdiff=0` against
+the old kernel. It is used on `acm_g10` for `M <= step_decode_rows_` when
+`score_stride >= 1024`, leaving short-context f32/512 behavior unchanged.
+Decode 4K 4096 gen32 medians: plain 51.32 -> 60.52 tok/s (+17.9%), partial
+20.70 -> 21.96 (+6.1%), DFlash 104.31 -> 109.71 (+5.2%); 512 decode unchanged.
+`qwen4_dg2_sg8` on `acm_g10` is 15/15 kernels with 0 spills.
+
+### Rejected / not implemented
+
+- **Decode prepack second weight copy:** dense XeBit4 `q_pack` is ~690 MiB;
+  full-res free VRAM is ~0.13-0.37 GiB and partial is full, so a second copy
+  does not fit. The dense M=1 kernel is instruction/unpack-bound (noop upper
+  bound 79.09 vs 62.62 tok/s at 512 gen128; 8 `send.ugm` loads vs 64 `bfn` and
+  8 `dpas.8x1` per kb). Bit-exact WGN layout prototypes gave only +0.6%
+  (63.20 vs 62.81 tok/s) and were not merged.
+- **MoE expert read-ahead:** Cascadia hints target mmap page faults; the
+  partial/131K path already keeps a fully pinned 12.30 GiB host mirror (`no
+  tier-3 reads`, 99.2% slot hit) and batches missing experts over BCS.
+- **PP over LAN with PLE stage 0:** PLE is already loaded only on `pp_front()`
+  and host-staged to later stages; `--pp`/`--tp` require local Level Zero
+  devices in one context with P2P or pinned-host bounce, with no network
+  transport. PP also rejects `--dflash`/`--mtp`, so remote LAN sharding is not
+  implemented or recommended.
