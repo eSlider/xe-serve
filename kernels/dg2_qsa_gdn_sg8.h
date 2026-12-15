@@ -1733,3 +1733,49 @@ kernel void qwen4_gdn_wy_prep_c64(
     }
 }
 #endif // XE_TARGET_DG2
+
+// ===== 2b. QSA indexer score: bit-exact M=1..8 decode path =====
+// The SG16 qwen4_qsa_indexer_score_xmx_bf16 kernel uses the DG2 FMA shim and spills on
+// acm_g10. This SIMT kernel reproduces its FP32 FMA chain exactly (dims 0..127 ascending,
+// then ReLU and heads 0..3 summed in order), so scores are bit-identical while running
+// without the SG16 shim. Grid: (score_stride, M, 1), Local: (64,1,1) or (128,1,1).
+kernel void qwen4_qsa_indexer_score_exact_bf16(
+    global const ushort* restrict iq_in,
+    global const ushort* restrict k_pool,
+    global const int*    restrict positions,
+    global float*        restrict scores_out,
+    const int M,
+    const int score_stride
+) {
+    const int g = (int)get_global_id(0);
+    const int m = (int)get_global_id(1);
+    if (m >= M || g >= score_stride) return;
+    const int comp = (positions[m] + 1) >> 2;
+    if (g >= comp) return;
+    global const uint* q0p = (global const uint*)(iq_in + (long)m * 512 + 0 * 128);
+    global const uint* q1p = (global const uint*)(iq_in + (long)m * 512 + 1 * 128);
+    global const uint* q2p = (global const uint*)(iq_in + (long)m * 512 + 2 * 128);
+    global const uint* q3p = (global const uint*)(iq_in + (long)m * 512 + 3 * 128);
+    global const uint* kp  = (global const uint*)(k_pool + (long)g * 128);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    #pragma unroll 8
+    for (int w = 0; w < 64; ++w) {
+        const uint kw = kp[w];
+        const float k0 = as_float((kw & 0xffffu) << 16);
+        const float k1 = as_float(kw & 0xffff0000u);
+        const uint q0 = q0p[w], q1 = q1p[w], q2 = q2p[w], q3 = q3p[w];
+        a0 = fma(k0, as_float((q0 & 0xffffu) << 16), a0);
+        a1 = fma(k0, as_float((q1 & 0xffffu) << 16), a1);
+        a2 = fma(k0, as_float((q2 & 0xffffu) << 16), a2);
+        a3 = fma(k0, as_float((q3 & 0xffffu) << 16), a3);
+        a0 = fma(k1, as_float(q0 & 0xffff0000u), a0);
+        a1 = fma(k1, as_float(q1 & 0xffff0000u), a1);
+        a2 = fma(k1, as_float(q2 & 0xffff0000u), a2);
+        a3 = fma(k1, as_float(q3 & 0xffff0000u), a3);
+    }
+    float sum = fmax(a0, 0.0f);
+    sum += fmax(a1, 0.0f);
+    sum += fmax(a2, 0.0f);
+    sum += fmax(a3, 0.0f);
+    scores_out[(long)m * score_stride + g] = sum * 0.08838834764831845f;
+}
