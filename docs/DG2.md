@@ -1123,3 +1123,104 @@ Similarly all six 3-run benchmark arms above passed at 4096 tokens. Greedy
 CLI parity (`--print-tokens --greedy`) at 29 tokens and 1056-token prompt:
 plain full-res, MTP-1207 K=3 full-res, and DFlash K=3 full-res all produced
 identical token IDs (`ndiff=0`).
+
+## T14 (#103): DG2 prefill M/N reuse and 128-GRF occupancy
+
+T14 targets the A770M plain full-res prefill phases left after T13: dense W4A8
+(29% of one 512-token chunk), HC down/up (22%) and BF16 GEMMs. All new kernels
+are clean-room OpenCL C SG8 code; baseline paths remain reachable via switches.
+
+### Kernels and defaults
+
+- **Dense W4A8 M/N reuse** (`kernels/dg2_sg8_ops.h`):
+  - `qwen4_dense_x4_i8_sg8_m32n128` (default, 128-GRF build, 0 spill): 32x128
+    work-group tile, 8 SG8; each SG owns G=4 M=8 blocks x HN=2 N=8 blocks and
+    shares a packed A tile in 8 KiB SLM. Low-register loop order keeps 128 GRFs
+    for occupancy; int32 accumulation and epilogue are bit-exact with t32.
+  - `qwen4_dense_x4_i8_sg8_m32n256` (opt-in `XE_DENSE_MREUSE_N256=1`, 256-GRF,
+    0 spill): G=4, HN=4 (32x256 WG); slower than m32n128 because 256-GRF
+    occupancy lost.
+  - `qwen4_dense_x4_i8_sg8_m64n128` (opt-in `XE_DENSE_MREUSE_M64=1`, 256-GRF,
+    0 spill): G=8 (64 rows) halves packed-W passes at M=512 but A/B showed it
+    slower (1155.7 vs 1208.6 t/s at M=4096) from 256-GRF occupancy/smaller grid.
+  - `XE_DENSE_MREUSE=0` restores the T13 t8/t16/t32 dense path.
+- **HC down** (`qwen4_hc_down_w8g32_pre_m32n32`, default via
+  `XE_HC_MREUSE=1`): 32x32 WG (G=4, HN=2), 8 K-splits preserved, packed DPAS A
+  SLM staging with `block_read8`, same ascending sk=0..7 reduction => bit-exact
+  with `qwen4_hc_down_w8g32_pre_s16`; 256-GRF, 0 spill.
+- **HC up** (`qwen4_hc_up_w8g32_pre_v3`): A SLM staging packed directly into
+  DPAS blocks (`block_read8` per operand instead of 8 scalar loads), bit-exact
+  with T13 v3, 128-GRF 0 spill. Opt-in 64-row `qwen4_hc_up_w8g32_pre_v3_m64`
+  (`XE_HC_UP_MREUSE=1`) is bit-exact but slower (fewer work-groups/barriers).
+- **BF16 GEMM** (`kernels/dg2_sg8_ops.h`): `qwen4_bf16_gemm_sg8_t8` (N<=128,
+  8 rows/tile, GDN in_proj_ab) and `qwen4_bf16_gemm_sg8_m64n64` (M/N reuse,
+  shared 16 KiB SLM A tile, 128-GRF, bit-exact with t64). BF16 pack and
+  t32/t64/m64n64 plus dense/pack kernels load from the 128-GRF
+  `qwen4_ops_decode128` module for occupancy; `XE_BF16_MREUSE=0`,
+  `XE_BF16_NARROW_T8=0` restore the old path.
+- **MoE W3A8 down r32** (`kernels/qwen4_moe_kernels.cl`): colA/colB loops
+  sequenced to fit 128 GRFs (0 spill) and load from
+  `qwen4_moe_kernels_decode128`; still bit-exact in the MoE oracle. Fused
+  gate_up i512 stays 256-GRF (sequential gate/up reloaded A and regressed).
+
+Module counts (`kernels/build_all.sh`): `qwen4_ops` / `qwen4_ops_decode128`
+159 -> 164 on acm_g10; `qwen4_i8_tiers` / `qwen4_i8_tiers_decode128` 45 -> 47;
+`qwen4_moe_kernels*` unchanged 91. Xe2 bmg_g21/bmg_g31 strict gates unchanged;
+full build 31 modules, 0 SKIP.
+
+### GPU A/B (A770M pci 0x5690, 3-run medians, greedy gen=32)
+
+Full-res plain = `--no-mtp --no-vision --no-kv-unified --vram-reserve-mb 512
+--prefill-chunk 512 --max-seq 8192 --kv-quant int8 --moe-cache-slots auto
+--moe-host-gb 14`. `base` = same binary with `XE_DENSE_MREUSE=0
+XE_HC_MREUSE=0 XE_BF16_MREUSE=0 XE_BF16_NARROW_T8=0`; `default` = defaults on.
+T13 default (old binary) was 884.8 t/s at M=4096.
+
+| config | M=512 | M=1024 | M=4096 |
+|---|---:|---:|---:|
+| full-res base (new switches off) | 945.37 | 941.13 | 910.61 |
+| full-res default (T14 kernels on) | **1293.01** (+36.8%) | **1284.20** (+36.5%) | **1229.98** (+35.1%) |
+| partial/131K M=4096 base | - | - | 892.70 |
+| partial/131K M=4096 default | - | - | **1203.64** (+34.8%) |
+
+Greedy parity: full-res M=29/512/4096 text hashes identical base vs default
+(`3aed41688b8b` / `11de45f374f8` / `e30276de3d33`), and partial/131K M=4096
+identical (`e30276de3d33`): `ndiff=0`. No DEVICE_LOST/OOM or Xe errors.
+
+### Verification
+
+- CPU: `test_dg2_t14_layout_cpu.py` (dense SLM/N coverage/int32 dot, HC down
+  K-split/reduction coverage, HC up packed-A/sigmoid mapping), plus T13 layout,
+  `test_moe_w3a8_fused_gu_cpu`, dense MLP/verify suites PASS; audit_static
+  macro shadow 0, ABI 1021 launches/0 mismatches, VER-019 decode128 spill gate,
+  C++ warnings 0 (privacy git step unavailable in container, as in T13).
+- GPU oracles (final source): `dg2_moe_dpas_oracle` 0/35 failed,
+  `dg2_t6_sg8_oracle` 0 failures (T14 dense m32n128/m32n256/m64n128 and BF16
+  m64n64 bit-exact vs baseline kernels; Y_ref bad=0), `dg2_hc_dpas_oracle`
+  0 failures (HC down m32n32 and up v3 packed-A bit-exact diffs=0; up m64
+  diffs=0), `dg2_qsa_gdn_oracle` 0 failures.
+
+### Residual M=4096 profile (final, 8x512 chunks, phase totals)
+
+MoE **~1221 ms (28%)**, GDN **1035 ms (24%)**, HC **738 ms (17%)**, QSA
+**438 ms (10%, grows 27->79 ms/chunk)**, PLE ~18 ms. One 512-token chunk
+TS-PROFILE GPU active 379.4 ms vs T13 baseline 549.7 ms (-31%):
+`qwen4_moe_w3a8_gu_silu_had128_actq8_i512` 68.6 ms (18.1%, unchanged),
+`qwen4_dense_x4_i8_sg8_m32n128` 64.8 ms (17.1%, was 159.6),
+`qwen4_hc_down_w8g32_pre_m32n32` 43.2 ms (11.4%, was 86.7),
+`qwen4_gdn_wy_prep_c64` 38.3 ms (10.1%),
+`qwen4_moe_w3a8_dpas_tile128_bf16_r32` 33.8 ms (8.9%, was 54.1),
+`qwen4_hc_up_w8g32_pre_v3` 28.6 ms (7.5%, was 33.7),
+`qwen4_gdn_wy_recur_c64` 25.3 ms (6.7%),
+BF16 GEMM m64n64+t8 20.1 ms (was 22.9+pack), HC combine 12.4 ms.
+
+Goal >=1500 t/s at M=4096 was not reached (1229.98, -18%). The two MoE kernels
+alone are ~102 ms/chunk streaming ~12 GB/chunk of unique XeBit3 expert weights
+(~116 GB/s effective), so the next levers are: (1) layer-major batching of
+multiple 512-token chunks so expert weights are read once for >=1024 tokens
+(only way to cut MoE weight bytes), or a 128-GRF fused-GU kernel (current
+sequential low-reg variant regressed, 0-spill 128GRF still 2400 B spill);
+(2) GDN WY prep/recur (63.6 ms/chunk): share the per-head W/Qd/QK/Kd factors
+across vblocks/vgroups and fuse prep+recur tail; (3) HC down/up (71.8 ms):
+larger N/M tiles with SLM-bounded occupancy; (4) QSA sparse attention growth
+with context (avg ~55 ms/chunk at 4K).
