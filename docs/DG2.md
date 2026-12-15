@@ -1560,3 +1560,24 @@ partial and DFlash; plain 8000 chunk1024 greedy salts match baseline (`3213400ef
 - Plain auto chunk 2048: parity flip on one 8000-token greedy salt (`e68a6b5da322` vs `41a8a5a56149`),
   kept opt-in only.
 - Scheduler C=2 single request penalty now ~1.3% vs C=1 (hashes match); no extra fast path needed.
+
+
+### T19 batch 4 (#116): decode GRF variants, memory scratch, DFlash chunk 2048 probe
+
+- **Decode/m16 GRF test (rejected):** loading dense XeBit4 M=1/M=4 decode kernels from the
+  256-GRF `qwen4_ops` module (`XE_X4_DEC_256GRF=1`) lowers plain 512 decode 62.38->59.79 tok/s
+  (-4.2%, 128-GRF occupancy wins). Loading the DFlash m16 ingest kernels from the 256-GRF module
+  (`XE_DFLASH_M16_256GRF=1`) raises hidden 32.3->37.0 ms. Both stay on 128-GRF.
+- **`c011812` scratch savings:** `d_xi8_` now allocates `max(M,16)*max_lin_k` rows (only the <=8-row
+  W4A16 digit-split decode needs 2*M <=16); `d_ple_gvn_` is split into a persistent
+  `max_decode_batch_` verify buffer and a `d_ple_gvn_big_` PLE phase-arena prefill buffer. Saves
+  ~24 MiB at M=1024 / ~49 MiB at M=2048. DFlash chunk1536 now fits all 256 experts resident
+  (12.30 of 12.33 GiB free) but is perf-neutral at 4096 (prompt 2531.6 ms vs 2531.3 at chunk1024).
+- **DFlash chunk 2048:** solver reserve is ~33 MiB above the actual in-place-head drafter at
+  chunk 2048; opt-in `XE_DFLASH_RESERVE_CUT_MB=32 --prefill-chunk 2048` fits all experts resident
+  (total 15.04/15.11 GiB). Real sampling 4096: prefill 1617.7->1749.8 tok/s (+8.2%), TTFT
+  2535.7->2344.2 ms (-7.6%), wall 2856.5->2735.9 ms (-4.2%), hidden 31->109 ms; 3/3 hashes match.
+  It is **not default**: on an 8000-token greedy salt the same near-tie flip as plain chunk2048
+  appears (`e68a6b5da322` vs baseline `41a8a5a56149`), so chunk1024 stays the bit-exact default.
+- Parity 29/512/4096 plain/partial/DFlash unchanged; audit_static + 8 CPU suites pass; no kernel
+  changes (T18 kernel pack).
