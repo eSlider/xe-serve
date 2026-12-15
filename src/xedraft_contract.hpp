@@ -309,6 +309,10 @@ inline uint64_t estimate_dflash_vram_reserve_bytes(const std::string& dflash_dir
         return fallback;
     }
     if (root.type != JsonVal::Object) return fallback;
+    // DFlash-2 configs are not XeDraft configs (`dflash_config` instead of `xedraft_config`).
+    // Its loader converts to INT8/compact-head and the loaded VRAM is bounded by the safetensors
+    // bytes (A770M measured: 0.66 GiB loaded vs 0.736 GiB file); no generic +512 MiB fallback.
+    if (root.has("dflash_config")) return safetensors_bytes;
 
     auto env_opt = [](const char* s) -> int {
         if (s == nullptr || s[0] == '\0') return -1;

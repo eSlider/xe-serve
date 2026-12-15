@@ -609,6 +609,22 @@ static void test_default_proj_and_vram_reserve() {
         check(r_stk == (600ULL << 20) + (512ULL << 20),
               "Stock DFlash-2 (GPU selector) preserves exact historical safetensors+512MiB reserve");
     }
+    {
+        const fs::path df2_dir = tmp_root / "df2";
+        fs::create_directories(df2_dir, ec);
+        {
+            std::ofstream f(df2_dir / "model.safetensors", std::ios::binary);
+            f.seekp((600ULL << 20) - 1);
+            f.put(0);
+        }
+        {
+            std::ofstream f(df2_dir / "config.json");
+            f << R"({"hidden_size":2048,"num_hidden_layers":5,"dflash_config":{"block_size":8}})";
+        }
+        const uint64_t r_df2 = estimate_dflash_vram_reserve_bytes(df2_dir.string(), 1, nullptr, nullptr);
+        check(r_df2 == (600ULL << 20),
+              "DFlash-2 dflash_config reserve is bounded by the safetensors file (no +512MiB fallback)");
+    }
     fs::remove_all(tmp_root, ec);
 }
 
