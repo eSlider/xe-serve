@@ -3796,7 +3796,6 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     // Static reusable activation arena
     d_positions_   = l0_.alloc_device((size_t)M * sizeof(int), 64);
     d_mrope_pos_   = l0_.alloc_device((size_t)M * 3u * sizeof(int), 64);
-    d_emb_in_      = l0_.alloc_device((size_t)M * H * 2, 64);
     d_ple_in_      = l0_.alloc_device((size_t)M * ple_dim * 2, 64);
     // d_hc_state_ / d_mixed_ are all-gather targets written by peer ranks under TP (setup_tp_peers).
     d_hc_state_    = (tp_size_ > 1 || pp_stage()) ? l0_.alloc_device_peer((size_t)M * hc_dim * 2, 64)
@@ -3866,6 +3865,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     ph_hc.add(&d_hc_lr_sx_,    (size_t)M * sizeof(float));
     ph_hc.add(&d_hc_partial_inj_, (size_t)M * cfg_.hc_count * 4 * sizeof(float));
 
+    ph_ple.add(&d_emb_in_,  (size_t)M * H * 2);
     ph_ple.add(&d_ple_key_, (size_t)M * hc_dim * 2);
     ph_ple.add(&d_ple_val_, (size_t)M * H * 2);
     ph_ple.add(&d_ple_gv_,  (size_t)M * hc_dim * 2);
@@ -3910,8 +3910,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
 
     // Mid_o sized to cover max(8*16*128, M*16*1) * 256 * 4 = 16 MiB!
     mid_slots_ = std::max((size_t)max_decode_batch_ * cfg_.num_heads * max_splits_, (size_t)M * cfg_.num_heads);
-    d_mid_o_       = l0_.alloc_device(mid_slots_ * cfg_.head_dim * sizeof(float), 64);
-    d_mid_ml_      = l0_.alloc_device(mid_slots_ * 2 * sizeof(float), 64);
+    ph_qsa.add(&d_mid_o_,  mid_slots_ * cfg_.head_dim * sizeof(float));
+    ph_qsa.add(&d_mid_ml_, mid_slots_ * 2 * sizeof(float));
 
     ph_qsa.add(&d_idx_qk_,   (size_t)M * idx_qk_dim * 2);
     ph_qsa.add(&d_idx_q_,    (size_t)M * idx_q_dim * 2);
