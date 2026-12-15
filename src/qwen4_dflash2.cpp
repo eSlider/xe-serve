@@ -626,8 +626,11 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     exl3_compact_head_ = target_.lm_head_exl3_.is_exl3 &&
                          (sharded_exl3_head ||
                           env_switch_default("XE_DFLASH_EXL3_COMPACT_HEAD", auto_compact_exl3));
-    const bool xe_auto_inplace = is_xedraft_ && xedraft_cfg_.in_place_lm_head &&
-                                 ((target_.use_int8_lmh_ && target_.vocab_start_ == 0) || exl3_compact_head_);
+    const bool xe_auto_inplace = is_xedraft_
+        ? (xedraft_cfg_.in_place_lm_head &&
+           ((target_.use_int8_lmh_ && target_.vocab_start_ == 0) || exl3_compact_head_))
+        : (target_.use_int8_lmh_ && target_.vocab_start_ == 0 && cfg_.vocab_size > 65536 &&
+           !head_w4_ && !fused_head_);
     head_inplace_ = env_switch_default("XE_DFLASH_HEAD_INPLACE", xe_auto_inplace);
     if (is_xedraft_) {
         xe_hash_hist_.init(static_cast<uint32_t>(xedraft_cfg_.suffix_ring_cap));
