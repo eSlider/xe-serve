@@ -426,6 +426,23 @@ public:
     void capture_kv_snapshot(std::vector<std::vector<uint8_t>>& k_out,
                              std::vector<std::vector<uint8_t>>& v_out,
                              int valid_tokens = -1);
+    // Async prefix-snapshot staging (single-GPU drafter): queue the KV rings into a persistent device staging
+    // buffer, stream them via BCS into the tail of the engine's pinned snapshot buffer, then copy to host.
+    struct KvSnapshotLayout {
+        int num_layers = 0;
+        size_t rank_bytes = 0;
+        size_t layer_bytes = 0;
+    };
+    KvSnapshotLayout kv_snapshot_layout(int valid_tokens) const;
+    size_t begin_async_kv_snapshot(int valid_tokens);
+    void append_async_kv_snapshot_bcs(uint8_t* dst);
+    void finish_async_kv_snapshot(const uint8_t* src,
+                                  std::vector<std::vector<uint8_t>>& k_out,
+                                  std::vector<std::vector<uint8_t>>& v_out,
+                                  int valid_tokens);
+    static void finish_kv_snapshot_host(const uint8_t* src, const KvSnapshotLayout& layout,
+                                        std::vector<std::vector<uint8_t>>& k_out,
+                                        std::vector<std::vector<uint8_t>>& v_out);
     void restore_kv_snapshot(const std::vector<std::vector<uint8_t>>& k_in,
                              const std::vector<std::vector<uint8_t>>& v_in);
     // Compact head LRU: put observed token ids into the 4096-row context ring (no-op when ring_n == 0).
@@ -584,6 +601,9 @@ private:
     int draft_rows_ = 8;   // single-slot block rows: 8, or kQ4DraftMaxRows with b16_
     int scratch_rows_ = 8; // allocated propose scratch rows: 16 on batch leader when batch_propose_ && tp_size()==1
     std::shared_ptr<Qwen4VerifyCost> verify_cost_;
+    void* d_snap_kv_ = nullptr;
+    size_t d_snap_kv_bytes_ = 0;
+    int d_snap_kv_valid_ = -1;
     int target_slot_ = 0;       // engine slot this drafter serves: the one selected at its latest ingest_context
 
     // Pinned per-step inputs. Every drafter GPU copies them (the --tp ranks share one L0 context).

@@ -40,11 +40,14 @@
 #include "qwen4_verify_rows.hpp"
 #include "qwen4_qsa_topk.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1435,10 +1438,29 @@ public:
         bool has_mtp = false;
         int32_t mtp_next_token = -1;
         size_t total_bytes = 0;
+        size_t extra_bytes = 0;
         Q4PrefixCache* cache = nullptr;
         std::vector<int32_t> tokens;
         int split_len = 0;
         std::vector<Qwen4ImageKey> images;
+        bool extra_has_dflash = false;
+        std::function<void(const uint8_t*, Q4PrefixEntry&)> finish_extra;
+    };
+    struct BackgroundSnap {
+        std::thread thread;
+        std::mutex mu;
+        bool done = false;
+        bool failed = false;
+        std::shared_ptr<Q4PrefixEntry> entry;
+        Q4PrefixCache* cache = nullptr;
+        int len = 0;
+        bool has_mtp = false;
+        bool has_dflash = false;
+        int split_len = 0;
+        int32_t mtp_next_token = -1;
+        std::vector<int32_t> tokens;
+        std::vector<Qwen4ImageKey> images;
+        GdnStateDtype gdn_dtype = GdnStateDtype::F32;
     };
     void* d_snap_mutable_ = nullptr;
     size_t d_snap_mutable_cap_ = 0;
@@ -1446,6 +1468,10 @@ public:
     size_t h_snap_pinned_cap_ = 0;
     bool snap_async_disabled_ = false;
     PendingAsyncSnap pending_snap_;
+    BackgroundSnap bg_snap_;
+    Q4RankSnapshot build_rank_snapshot_from_pinned(int len, bool has_mtp) const;
+    void join_background_snapshot(bool publish);
+    void publish_completed_snapshot();
 
     Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                 const std::string& ngram_path = "", int max_seq = 32768, int max_batch = 1024,
@@ -1510,12 +1536,22 @@ public:
     // from `len` continues the same chunk sequence a cold prefill that splits at `len` runs, so the result
     // is bit-identical to that cold run.
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
-    bool begin_async_rank_snapshot(int len, bool include_mtp);
+    bool begin_async_rank_snapshot(int len, bool include_mtp, size_t extra_bytes = 0);
     Q4RankSnapshot finish_async_rank_snapshot();
     void cancel_async_rank_snapshot() noexcept;
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
-    void flush_async_prefix_entry();
+    uint8_t* enqueue_async_prefix_entry_with_tail(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
+                                                  int split_len, std::vector<Qwen4ImageKey> images, int mtp_next_token,
+                                                  size_t extra_bytes,
+                                                  std::function<void(const uint8_t*, Q4PrefixEntry&)> finish_extra = {});
+    void set_async_prefix_finish_extra(std::function<void(const uint8_t*, Q4PrefixEntry&)> finish_extra,
+                                       bool has_dflash = false);
+    void cancel_async_prefix_entry() noexcept;
+    void flush_async_prefix_entry(bool wait = true);
+    void sync_prefix_cache_for_lookup(Q4PrefixCache& cache, const std::vector<int>& prompt, bool need_mtp,
+                                      bool need_dflash, int req_split,
+                                      std::span<const Qwen4ImageKey> images, GdnStateDtype dtype);
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
@@ -2123,7 +2159,9 @@ public:
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
-    void flush_async_prefix_entry();
+    void flush_async_prefix_entry(bool wait = true);
+    void sync_prefix_cache_for_lookup(Q4PrefixCache&, const std::vector<int>&, bool, bool, int,
+                                      std::span<const Qwen4ImageKey>, GdnStateDtype) {}
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);
@@ -2273,7 +2311,9 @@ public:
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
                                     int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
-    void flush_async_prefix_entry();
+    void flush_async_prefix_entry(bool wait = true);
+    void sync_prefix_cache_for_lookup(Q4PrefixCache&, const std::vector<int>&, bool, bool, int,
+                                      std::span<const Qwen4ImageKey>, GdnStateDtype) {}
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
     void reset_slot(int slot_id);

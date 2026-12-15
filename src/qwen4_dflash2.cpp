@@ -493,7 +493,13 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4TPGroup& tp_target, const std::str
     : Qwen4DFlash2Drafter(*tp_target.ranks_[0], &tp_target, kernel_dir, draft_dir, target_dir, vocab_map,
                           shared_weights, enable_chain) {}
 
-Qwen4DFlash2Drafter::~Qwen4DFlash2Drafter() = default;
+Qwen4DFlash2Drafter::~Qwen4DFlash2Drafter() {
+    if (d_snap_kv_) {
+        try { l0_.free_device(d_snap_kv_, d_snap_kv_bytes_); } catch (...) {}
+        d_snap_kv_ = nullptr;
+        d_snap_kv_bytes_ = 0;
+    }
+}
 
 Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_group, const std::string& kernel_dir,
                                          const std::string& draft_dir, const std::string& target_dir,
@@ -2202,6 +2208,84 @@ void Qwen4DFlash2Drafter::capture_kv_snapshot(std::vector<std::vector<uint8_t>>&
     }
     for (auto& rk : ranks_) rk->l0_.sync();
     guard.active = false;
+}
+
+size_t Qwen4DFlash2Drafter::begin_async_kv_snapshot(int valid_tokens) {
+    if (tp_size() != 1 || ranks_.empty() || valid_tokens < 0 || cfg_.num_layers <= 0) return 0;
+    const size_t kv_bytes = kv_ring_bytes(valid_tokens);
+    const size_t sc_bytes = kv_scale_bytes(valid_tokens);
+    const size_t rank_bytes = kv_bytes + sc_bytes;
+    const size_t layer_bytes = 2 * rank_bytes;
+    const size_t total = layer_bytes * (size_t)cfg_.num_layers;
+    if (total == 0) return 0;
+    auto& rk = *ranks_[0];
+    try {
+        if (d_snap_kv_bytes_ < total) {
+            if (d_snap_kv_) { rk.l0_.free_device(d_snap_kv_, d_snap_kv_bytes_); d_snap_kv_ = nullptr; d_snap_kv_bytes_ = 0; }
+            d_snap_kv_ = rk.l0_.alloc_device(total, 64);
+            d_snap_kv_bytes_ = total;
+        }
+        uint8_t* stage = static_cast<uint8_t*>(d_snap_kv_);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const auto& lw = rk.layers_[(size_t)l];
+            uint8_t* sk = stage + (size_t)l * layer_bytes;
+            uint8_t* sv = sk + rank_bytes;
+            if (kv_bytes > 0) {
+                rk.l0_.d2d(sk, lw.k_cache, kv_bytes);
+                rk.l0_.d2d(sv, lw.v_cache, kv_bytes);
+            }
+            if (sc_bytes > 0) {
+                rk.l0_.d2d(sk + kv_bytes, lw.k_scale, sc_bytes);
+                rk.l0_.d2d(sv + kv_bytes, lw.v_scale, sc_bytes);
+            }
+        }
+        d_snap_kv_valid_ = valid_tokens;
+        return total;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void Qwen4DFlash2Drafter::append_async_kv_snapshot_bcs(uint8_t* dst) {
+    if (!d_snap_kv_ || tp_size() != 1 || ranks_.empty() || d_snap_kv_valid_ < 0) return;
+    const int valid_tokens = d_snap_kv_valid_;
+    const size_t kv_bytes = kv_ring_bytes(valid_tokens);
+    const size_t sc_bytes = kv_scale_bytes(valid_tokens);
+    const size_t layer_bytes = 2 * (kv_bytes + sc_bytes);
+    const uint8_t* stage = static_cast<const uint8_t*>(d_snap_kv_);
+    auto& rk = *ranks_[0];
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        rk.l0_.d2h_bcs(dst + (size_t)l * layer_bytes, stage + (size_t)l * layer_bytes, layer_bytes, nullptr);
+    }
+}
+
+Qwen4DFlash2Drafter::KvSnapshotLayout Qwen4DFlash2Drafter::kv_snapshot_layout(int valid_tokens) const {
+    KvSnapshotLayout l;
+    l.num_layers = cfg_.num_layers;
+    l.rank_bytes = kv_ring_bytes(valid_tokens) + kv_scale_bytes(valid_tokens);
+    l.layer_bytes = 2 * l.rank_bytes;
+    return l;
+}
+
+void Qwen4DFlash2Drafter::finish_kv_snapshot_host(const uint8_t* src, const KvSnapshotLayout& layout,
+                                                  std::vector<std::vector<uint8_t>>& k_out,
+                                                  std::vector<std::vector<uint8_t>>& v_out) {
+    k_out.resize((size_t)layout.num_layers);
+    v_out.resize((size_t)layout.num_layers);
+    for (int l = 0; l < layout.num_layers; ++l) {
+        const uint8_t* sk = src + (size_t)l * layout.layer_bytes;
+        const uint8_t* sv = sk + layout.rank_bytes;
+        k_out[(size_t)l].assign(sk, sk + layout.rank_bytes);
+        v_out[(size_t)l].assign(sv, sv + layout.rank_bytes);
+    }
+}
+
+void Qwen4DFlash2Drafter::finish_async_kv_snapshot(const uint8_t* src,
+                                                   std::vector<std::vector<uint8_t>>& k_out,
+                                                   std::vector<std::vector<uint8_t>>& v_out,
+                                                   int valid_tokens) {
+    if (tp_size() != 1) throw std::runtime_error("finish_async_kv_snapshot: single-GPU drafter only");
+    finish_kv_snapshot_host(src, kv_snapshot_layout(valid_tokens), k_out, v_out);
 }
 
 void Qwen4DFlash2Drafter::restore_kv_snapshot(const std::vector<std::vector<uint8_t>>& k_in,
