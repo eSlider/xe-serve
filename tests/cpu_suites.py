@@ -192,6 +192,7 @@ SUITES = [
     py("test_xe_census"),
     py("test_xe_release_bench"),
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
+    py("test_dg2_t13_layout_cpu"),  # T13 DG2 prefill layouts (indexer pack, HC Xn recompute, W3A8 r32, Q hoist)
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_mxfp4_census", "py-torch"),  # numpy only; runs in the job that installs numpy
