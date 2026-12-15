@@ -2390,7 +2390,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_ingest_slice(int n, void* d_args, con
 
     if (d_.use_ingest_i8_) {
         l0_.launch(k_taps_actq8_dev_, (uint32_t)n, 1, 1, 256, 1, 1,
-                   target_.dflash_taps_, d_xi8_, d_xsx_, d_args, H, d_.n_taps_, target_.max_batch_);
+                   target_.dflash_taps_, d_xi8_, d_xsx_, d_args, H, d_.n_taps_, target_.dflash_tap_stride());
         launch_i8_dpas(fc_i8_, d_fc_out_, n, H, fc_k);
         // Quantize hidden_norm output once for all 5 layers' kv_i8 projections.
         l0_.launch(k_rmsnorm_actq8_, (uint32_t)n, 1, 1, 256, 1, 1,
@@ -2401,7 +2401,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_ingest_slice(int n, void* d_args, con
         }
     } else {
         l0_.launch(k_taps_gather_dev_, (uint32_t)((fc_k / 8 + 63) / 64), (uint32_t)n, 1, 64, 1, 1,
-                   target_.dflash_taps_, d_ctx_in_, d_args, H, d_.n_taps_, target_.max_batch_);
+                   target_.dflash_taps_, d_ctx_in_, d_args, H, d_.n_taps_, target_.dflash_tap_stride());
         if (d_.use_w4_) launch_w4(d_ctx_in_, fc_w4_, d_fc_out_, n, H, fc_k);
         else target_.launch_bf16_linear(d_ctx_in_, fc_w_, d_fc_out_, n, H, fc_k);
         l0_.launch(k_rmsnorm_, (uint32_t)n, 1, 1, 256, 1, 1,
@@ -2451,12 +2451,12 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_ingest_batch(const Q4DFlash2IngestSlo
                        target_.dflash_taps_,
                        static_cast<int8_t*>(d_xi8_) + (size_t)off * (size_t)fc_k,
                        static_cast<float*>(d_xsx_) + (size_t)off,
-                       rk_s->d_ingest_args_, H, d_.n_taps_, target_.max_batch_);
+                       rk_s->d_ingest_args_, H, d_.n_taps_, target_.dflash_tap_stride());
         } else {
             l0_.launch(k_taps_gather_dev_, (uint32_t)((fc_k / 8 + 63) / 64), (uint32_t)sl.n, 1, 64, 1, 1,
                        target_.dflash_taps_,
                        static_cast<uint16_t*>(d_ctx_in_) + (size_t)off * (size_t)fc_k,
-                       rk_s->d_ingest_args_, H, d_.n_taps_, target_.max_batch_);
+                       rk_s->d_ingest_args_, H, d_.n_taps_, target_.dflash_tap_stride());
         }
         off += sl.n;
     }
@@ -2509,7 +2509,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_ingest_batch_meta(int n_tot) {
     l0_.h2d(d_ingest_row_meta_, h_ingest_row_meta_, (size_t)n_tot * 4u * sizeof(int));
     l0_.h2d(d_ingest_kv_ptrs_, h_ingest_kv_ptrs_, ingest_kv_ptrs_bytes_);
     l0_.launch(k_taps_gather_rows_, (uint32_t)((fc_k / 8 + 63) / 64), (uint32_t)n_tot, 1, 64, 1, 1,
-               target_.dflash_taps_, d_ctx_in_, d_ingest_row_meta_, H, d_.n_taps_, target_.max_batch_);
+               target_.dflash_taps_, d_ctx_in_, d_ingest_row_meta_, H, d_.n_taps_, target_.dflash_tap_stride());
     if (d_.use_w4_) launch_w4(d_ctx_in_, fc_w4_, d_fc_out_, n_tot, H, fc_k);
     else target_.launch_bf16_linear(d_ctx_in_, fc_w_, d_fc_out_, n_tot, H, fc_k);
     l0_.launch(k_rmsnorm_, (uint32_t)n_tot, 1, 1, 256, 1, 1,
@@ -2558,7 +2558,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_prefill_ingest(int pos0, int n, int r
     if (d_.use_ingest_i8_) {
         l0_.h2d(d_ingest_args_, d_.h_ingest_args_, 2 * sizeof(int));
         l0_.launch(k_taps_actq8_dev_, (uint32_t)n, 1, 1, 256, 1, 1,
-                   target_.dflash_taps_, d_xi8_, d_xsx_, d_ingest_args_, H, d_.n_taps_, target_.max_batch_);
+                   target_.dflash_taps_, d_xi8_, d_xsx_, d_ingest_args_, H, d_.n_taps_, target_.dflash_tap_stride());
         auto launch_pre_i8 = [&](const Q4Linear& w, void* out_buf, int N_out, int K_in) {
             if (n <= 8) {
                 launch_i8_dpas(w, out_buf, n, N_out, K_in);
@@ -2583,7 +2583,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_prefill_ingest(int pos0, int n, int r
     }
     if (d_.kv_i8_) l0_.h2d(d_ingest_args_, d_.h_ingest_args_, 2 * sizeof(int));
     l0_.launch(k_taps_gather_, (uint32_t)((fc_k / 8 + 63) / 64), (uint32_t)n, 1, 64, 1, 1,
-               target_.dflash_taps_, d_ctx_in_, H, d_.n_taps_, target_.max_batch_, r0);
+               target_.dflash_taps_, d_ctx_in_, H, d_.n_taps_, target_.dflash_tap_stride(), r0);
     if (d_.use_w4_) launch_w4(d_ctx_in_, fc_w4_, d_fc_out_, n, H, fc_k);
     else target_.launch_bf16_linear(d_ctx_in_, fc_w_, d_fc_out_, n, H, fc_k);
     l0_.launch(k_rmsnorm_, (uint32_t)n, 1, 1, 256, 1, 1,
@@ -2607,7 +2607,7 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_prefill_ingest(int pos0, int n, int r
 
 void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
     if (n <= 0) return;
-    if (r0 < 0 || pos0 < 0 || r0 + n > target_.max_batch_) df_fail("ingest_context rows out of range");
+    if (r0 < 0 || pos0 < 0 || r0 + n > target_.dflash_tap_stride()) df_fail("ingest_context rows out of range");
     target_slot_ = target_.active_slot_; // callers ingest with their own slot selected
     if (n > ring_cap_) { // only the last ring_cap positions can ever be attended to
         r0 += n - ring_cap_;
@@ -2696,7 +2696,7 @@ bool Qwen4DFlash2Drafter::can_batch_ingest(const Q4DFlash2IngestSlot* slots, int
     for (int i = 0; i < n_slots; ++i) {
         const auto& sl = slots[i];
         if (sl.drafter == nullptr || &sl.drafter->target_ != &target_ || sl.drafter->tp_size() != 1) return false;
-        if (sl.n <= 0 || sl.n > 16 || sl.pos0 < 0 || sl.r0 < 0 || sl.r0 + sl.n > target_.max_batch_) return false;
+        if (sl.n <= 0 || sl.n > 16 || sl.pos0 < 0 || sl.r0 < 0 || sl.r0 + sl.n > target_.dflash_tap_stride()) return false;
         if (sl.drafter->use_ingest_i8_ != use_ingest_i8_ || sl.drafter->use_w4_ != use_w4_ ||
             sl.drafter->kv_i8_ != kv_i8_ || sl.drafter->ring_cap_ != ring_cap_) return false;
         for (int j = 0; j < i; ++j) {

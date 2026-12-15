@@ -4292,7 +4292,8 @@ private:
                         // Single-job full-res plain prefill: group multiple --prefill-chunk chunks in the
                         // layer-major path so resident MoE expert weights are read once per group instead
                         // of once per 512-row chunk. Falls back to the normal chunk path when ineligible.
-                        if (active.size() == 1 && j->cached_tokens == 0 && !j->mtp_ready && !j->dflash &&
+                        if (active.size() == 1 && j->cached_tokens == 0 && !j->mtp_ready &&
+                            (!j->dflash || engine_.dflash_layer_major_prefill()) &&
                             j->tier2.system_len == 0 && j->vision.keys.empty() && !j->vision.context.active() &&
                             engine_.can_layer_major_prefill() && !engine_.has_loop_adapter()) {
                             const int lm_rem = n_prompt - j->prefill_pos;
@@ -5667,15 +5668,37 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         pending_df_ctx.armed = false;
         df.ingest_context(p.pos0, p.n, p.r0, async_ok && defer);
     };
+    // Layer-major DFlash prefill only when no mid-prompt snapshot is due (same contract as plain).
+    const bool lm_no_mid_snap = !pc_on ||
+        (plan.system_len == 0 && plan.split_at == 0 && !plan.tail_on && plan.next_ladder >= n_prompt);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
         int chunk = (plan.system_len > 0)
             ? plan.clamp_chunk_end(pos, std::min(prefill_chunk, n_prompt - pos))
             : checkpoint.chunk_size(pos, prefill_chunk);
         if (pc_on) chunk = xe2::q4_vision_chunk_tokens(pos, chunk, prefill_chunk, image_keys, false, plan, snapshot_fits);
-        const bool is_last = (pos + chunk == n_prompt);
-        for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
-        if (!is_last && prefill_layer_slice == 0) {
+        bool is_last = (pos + chunk == n_prompt);
+        bool lm_done_used = false;
+        int out_tok = 0;
+        if (prefill_layer_slice == 0 && engine.can_layer_major_prefill() &&
+            !(vision && vision->context.active()) && lm_no_mid_snap &&
+            (n_prompt - pos) > 2 * prefill_chunk) {
+            const int lm_n = n_prompt - pos;
+            const bool lm_want_logits = !dump_logits_path.empty() || (do_sample && !use_gpu_topk);
+            int lm_tok = 0;
+            const int lm_done = engine.forward_prefill_layer_major(
+                &prompt[(size_t)pos], pos, lm_n, prefill_chunk, &lm_tok,
+                /*compute_lm_head=*/true, lm_want_logits ? logits_host.data() : nullptr,
+                /*compute_topk=*/use_gpu_topk, io.abort_probe, /*feed_mtp=*/false);
+            if (lm_done > 0) {
+                chunk = lm_done;
+                is_last = (pos + chunk == n_prompt);
+                out_tok = lm_tok;
+                lm_done_used = true;
+            }
+        }
+        if (!lm_done_used) for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
+        if (!is_last && prefill_layer_slice == 0 && !lm_done_used) {
             const int next_pos = pos + chunk;
             int next_chunk = (plan.system_len > 0)
                 ? plan.clamp_chunk_end(next_pos, std::min(prefill_chunk, n_prompt - next_pos))
@@ -5683,7 +5706,6 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             if (pc_on) next_chunk = xe2::q4_vision_chunk_tokens(next_pos, next_chunk, prefill_chunk, image_keys, false, plan, snapshot_fits);
             if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
         }
-        int out_tok = 0;
         float* df_dump_logits = (is_last && ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()))
                                 ? logits_host.data() : nullptr;
         if (prefill_layer_slice > 0) {
@@ -5700,7 +5722,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                                                  /*compute_topk=*/use_gpu_topk);
                 sl.complete_slice(sp_slice);
             }
-        } else {
+        } else if (!lm_done_used) {
             engine.forward_batch(&prompt[pos], positions_buf.data(), chunk,
                                  is_last ? &out_tok : nullptr,
                                  /*compute_lm_head=*/is_last,
