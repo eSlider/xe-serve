@@ -101,6 +101,44 @@ public:
         if constexpr (requires { engine.prefix_snapshot_bytes(position_, false); drafter.kv_snapshot_bytes(position_); }) {
             if (engine.prefix_snapshot_bytes(position_, false) + drafter.kv_snapshot_bytes(position_) > cache_->max_bytes()) return;
         }
+        if constexpr (requires(Engine& e, Drafter& d, Q4PrefixEntry& pe) {
+                          e.enqueue_async_prefix_entry_with_tail(*cache_, std::vector<int32_t>{}, false, 0,
+                              std::vector<Qwen4ImageKey>{}, -1, size_t{1});
+                          e.set_async_prefix_finish_extra(std::function<void(const uint8_t*, Q4PrefixEntry&)>{}, true);
+                          e.cancel_async_prefix_entry();
+                          e.flush_async_prefix_entry(false);
+                          d.begin_async_kv_snapshot(1);
+                          d.append_async_kv_snapshot_bcs((uint8_t*)nullptr);
+                          d.kv_snapshot_layout(1);
+                          Drafter::finish_kv_snapshot_host((const uint8_t*)nullptr, d.kv_snapshot_layout(1), pe.df_k_cache, pe.df_v_cache);
+                      }) {
+            try {
+                const size_t extra = drafter.begin_async_kv_snapshot(position_);
+                if (extra > 0) {
+                    std::vector<int32_t> prefix(prompt_.begin(), prompt_.begin() + position_);
+                    const auto prefix_images = q4_prefix_images(images_, pos);
+                    std::vector<Qwen4ImageKey> imgs(prefix_images.begin(), prefix_images.end());
+                    uint8_t* tail = engine.enqueue_async_prefix_entry_with_tail(*cache_, std::move(prefix), false, 0,
+                        std::move(imgs), -1, extra, {});
+                    if (tail) {
+                        try {
+                            drafter.append_async_kv_snapshot_bcs(tail);
+                            const auto layout = drafter.kv_snapshot_layout(position_);
+                            engine.set_async_prefix_finish_extra([layout](const uint8_t* src, Q4PrefixEntry& e) {
+                                e.has_dflash = true;
+                                Drafter::finish_kv_snapshot_host(src, layout, e.df_k_cache, e.df_v_cache);
+                            }, true);
+                            return;
+                        } catch (...) {
+                            engine.cancel_async_prefix_entry();
+                            throw;
+                        }
+                    }
+                }
+            } catch (...) {
+                // fall back to the synchronous capture below
+            }
+        }
         maybe_save(pos, false, [&](const auto& prefix) {
             auto entry = engine.capture_prefix_entry(prefix, false);
             entry->has_dflash = true;

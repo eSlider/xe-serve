@@ -3208,7 +3208,7 @@ private:
             engine_.abort_prefill_layer_slice();
         }
         engine_.drain_deferred();
-        engine_.flush_async_prefix_entry();
+        engine_.flush_async_prefix_entry(/*wait=*/false);
         if (error) {
             log_job_end(*j, "error", "none");
             slot_live_[(size_t)j->slot_id].invalidate();
@@ -4139,9 +4139,11 @@ private:
                     std::shared_ptr<const xe2::Q4PrefixEntry> snap;
                     int snap_len = 0;
                     if (pc_on) {
+                        const int req_split = xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens);
+                        engine_.sync_prefix_cache_for_lookup(*prefix_cache_, job->req.prompt_ids, want_mtp, want_dflash,
+                                                             req_split, job->vision.keys, engine_.gdn_state_dtype());
                         snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, want_dflash,
-                                                        xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens),
-                                                        job->vision.keys, engine_.gdn_state_dtype());
+                                                        req_split, job->vision.keys, engine_.gdn_state_dtype());
                         if (snap) snap_len = (int)snap->tokens.size();
                     }
 
@@ -5057,13 +5059,15 @@ static int run_qwen4_session(EngineT& engine,
     const int n_prompt = (int)prompt.size();
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+    const int req_split = xe2::q4_request_split(prompt, system_prefix_tokens);
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false, image_keys, engine.gdn_state_dtype()) : 0;
+        engine.sync_prefix_cache_for_lookup(*prefix_cache, prompt, use_mtp_early, false, req_split, image_keys, engine.gdn_state_dtype());
         auto snap = prefix_cache->find_best(prompt, use_mtp_early, false,
-                                            xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
+                                            req_split, image_keys, engine.gdn_state_dtype());
         if (!live_len && !snap && io.stats) {
             prefix_cache->diagnose_miss(prompt, use_mtp_early, false,
-                                        xe2::q4_request_split(prompt, system_prefix_tokens),
+                                        req_split,
                                         image_keys, io.stats->cache_miss_pos, io.stats->cache_miss_reason, engine.gdn_state_dtype());
             if (live_state && use_mtp_early)
                 live_state->diagnose_mtp_miss(prompt, image_keys, engine.gdn_state_dtype(),
@@ -5646,7 +5650,7 @@ static int run_qwen4_session(EngineT& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    engine.flush_async_prefix_entry();
+    engine.flush_async_prefix_entry(/*wait=*/false);
     if (use_mtp && live_state && live_state->valid && !last_accepted_toks.empty()) {
         try {
             engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
@@ -5738,10 +5742,12 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     const int n_prompt = (int)prompt.size();
     int cached_tokens = 0;
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
+    const int req_split = xe2::q4_request_split(prompt, system_prefix_tokens);
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true, image_keys, engine.gdn_state_dtype()) : 0;
+        engine.sync_prefix_cache_for_lookup(*prefix_cache, prompt, false, true, req_split, image_keys, engine.gdn_state_dtype());
         auto snap = prefix_cache->find_best(prompt, false, true,
-                                            xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
+                                            req_split, image_keys, engine.gdn_state_dtype());
         if (live_state) live_state->invalidate();
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {
@@ -6395,6 +6401,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
+    engine.flush_async_prefix_entry(/*wait=*/false);
     fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
