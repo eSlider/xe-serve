@@ -3871,16 +3871,27 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     ph_ple.add(&d_ple_gv_,  (size_t)M * hc_dim * 2);
     d_ple_gvn_     = l0_.alloc_device((size_t)M * hc_dim * 2, 64);
 
+    // The DG2 prefill GDN WY path (launch_gdn_wy_l2_pipe) processes the chunk in <=512-row sub-ranges and
+    // passes the per-sub-range scratch (qkv_conv, qn/kn/dec/bet, wy_*) from offset 0; the large chunk buffers
+    // only need the sub-range rows. Fallback paths with XE_NO_WY_GDN / XE_NO_GDN_L2_PIPE keep full M rows.
+    int gdn_wy_sub_cfg = (gdn_hv_local_ <= 16) ? 1024 : ((l0_.arch_tag_ == "acm_g10") ? 512 : 256);
+    if (const char* we = std::getenv("XE_WY_SUB")) {
+        const int v = std::atoi(we);
+        if (v >= 64) gdn_wy_sub_cfg = v & ~63;
+    }
+    const bool gdn_compact_rows = l0_.arch_tag_ == "acm_g10" && M >= 64 &&
+        !env_flag_on("XE_NO_WY_GDN") && !env_flag_on("XE_NO_GDN_L2_PIPE") && gdn_wy_sub_cfg >= 64;
+    const size_t gdn_flow_rows = gdn_compact_rows ? (size_t)std::min(M, gdn_wy_sub_cfg) : (size_t)M;
     ph_gdn.add(&d_qkvz_,     (size_t)M * gdn_qkvz_dim * 2);
-    ph_gdn.add(&d_qkv_conv_, (size_t)M * cfg_.gdn_qkv_dim() * 2);
+    ph_gdn.add(&d_qkv_conv_, gdn_flow_rows * cfg_.gdn_qkv_dim() * 2);
     ph_gdn.add(&d_ab_,       (size_t)M * gdn_ab_dim * 2);
     ph_gdn.add(&d_gdn_o_,    (size_t)M * cfg_.gdn_v_dim() * 2);
     ph_gdn.add(&d_gdn_y_,    (size_t)M * cfg_.gdn_v_dim() * 2);
-    ph_gdn.add(&d_gdn_qn_,   (size_t)M * cfg_.gdn_num_k_heads * cfg_.gdn_k_head_dim * sizeof(float));
-    ph_gdn.add(&d_gdn_kn_,   (size_t)M * cfg_.gdn_num_k_heads * cfg_.gdn_k_head_dim * sizeof(float));
-    ph_gdn.add(&d_gdn_dec_,  (size_t)M * cfg_.gdn_num_v_heads * sizeof(float));
-    ph_gdn.add(&d_gdn_bet_,  (size_t)M * cfg_.gdn_num_v_heads * sizeof(float));
-    int max_wy_chunks = (M + 63) / 64;
+    ph_gdn.add(&d_gdn_qn_,   gdn_flow_rows * cfg_.gdn_num_k_heads * cfg_.gdn_k_head_dim * sizeof(float));
+    ph_gdn.add(&d_gdn_kn_,   gdn_flow_rows * cfg_.gdn_num_k_heads * cfg_.gdn_k_head_dim * sizeof(float));
+    ph_gdn.add(&d_gdn_dec_,  gdn_flow_rows * cfg_.gdn_num_v_heads * sizeof(float));
+    ph_gdn.add(&d_gdn_bet_,  gdn_flow_rows * cfg_.gdn_num_v_heads * sizeof(float));
+    int max_wy_chunks = ((int)gdn_flow_rows + 63) / 64;
     size_t wy_m_pad = (size_t)max_wy_chunks * 64;
     ph_gdn.add(&d_wy_w_,     (size_t)gdn_hv_local_ * wy_m_pad * cfg_.gdn_k_head_dim * 2);
     ph_gdn.add(&d_wy_u_,     (size_t)gdn_hv_local_ * wy_m_pad * cfg_.gdn_k_head_dim * 2);
