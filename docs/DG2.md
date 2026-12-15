@@ -1581,3 +1581,103 @@ partial and DFlash; plain 8000 chunk1024 greedy salts match baseline (`3213400ef
   appears (`e68a6b5da322` vs baseline `41a8a5a56149`), so chunk1024 stays the bit-exact default.
 - Parity 29/512/4096 plain/partial/DFlash unchanged; audit_static + 8 CPU suites pass; no kernel
   changes (T18 kernel pack).
+
+
+## T20 (#119): long-context (128K/200K) DFlash, static KV and MoE slab split
+
+Local A770M (`card1`/`renderD129`, pci 0x5690, `acm_g10`), Docker only, one GPU client,
+`arc-xe` stopped, remote `naj-arc` untouched. Prompts are deterministic 131,000/65,000/32,500/200,000-token
+windows from the local corpus pool; real sampling `T=1.0, top_p=0.95, top_k=20, seed=42`, max_tokens=32,
+cold `cache_n=0` except the explicit snapshot-hit rows. Kernel pack unchanged from T18.
+
+### Accepted changes
+
+- **`c54825e` DG2 static KV default for long single-slot sessions:** on `acm_g10`, Qwen4 single-slot
+  `max_seq > 8192` now defaults to static KV when `--kv-quant` / `--kv-unified` are not explicit
+  (`--kv-unified` still wins). On unified paged KV at 128K, TS profiling showed only ~41 ms GPU active
+  per token vs ~200 ms host/driver gaps (immediate-list submissions with 1.3 GiB of paged-KV VMAs);
+  decode was 3.8-4.2 tok/s and prefill 508-523 tok/s. Static INT8 KV fits (1.35 GiB @ 131K) and is
+  bit-exact: plain sample hash `a584769efd46`, DFlash K3 sample `9961f716b0b6` unchanged across layouts.
+- **`c54825e` split MoE slab classes:** when a same-signature residency class would exceed
+  `maxMemAllocSize` (4 GiB), split its layers into several classes instead of capping S and leaving
+  free VRAM unused (`XE_NO_MOE_CLASS_SPLIT=1` opt-out). At 128K static KV: slots 5461 -> 9165
+  (DFlash K229/256, 2 classes) or 9673 (plain K241/256); prefill hits 58.2% -> 93.4-96.6%;
+  H2D 293.6 -> 23.9-46.2 GiB; decode misses 8.1 -> 0.08-0.60/token; total VRAM 15.01-15.05/15.11 GiB.
+  Sample/greedy hashes identical before vs after split (`7fa2c65e19ad` / `6526990be5a9`).
+
+### 128K static KV + class split (prompt 131,000, max_seq 131,072, int8 static KV)
+
+| arm | slots/layer | prefill tok/s | TTFT s | decode tok/s | accept | wall s | VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| plain split | 9673 (K241) | 1274.7 | 102.8 | 22.91 | - | 104.15 | 15.05 GiB |
+| DFlash K3 split | 9165 (K229) | 1247.2 | 105.1 | 47.91 | 80.8% (26/21, 9 rounds) | 105.76 | 15.01 GiB |
+| DFlash K5 split | 9165 (K229) | 1247.4 | 105.0 | 61.86 | 77.4% (31/24, 7 rounds) | 105.60 | 15.01 GiB |
+| DFlash K7 split | 9165 (K229) | 1246.8 | 105.1 | 78.75 | 78.8% (33/26, 5 rounds) | 105.54 | 15.01 GiB |
+
+Pre-split static 128K baseline for comparison: plain 22.10 tok/s / 128.4 s TTFT; K3 41.95 / 128.4 s;
+K5 56.73 / 128.4 s; K7 71.06 / 128.3 s. Unified paged KV 128K was plain 4.19 / 257.8 s, DFlash K3
+9.61 / 378.5 s. **K7 is optimal at 128K** (3.4x plain decode, no VRAM penalty: M=8 verify fits the
+same 8-row decode batch). Greedy parity: plain, K3/K5/K7 and IncoAI K7 all produce hash
+`6526990be5a9540c3cf4fab648dd1bc3a908cd60dd32e81f5edc19df0dbb43a4` (`ndiff=0`). Snapshot hit at
+129,024/131,000 tokens (tail 1,976) gives TTFT ~1.94-1.97 s and identical hashes.
+
+### max_seq trade-off (int8 static KV, split classes)
+
+| max_seq / prompt | arm | MoE mode / slots | hit decode / prefill | prefill tok/s | TTFT s | decode tok/s | wall s |
+|---|---|---|---:|---:|---:|---:|---:|
+| 32,768 / 32,500 | plain | resident 256/256, graph replay | - | 1442.5 | 22.54 | 59.28 | 23.06 |
+| 32,768 / 32,500 | DFlash K3 | split 10006 (K250) | 100% / 93.2% | 1308.9 | 24.84 | 58.37 | 25.42 |
+| 65,536 / 65,000 | plain c2048 | split 10234 (K255), partial, graph off | 100% / 96.5% | 1321.4 | 49.21 | 22.93 | 50.56 |
+| 65,536 / 65,000 | plain `--prefill-chunk 1024` | **resident 256/256, graph on** | - | 1277.6 | 50.89 | **58.77** | 51.42 |
+| 65,536 / 65,000 | DFlash K3 | split 9725 (K243) | 100% / 95.2% | 1297.3 | 50.12 | 51.32 | 50.77 |
+| 65,536 / 65,000 | DFlash K7 | split 9725 (K243) | 99.9% / 95.0% | 1297.6 | 50.11 | 76.30 | 50.56 |
+| 131,072 / 131,000 | plain | split 9673 (K241) | 100% / 96.6% | 1274.7 | 102.8 | 22.91 | 104.15 |
+| 131,072 / 131,000 | DFlash K7 | split 9165 (K229) | 99.6% / 93.4% | 1246.8 | 105.1 | 78.75 | 105.54 |
+| 262,144 / 200,000 | DFlash K7 | split 8030 (K200) | 98.0% / 83.9% | 1131.2 | 176.9 | 33.68 | 178.49 |
+
+The cliff at 65K is the partial-cache path disabling graph replay + 40 blocking route syncs per token,
+not MoE capacity: with `--prefill-chunk 1024` the smaller arena lets all 256 experts fit and plain
+decode jumps 22.9 -> 58.8 tok/s at ~3% prefill cost. At 262K static INT8 KV (2.70 GiB) still fits:
+200K-token prompt ran with DFlash K7, 33.7 tok/s sample (62.5% accept), 51.4 tok/s greedy (86.7%),
+VRAM 15.01/15.11; further length shrinks slots (K200/256) and raises H2D/prefill time. Full-res 8192
+reference from T19: plain 4096 pre 1699.97 / dec 57.94 / wall 2671.9 ms; DFlash K3 4096 pre 1619.3 /
+dec 105.51 / wall 2855.5 ms (static KV, resident).
+
+### Drafter comparison at 128K static KV K=7 (split classes)
+
+| drafter | format | sample decode | accept (drafted/accepted/rounds) | greedy decode | greedy accept | greedy hash |
+|---|---|---:|---:|---:|---:|---|
+| RadixArk Qwen4-35B-A3B-Dflash2 | 81 tensors, identical keys/shapes; config sha `62812584d0cb`; model sha `50dd263e...` | 78.75 | 78.8% (33/26/5) | 69.88 | 80.65% (31/25/6) | `6526990be5a9` |
+| IncoAI Qwen4-35B-A3B-DFlash2 | 81 tensors, identical keys/shapes; config sha `62812584d0cb`; model sha `9b707b7f...`; Apache-2.0 | 66.56 | 83.3% (30/25/5) | 70.74 | 80.65% (31/25/6) | `6526990be5a9` |
+
+IncoAI loads with no loader change (same DFlash2 card, same 5x2048 window, same taps), greedy parity
+is lossless and VRAM is identical (15.01 GiB). Acceptance on the single 128K sample is higher
+(83.3% vs 78.8%) but adaptive K drafted fewer tokens (30 vs 33) and decode was lower (66.6 vs 78.8);
+greedy was a tie (70.7 vs 69.9). No clear win, so RadixArk stays recommended; Inco's card only claims
+40,960-token evaluation and not full 128K.
+
+### Rejected / probes
+
+- **KV quant variants (k8v4 / int4 / manifold_4b):** all DG2 kernels load and run, greedy 4K hash
+  matches int8; at 65K both fit all 256 experts resident (k8v4 0.52 GiB, int4 0.39 GiB KV; sample
+  hash `18d287a1cf7b` matches int8) and decode rises 22.93 -> 52.37 (k8v4) / 58.16 (int4) tok/s.
+  However the DG2 prefill kernels are ~2.3x slower: prefill 572 tok/s / 113.5 s TTFT vs int8 split
+  1321 tok/s / 49.2 s (wall 114 s vs 50.6 s for 32 tokens). Rejected for default long-context
+  latency; full PPL gate was not run because prefill regression alone disqualifies.
+- **`XE_MOE_ROUTE_OVERLAP=1`:** 32K DFlash K3 decode 55.57 vs 58.37 tok/s (-4.8%, hash unchanged);
+  keep off.
+- **`--moe-cache-policy per-layer|rrip` / hot-profile:** after class split decode hit is already
+  99.6-100% and misses <0.6/token; no room for policy gain; full pinned host mirror remains 12.30 GiB
+  (no tier-3 reads) in every run.
+- **IncoAI drafter:** rejected as no measurable decode win on our 128K workload (see table).
+
+### Verification
+
+Parity: 128K greedy plain == DFlash K3/K5/K7 == IncoAI K7 (`6526990be5a9...`), `ndiff=0`; sampled
+hashes stable across layouts and split/class changes (`a584...` plain, `9961...` K3, `7fa2...` K5/K7,
+`18d287...` 65K, `039f...` 32K). `tests/audit_static.py` PASS; 9 CPU suites (`moe_residency`,
+`xedraft_contract`, `dflash_ext/w4`, `qwen4_dflash2_tp`, `i8_tiers_and_prefix`, `qwen4_prefill_opt`,
+`bandwidth_drafting`, `xedraft_loader`) PASS. No kernel changes; T18 pack, no OOM/DEVICE_LOST.
+Recommendations: on A770M use int8 static KV (auto), class split, full pinned host mirror, DFlash K7
+for long context (`--dflash-k 7`), and `--prefill-chunk 1024` at max_seq 65536 for non-draft long
+context; at 128K DFlash K7 gives ~79 tok/s fresh decode (~42-48s prefill per32K with static KV).
