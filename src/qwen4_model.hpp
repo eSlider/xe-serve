@@ -1159,9 +1159,13 @@ public:
     void* d_moe_ntiles_ = nullptr;  // [16] I32
     void* d_moe_xi8_ = nullptr;     // [M*8, 2048] I8
     void* d_moe_sx_ = nullptr;      // [M*8] FP32
-    // T7 DG2 row-set scratch: quantized activation layout xq/xd and route-packed oq/od/oo.
-    void* d_moe_rs_xq_ = nullptr;   // [max(K, I) * max(tpc_tok, tpc_pair)] I8
-    void* d_moe_rs_xd_ = nullptr;   // [max(K/256, I/256) * tpc] FP32
+    // T7 DG2 row-set scratch: quantized activation layout xq/xd (gate_up token columns
+    // and down pair columns stay separate: multi-wave prefill reuses the token columns)
+    // and route-packed oq/od/oo.
+    void* d_moe_rs_xq_ = nullptr;      // [H/32][tpc_tok][32B] I8 (gate_up input)
+    void* d_moe_rs_xd_ = nullptr;      // [H/256][tpc_tok] FP32
+    void* d_moe_rs_xq_dn_ = nullptr;   // [I/32][tpc_pair][32B] I8 (down input)
+    void* d_moe_rs_xd_dn_ = nullptr;   // [I/256][tpc_pair] FP32
     void* d_moe_rs_oq_ = nullptr;   // [max_tiles][K/32][TMM=32][32B] I8
     void* d_moe_rs_od_ = nullptr;   // [max_tiles][K/256][TMM=32] FP32
     void* d_moe_rs_oo_ = nullptr;   // [max_tiles][TMM=32] U64
@@ -1790,8 +1794,9 @@ private:
                                   void* xi8, void* sx, const Q4MoE& eg, void* ed_signs,
                                   void* tiles, void* ntiles, void* out_xi8, void* out_sx, int P);
     // T7 DG2 SG8 XeBit3 row-set long-M path (kept as fallback-capable helpers for resident,
-    // cached-wave and layer-major prefill). Shape/gating is DG2-only; env XE_NO_MOE_ROWSET=1
-    // disables it, XE_MOE_ROWSET_MIN_M overrides the M threshold (default 64).
+    // cached-wave and layer-major prefill). Shape/gating is DG2-only and opt-in:
+    // XE_MOE_ROWSET=1 enables it at M>=64, XE_MOE_ROWSET_MIN_M selects a positive threshold,
+    // and XE_NO_MOE_ROWSET=1 forces it off (default after the A770M A/B: no win/regression).
     bool moe_rowset_layer_ok(const Q4MoE& eg, const Q4MoE& ed, int I) const;
     bool moe_rowset_active(const Q4MoE& eg, const Q4MoE& ed, int M, int I) const;
     void launch_moe_rowset_route(const void* ids, int M, int top_k, int E);
@@ -1805,7 +1810,7 @@ private:
                                 void* oq, void* od, void* oo);
     void launch_moe_rowset_gemm(const Q4MoE& m, uint32_t tile_bound, const void* oq, const void* od,
                                 const void* oo, const void* tiles, const void* ntiles,
-                                void* dst, int K, int E);
+                                void* dst, int K);
     void launch_moe_rowset_resident(const Q4LayerWeights& lw, void* x, int M, int I,
                                     const Q4MoE& eg, const Q4MoE& ed);
     // launch_linear's XeBit4 decode path, which reads x FWHT-128-rotated (from x_prerot or its own rotation).

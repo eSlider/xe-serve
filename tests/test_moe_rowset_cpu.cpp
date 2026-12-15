@@ -334,7 +334,8 @@ void test_quant_pack() {
 struct Weights {
     int E = 0, N = 0, K = 0;
     // q_pack [E][3*K/32][N] u32, u_pack [E][K/64][N] u16, d_row [E][N] f32, bias optional.
-    std::vector<uint32_t> q, u;
+    std::vector<uint32_t> q;
+    std::vector<uint16_t> u;
     std::vector<float> d, bias;
     std::vector<int8_t> decoded;  // [E][K/32][N][32] int8 (for the direct reference)
     bool has_bias = false;

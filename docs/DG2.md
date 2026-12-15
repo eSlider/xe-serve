@@ -960,7 +960,7 @@ greedy, prompt "Say hello in one short sentence.", max_tokens 32):
   pass.
 
 
-## T7 (#70) XeBit3 long-M row-set MoE (CPU-prepared, GPU A/B pending)
+## T7 (#70) XeBit3 long-M row-set MoE (opt-in; GPU oracle/A-B complete)
 
 The DG2-only module `qwen4_dg2_sg8` now also carries five SG8 kernels adapted
 from `marfrit/arcint` (Apache-2.0; see `NOTICE` and the modification notices in
@@ -981,19 +981,63 @@ from `marfrit/arcint` (Apache-2.0; see `NOTICE` and the modification notices in
   zeroing.
 
 Host dispatch (`src/qwen4_model.cpp`): DG2/acm_g10, XeBit3 3b/3b, single GPU,
-`K % 256 == 0`, `N % 8 == 0`, `M >= 64` (env `XE_MOE_ROWSET_MIN_M` overrides,
-`XE_NO_MOE_ROWSET=1` disables/falls back to T3 tile64/128). The row-set path is
+`K % 256 == 0`, `N % 8 == 0`. The path is **opt-in**:
+`XE_MOE_ROWSET=1` enables it at M >= 64, `XE_MOE_ROWSET_MIN_M=<positive>`
+selects the M threshold, and `XE_NO_MOE_ROWSET=1` forces it off. Default is
+off: T3 tile64/128 is kept for all M (including M=29). The row-set path is
 wired into resident prefill (`launch_moe`), cached-wave prefill
 (`moe_cache_prefill`) and layer-major prefill (`forward_prefill_layer_major`),
-always with pair-major down output and the existing weighted reduce. Small-M
-(M=29) remains on T3 tile64/128. `L0Runtime::load_zebin` passes
-`-ze-opt-large-register-file` for `acm_g10` native modules so 256-GRF kernels
-do not fall back to 128 GRF at load (T2b measured ~20% loss without it).
+always with pair-major down output and the existing weighted reduce.
+`L0Runtime::load_zebin` passes `-ze-opt-large-register-file` for `acm_g10`
+native modules so 256-GRF kernels do not fall back to 128 GRF at load (T2b
+measured ~20% loss without it).
+
+Integration fixes found on the A770M:
+- `rowset_quant` reads local chunk row `group_id` and writes output column
+  `tok0 + group_id`, as required by merged layer-major chunks.
+- Cached-wave prefill keeps gate_up token activation scratch (`d_moe_rs_xq_`,
+  `d_moe_rs_xd_`) separate from down pair activation scratch
+  (`d_moe_rs_xq_dn_`, `d_moe_rs_xd_dn_`), so later waves do not read the
+  previous wave's overwritten activations.
+- Layer-major subwaves map tile-relative rows through
+  `perm_w = d_lm_perm_ + sw.row0` for pack and silu_quant.
+- `launch_moe_rowset_gemm` passes `m.E` (the slot-id bound, `mc.S` under
+  `--moe-cache-slots`) instead of `cfg_.num_experts`; slots >= 256 are valid
+  cached expert slots.
 
 CPU checks: `python3 tests/audit_static.py` kernel ABI/self-shadow gates pass
 with the dual default/DG2 preprocessor view; `tests/test_moe_rowset_cpu.cpp`
-(passed) covers decoder, route/tails, quant+pack for M=64/128/512/2048 and
-row-set GEMM parity; 31 modules build for `bmg_g21,bmg_g31,acm_g10` (Xe2 strict
-gates pass; acm_g10 11/11 kernels in `qwen4_dg2_sg8`, 0 spill, 0 private).
-GPU oracle: `tests/dg2_moe_rowset_oracle.sh` (numeric parity + timing on
-A770M; not run in the CPU-only phase).
+passes (20 checks; decoder, route/tails, quant+pack for M=64/128/512/2048 and
+row-set GEMM parity); 31 modules build for `bmg_g21,bmg_g31,acm_g10` (Xe2
+strict gates pass; acm_g10 11/11 kernels in `qwen4_dg2_sg8`, 0 spill, 0
+private).
+
+GPU oracle: `tests/dg2_moe_rowset_oracle.sh` (A770M pci 0x5690 only) PASS 0/8:
+gate_M64, M128_small, tail_M65_N520, tail_M129_N24, down_M512, tail_M2048,
+two_stage and quant_tok0 (non-zero output column). All five kernels report
+private=0 spill=0; the four SG8 kernels reqSubGroup=8; gate M=64 0.444 ms,
+down M=512 0.682 ms.
+
+A770M GPU A/B (cold CLI, `tests/bench_qwen4_dg2_spec.py`, max_tokens 32,
+max_seq 8192, kv int8, moe-cache auto, moe-host-gb 14; row-set on vs off):
+with correct slot-id bound the path is neutral to slightly slower because
+cached expert BCS H2D staging dominates cold prefill:
+
+| prompt tokens | arm | prefill on t/s | prefill off t/s | within-path ndiff |
+|---|---|---|---|---|
+| 29 (warm server) | plain | 207.7 | 206.6 | — (inactive) |
+| 485 | plain / mtp-k3 / dflash-k3 | 217.8 / 215.6 / 217.8 | 217.0 / 215.0 / 216.8 | 0 / 0 / 0 |
+| 670 | plain | 268.9 | 268.7 | — |
+| 1673 | plain / mtp-k3 / dflash-k3 | 541.2 / 530.5 / 437.6 | 547.3 / 537.0 / 443.2 | 0 / 0 / 0 |
+| 1673 chunk-major | MoE ms M=649 | 380.7 | 350.5 | — |
+
+Three-repeat plain medians agree with the table: 217.0 vs 216.7 t/s at 485
+tokens and 540.1 vs 546.4 t/s at 1673 tokens.
+
+Decode is unchanged (within noise) and outputs are coherent; all nine matrix
+arms report status ok with ndiff=0 across plain/MTP/DFlash within each path.
+Row-set per-256 activation quantization differs numerically from T3 per-row
+quantization, so tokens across the on/off paths can diverge (expected). The
+earlier T7 bring-up numbers (700+ t/s) were invalidated by the slot-bound bug
+and are superseded by this table. Row-set remains opt-in until its compute
+beats the cold-cache copy path.

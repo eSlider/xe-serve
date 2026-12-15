@@ -3914,10 +3914,10 @@ void Qwen4Engine::alloc_scratch_and_kv() {
         const size_t tpc_pair = (p_rs + 31u) & ~(size_t)31u;
         const size_t k_rs = std::max(h_rs, i_rs);
         const size_t rs_max_tiles = (p_rs + 31u) / 32u + (size_t)E + 2u;
-        const size_t xq_bytes = std::max(h_rs * tpc_tok, i_rs * tpc_pair);
-        const size_t xd_elems = std::max<size_t>(1, std::max((h_rs / 256u) * tpc_tok, (i_rs / 256u) * tpc_pair));
-        ph_moe.add(&d_moe_rs_xq_, xq_bytes);
-        ph_moe.add(&d_moe_rs_xd_, xd_elems * sizeof(float));
+        ph_moe.add(&d_moe_rs_xq_, h_rs * tpc_tok);
+        ph_moe.add(&d_moe_rs_xd_, std::max<size_t>(1, h_rs / 256u) * tpc_tok * sizeof(float));
+        ph_moe.add(&d_moe_rs_xq_dn_, i_rs * tpc_pair);
+        ph_moe.add(&d_moe_rs_xd_dn_, std::max<size_t>(1, i_rs / 256u) * tpc_pair * sizeof(float));
         ph_moe.add(&d_moe_rs_oq_, rs_max_tiles * k_rs * 32u);
         ph_moe.add(&d_moe_rs_od_, rs_max_tiles * std::max<size_t>(1, k_rs / 256u) * 32u * sizeof(float));
         ph_moe.add(&d_moe_rs_oo_, rs_max_tiles * 32u * sizeof(uint64_t));
@@ -7177,8 +7177,6 @@ void Qwen4Engine::launch_moe_w3a8_fused_gu(
 }
 
 bool Qwen4Engine::moe_rowset_layer_ok(const Q4MoE& eg, const Q4MoE& ed, int I) const {
-    static const bool disabled = env_flag_on("XE_NO_MOE_ROWSET");
-    if (disabled) return false;
     if (l0_.arch_tag_ != "acm_g10") return false;
     if (tp_size_ != 1 || pp_stage()) return false;
     if (k_moe_rs_route_ == nullptr || k_moe_rs_quant_ == nullptr || k_moe_rs_silu_quant_ == nullptr ||
@@ -7194,13 +7192,20 @@ bool Qwen4Engine::moe_rowset_layer_ok(const Q4MoE& eg, const Q4MoE& ed, int I) c
 }
 
 bool Qwen4Engine::moe_rowset_active(const Q4MoE& eg, const Q4MoE& ed, int M, int I) const {
+    // Opt-in after GPU A/B: with correct slot-id bound the row-set path is neutral
+    // to ~2% slower on A770M cold-cache long prompts (BCS expert H2D dominates), so
+    // it stays off unless XE_MOE_ROWSET=1 or a positive XE_MOE_ROWSET_MIN_M is set.
     static const int min_m = []() {
+        if (env_flag_on("XE_NO_MOE_ROWSET")) return 0;
+        const bool opt_in = env_flag_on("XE_MOE_ROWSET");
         const char* s = std::getenv("XE_MOE_ROWSET_MIN_M");
-        if (s == nullptr || *s == '\0') return 64;
-        const int v = std::atoi(s);
-        return (v > 0) ? v : 64;
+        if (s != nullptr && *s != '\0') {
+            const int v = std::atoi(s);
+            if (v > 0) return v;
+        }
+        return opt_in ? 64 : 0;
     }();
-    if (M < min_m) return false;
+    if (min_m <= 0 || M < min_m) return false;
     return moe_rowset_layer_ok(eg, ed, I);
 }
 
@@ -7234,11 +7239,12 @@ void Qwen4Engine::launch_moe_rowset_pack(const void* xq, const void* xd, int tpc
 
 void Qwen4Engine::launch_moe_rowset_gemm(const Q4MoE& m, uint32_t tile_bound, const void* oq, const void* od,
                                          const void* oo, const void* tiles, const void* ntiles,
-                                         void* dst, int K, int E) {
+                                         void* dst, int K) {
     const uint32_t gy = (uint32_t)((m.N + 127) / 128);
+    // m.E is the slot-id bound: cfg_.num_experts when resident, mc.S under --moe-cache-slots.
     l0_.launch(k_moe_rs_gemm_, tile_bound, gy, 1u, 64u, 1u, 1u,
                m.q_pack, m.u_pack, m.d_row, m.bias_corr, oq, od, tiles, ntiles, oo, dst,
-               K, m.N, E);
+               K, m.N, m.E);
 }
 
 void Qwen4Engine::launch_moe_rowset_resident(const Q4LayerWeights& lw, void* x, int M, int I,
@@ -7258,15 +7264,15 @@ void Qwen4Engine::launch_moe_rowset_resident(const Q4LayerWeights& lw, void* x, 
                            d_moe_perm_, d_moe_tiles_, d_moe_ntiles_,
                            d_moe_rs_oq_, d_moe_rs_od_, d_moe_rs_oo_);
     launch_moe_rowset_gemm(eg, tile_bound, d_moe_rs_oq_, d_moe_rs_od_, d_moe_rs_oo_,
-                           d_moe_tiles_, d_moe_ntiles_, d_exp_gu_, eg.K, E);
+                           d_moe_tiles_, d_moe_ntiles_, d_exp_gu_, eg.K);
     const void* no_map = nullptr;
     launch_moe_rowset_silu_quant(d_exp_gu_, ed_signs, I, tpc_p, (uint32_t)P, no_map,
-                                 d_moe_rs_xq_, d_moe_rs_xd_);
-    launch_moe_rowset_pack(d_moe_rs_xq_, d_moe_rs_xd_, tpc_p, topk, topk, P, I, tile_bound, ed.N,
+                                 d_moe_rs_xq_dn_, d_moe_rs_xd_dn_);
+    launch_moe_rowset_pack(d_moe_rs_xq_dn_, d_moe_rs_xd_dn_, tpc_p, topk, topk, P, I, tile_bound, ed.N,
                            d_moe_perm_, d_moe_tiles_, d_moe_ntiles_,
                            d_moe_rs_oq_, d_moe_rs_od_, d_moe_rs_oo_);
     launch_moe_rowset_gemm(ed, tile_bound, d_moe_rs_oq_, d_moe_rs_od_, d_moe_rs_oo_,
-                           d_moe_tiles_, d_moe_ntiles_, d_exp_out_, I, E);
+                           d_moe_tiles_, d_moe_ntiles_, d_exp_out_, I);
 }
 
 void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready,
@@ -9770,15 +9776,15 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
                                    (uint32_t)nt, eg.N, d_moe_perm_, tiles_w, nt_w,
                                    d_moe_rs_oq_, d_moe_rs_od_, d_moe_rs_oo_);
             launch_moe_rowset_gemm(eg, (uint32_t)nt, d_moe_rs_oq_, d_moe_rs_od_, d_moe_rs_oo_,
-                                   tiles_w, nt_w, d_exp_gu_, eg.K, E);
+                                   tiles_w, nt_w, d_exp_gu_, eg.K);
             const void* pair_map_w = static_cast<const int*>(d_moe_perm_) + wv.rows0;
             launch_moe_rowset_silu_quant(d_exp_gu_, sgn_d, I, rs_tpc_p, (uint32_t)rows, pair_map_w,
-                                         d_moe_rs_xq_, d_moe_rs_xd_);
-            launch_moe_rowset_pack(d_moe_rs_xq_, d_moe_rs_xd_, rs_tpc_p, top_k, top_k, P, I,
+                                         d_moe_rs_xq_dn_, d_moe_rs_xd_dn_);
+            launch_moe_rowset_pack(d_moe_rs_xq_dn_, d_moe_rs_xd_dn_, rs_tpc_p, top_k, top_k, P, I,
                                    (uint32_t)nt, ed.N, d_moe_perm_, tiles_w, nt_w,
                                    d_moe_rs_oq_, d_moe_rs_od_, d_moe_rs_oo_);
             launch_moe_rowset_gemm(ed, (uint32_t)nt, d_moe_rs_oq_, d_moe_rs_od_, d_moe_rs_oo_,
-                                   tiles_w, nt_w, d_exp_out_, I, E);
+                                   tiles_w, nt_w, d_exp_out_, I);
             return;
         }
         if (fused_w3_gu) {
@@ -10822,19 +10828,21 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         void* tiles_w = static_cast<char*>(d_lm_tiles_) + (size_t)sw.tile0 * 3 * sizeof(int);
                         void* nt_w    = static_cast<char*>(d_lm_nt_)    + (size_t)sw_idx * sizeof(int);
                         if (use_rowset) {
+                            // Layer-major tiles carry sub-wave-relative `first` indices;
+                            // perm_w = d_lm_perm_ + sw.row0 maps them to global pair ids.
                             launch_moe_rowset_pack(lm_rs_xq_gu, lm_rs_xd_gu, lm_tpc_tok, top_k, 1, P_sc, eg.K,
-                                                   (uint32_t)sw.ntiles, eg.N, d_lm_perm_, tiles_w, nt_w,
+                                                   (uint32_t)sw.ntiles, eg.N, perm_w, tiles_w, nt_w,
                                                    lm_rs_oq, lm_rs_od, lm_rs_oo);
                             launch_moe_rowset_gemm(eg, (uint32_t)sw.ntiles, lm_rs_oq, lm_rs_od, lm_rs_oo,
-                                                   tiles_w, nt_w, lm_rs_gu, eg.K, E);
+                                                   tiles_w, nt_w, lm_rs_gu, eg.K);
                             launch_moe_rowset_silu_quant(lm_rs_gu, sgn_d, I, lm_tpc_pair, (uint32_t)sw.rows,
                                                          perm_w, lm_rs_xq_dn, lm_rs_xd_dn);
                             launch_moe_rowset_pack(lm_rs_xq_dn, lm_rs_xd_dn, lm_tpc_pair, top_k, top_k,
                                                    lm_P_pairs, I, (uint32_t)sw.ntiles, ed.N,
-                                                   d_lm_perm_, tiles_w, nt_w,
+                                                   perm_w, tiles_w, nt_w,
                                                    lm_rs_oq, lm_rs_od, lm_rs_oo);
                             launch_moe_rowset_gemm(ed, (uint32_t)sw.ntiles, lm_rs_oq, lm_rs_od, lm_rs_oo,
-                                                   tiles_w, nt_w, d_lm_exp_out, I, E);
+                                                   tiles_w, nt_w, d_lm_exp_out, I);
                             return;
                         }
                         if (fused_w3_gu) {

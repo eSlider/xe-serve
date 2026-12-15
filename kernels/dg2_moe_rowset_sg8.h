@@ -187,12 +187,13 @@ kernel void qwen4_moe_rowset_quant_had128_sg8(
     local float slm_max[16];
     const int sg = (int)get_sub_group_id();
     const int lane = (int)get_sub_group_local_id();
-    const int tok = tok0 + (int)get_group_id(0);
+    const int row = (int)get_group_id(0);
+    const int tok = tok0 + row;
     if (tok >= tpc) return;
     const int base = sg << 7;
     const int n128 = K >> 7;
     if (sg < n128) {
-        global const ushort* xr = X + (ulong)tok * (ulong)K + (ulong)base;
+        global const ushort* xr = X + (ulong)row * (ulong)K + (ulong)base;
         const ushort8 xlo = intel_sub_group_block_read_us8(xr);
         const ushort8 xhi = intel_sub_group_block_read_us8(xr + 64);
         const uchar8 slo = intel_sub_group_block_read_uc8((global const uchar*)Signs + base);
@@ -327,139 +328,114 @@ kernel void qwen4_moe_rowset_pack_sg8(
 // weight row sets. Grid: x = max_tiles, y = ceil(N / (WG*8*NR)), local 64.
 // Output BF16 [P, N] pair-major at dst + oo[...] (element offset); sentinel
 // expert E zeroes its rows.
+#define VWG 8
+#define VTMM 32
+#define VNR 2
+#define VNGM (VTMM / 8)
+
 __attribute__((intel_reqd_sub_group_size(8)))
 kernel void qwen4_moe_w3a8_rowset_sg8(
-    global const uint* restrict wq,
-    global const ushort* restrict wu,
-    global const float* restrict wd,
-    global const float* restrict bias,
-    global const char* restrict xq,
-    global const float* restrict xd,
-    global const int* restrict tiles,
-    global const int* restrict n_tiles,
-    global const ulong* restrict oo,
-    global ushort* restrict dst,
+    global const uint* restrict wq, global const ushort* restrict wu,
+    global const float* restrict wd, global const float* restrict bias,
+    global const char* restrict xq, global const float* restrict xd,
+    global const int* restrict tiles, global const int* restrict n_tiles,
+    global const ulong* restrict oo, global ushort* restrict dst,
     const int K, const int N, const int E)
 {
     const int ti = (int)get_group_id(0);
     if (ti >= *n_tiles) return;
-    const int sg = (int)get_sub_group_id();
-    const int lane = (int)get_sub_group_local_id();
-    const int r0 = ((int)get_group_id(1) * QRS_WG + sg) * 8 * QRS_NR;
+    const int r0 = ((int)get_group_id(1) * VWG + (int)get_sub_group_id()) * 8 * VNR;
     if (r0 >= N) return;
     const int e = tiles[3 * ti + 0];
     const int nz = tiles[3 * ti + 2];
     const int ng = (nz + 7) >> 3;
     const int nb = K >> 8;
-    const int nrv = min(QRS_NR, (N - r0) >> 3);
+    const int nrv = min(VNR, (N - r0) >> 3);
+    const int lane = (int)get_sub_group_local_id();
     const int row0 = r0 + lane;
-
     if (e >= E) {
         for (int g = 0; g < ng; ++g) {
-            const ulong8 ov = vload8(0, oo + (ulong)ti * QRS_TMM + 8 * g);
+            const ulong8 ov = vload8(0, oo + (ulong)ti * VTMM + 8 * g);
             const ulong oa[8] = { ov.s0, ov.s1, ov.s2, ov.s3, ov.s4, ov.s5, ov.s6, ov.s7 };
             #pragma unroll
-            for (int nr = 0; nr < QRS_NR; ++nr) {
+            for (int nr = 0; nr < VNR; ++nr) {
                 if (nr < nrv) {
-                    const ulong col = (ulong)(row0 + nr * 8);
                     #pragma unroll
                     for (int m = 0; m < 8; ++m) {
-                        if (8 * g + m < nz) dst[oa[m] + col] = (ushort)0;
+                        if (8 * g + m < nz) intel_sub_group_block_write_us(dst + oa[m] + (ulong)(r0 + nr * 8), (ushort)0);
                     }
                 }
             }
         }
         return;
     }
-
     const int w_rows = (K >> 5) * 3;
     const int k64 = K >> 6;
     global const uint* Wq = wq + (ulong)e * (ulong)w_rows * (ulong)N;
     global const ushort* Wu = wu + (ulong)e * (ulong)k64 * (ulong)N;
     global const float* Wd = wd + (ulong)e * (ulong)N;
     global const float* Bc = (bias != 0) ? (bias + (ulong)e * (ulong)N) : bias;
-    float dr[QRS_NR];
-    float bc[QRS_NR];
+    const ulong tb = (ulong)ti * nb;
+    global const char* xt = xq + tb * 8 * VTMM * 32;
+    float dr[VNR];
     #pragma unroll
-    for (int nr = 0; nr < QRS_NR; ++nr) {
-        if (nr < nrv) {
-            const int col = row0 + nr * 8;
-            dr[nr] = Wd[col];
-            bc[nr] = (Bc != 0) ? Bc[col] : 0.0f;
-        } else {
-            dr[nr] = 0.0f;
-            bc[nr] = 0.0f;
-        }
-    }
-    float8 acc[QRS_NR * QRS_NGM];
+    for (int nr = 0; nr < VNR; ++nr) dr[nr] = (nr < nrv) ? Wd[row0 + nr * 8] : 0.f;
+    float8 acc[VNR * VNGM];
     #pragma unroll
-    for (int i = 0; i < QRS_NR * QRS_NGM; ++i) acc[i] = (float8)(0.0f);
-
-    const ulong tb = (ulong)ti * (ulong)nb;
-    global const char* xt = xq + (ulong)ti * (ulong)nb * 8u * QRS_TMM * 32u;
-
+    for (int i = 0; i < VNR * VNGM; ++i) acc[i] = (float8)(0.f);
+#define V_ALOAD(kb32) \
+    int8 at[VNGM]; \
+    _Pragma("unroll") \
+    for (int g = 0; g < VNGM; ++g) { at[g] = (int8)(0); if (g < ng) at[g] = as_int8(intel_sub_group_block_read8((global const uint*)(xt + (ulong)(kb32) * VTMM * 32 + g * 256))); }
+#define V_XV \
+    float8 xv[VNGM]; \
+    _Pragma("unroll") \
+    for (int g = 0; g < VNGM; ++g) { xv[g] = (float8)(0.f); if (g < ng) xv[g] = vload8(0, xd + (tb + kb) * VTMM + 8 * g); }
+#define V_DPAS(nr, BQ) \
+    _Pragma("unroll") \
+    for (int g = 0; g < VNGM; ++g) { if (g < ng) { const int8 ir = intel_sub_group_i8_i8_matrix_mad_k32(at[g], BQ, (int8)(0)); acc[(nr) * VNGM + g] = fma(convert_float8(ir), xv[g], acc[(nr) * VNGM + g]); } }
     for (int kb = 0; kb < nb; ++kb) {
-        float8 xv[QRS_NGM];
-        #pragma unroll
-        for (int g = 0; g < QRS_NGM; ++g) {
-            xv[g] = (float8)(0.0f);
-            if (g < ng) xv[g] = vload8(0, xd + (tb + (ulong)kb) * QRS_TMM + 8 * g);
-        }
-        __attribute__((opencl_unroll_hint(1)))
+        V_XV
         for (int sb = 0; sb < 8; ++sb) {
             const int j32 = kb * 8 + sb;
-            int8 at[QRS_NGM];
-            #pragma unroll
-            for (int g = 0; g < QRS_NGM; ++g) {
-                at[g] = (int8)(0);
-                if (g < ng) {
-                    at[g] = as_int8(intel_sub_group_block_read8(
-                        (global const uint*)(xt + (ulong)j32 * QRS_TMM * 32u + (ulong)g * 256u)));
-                }
-            }
-            #pragma unroll
-            for (int nr = 0; nr < QRS_NR; ++nr) {
+            V_ALOAD(j32)
+            _Pragma("unroll")
+            for (int nr = 0; nr < VNR; ++nr) {
                 if (nr < nrv) {
-                    const int col = row0 + nr * 8;
-                    const ushort u16 = (ushort)Wu[(ulong)(j32 >> 1) * (ulong)N + col];
+                    const ulong n = (ulong)(row0 + nr * 8);
+                    const ushort u16 = Wu[(ulong)(j32 >> 1) * (ulong)N + n];
                     const int sh = (j32 & 1) ? 8 : 0;
                     const int ul = (int)((u16 >> sh) & 0xFu) + 1;
                     const int uh = (int)((u16 >> (sh + 4)) & 0xFu) + 1;
-                    const uint w0 = Wq[(ulong)(3 * j32 + 0) * (ulong)N + col];
-                    const uint w1 = Wq[(ulong)(3 * j32 + 1) * (ulong)N + col];
-                    const uint w2 = Wq[(ulong)(3 * j32 + 2) * (ulong)N + col];
+                    const uint w0 = Wq[(ulong)(3 * j32) * (ulong)N + n];
+                    const uint w1 = Wq[(ulong)(3 * j32 + 1) * (ulong)N + n];
+                    const uint w2 = Wq[(ulong)(3 * j32 + 2) * (ulong)N + n];
                     const int8 bq = rs_xb_dec3_32(w0, w1, w2, ul, uh);
-                    #pragma unroll
-                    for (int g = 0; g < QRS_NGM; ++g) {
-                        if (g < ng) {
-                            const int8 ir = intel_sub_group_i8_i8_matrix_mad_k32(at[g], bq, (int8)(0));
-                            acc[nr * QRS_NGM + g] =
-                                fma(convert_float8(ir), xv[g], acc[nr * QRS_NGM + g]);
-                        }
-                    }
+                    V_DPAS(nr, bq)
                 }
             }
         }
     }
-
-    for (int g = 0; g < ng; ++g) {
-        const ulong8 ov = vload8(0, oo + (ulong)ti * QRS_TMM + 8 * g);
-        const ulong oa[8] = { ov.s0, ov.s1, ov.s2, ov.s3, ov.s4, ov.s5, ov.s6, ov.s7 };
-        #pragma unroll
-        for (int nr = 0; nr < QRS_NR; ++nr) {
-            if (nr < nrv) {
-                const float8 av = fma(acc[nr * QRS_NGM + g], (float8)(dr[nr]), (float8)(bc[nr]));
-                const float v[8] = { av.s0, av.s1, av.s2, av.s3, av.s4, av.s5, av.s6, av.s7 };
-                const ulong col = (ulong)(row0 + nr * 8);
-                #pragma unroll
-                for (int m = 0; m < 8; ++m) {
-                    if (8 * g + m < nz) {
-                        dst[oa[m] + col] = intel_convert_bfloat16_as_ushort(v[m]);
+    _Pragma("unroll")
+    for (int g = 0; g < VNGM; ++g) {
+        if (g < ng) {
+            const ulong8 ov = vload8(0, oo + (ulong)ti * VTMM + 8 * g);
+            const ulong oa[8] = { ov.s0, ov.s1, ov.s2, ov.s3, ov.s4, ov.s5, ov.s6, ov.s7 };
+            _Pragma("unroll")
+            for (int nr = 0; nr < VNR; ++nr) {
+                if (nr < nrv) {
+                    const int ci = row0 + nr * 8;
+                    const float drv = dr[nr];
+                    const float bcv = (Bc != 0) ? Bc[ci] : 0.f;
+                    const float8 av = fma(acc[nr * VNGM + g], (float8)(drv), (float8)(bcv));
+                    const float v[8] = { av.s0, av.s1, av.s2, av.s3, av.s4, av.s5, av.s6, av.s7 };
+                    _Pragma("unroll")
+                    for (int m = 0; m < 8; ++m) {
+                        if (8 * g + m < nz) intel_sub_group_block_write_us(dst + oa[m] + (ulong)(r0 + nr * 8), intel_convert_bfloat16_as_ushort(v[m]));
                     }
                 }
             }
         }
     }
 }
-
 #endif  // XE_TARGET_DG2
