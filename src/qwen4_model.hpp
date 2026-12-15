@@ -637,7 +637,7 @@ public:
     ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_g12_  = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_   = nullptr;
-    ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_qh_ = nullptr; // T13 DG2 hoisted-Q variant (XE_QSA_QHOIST=1)
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_qh_ = nullptr; // T13 DG2 hoisted-Q variant (default ON; XE_QSA_QHOIST=0 disables)
     ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_g12_ = nullptr;
     ze_kernel_handle_t k_gdn_wy_prep_         = nullptr;
     ze_kernel_handle_t k_gdn_conv_wy_prep_    = nullptr;
@@ -699,7 +699,8 @@ public:
     ze_kernel_handle_t k_moe_w4a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile64_     = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile128_    = nullptr;
-    // T13 opt-in DG2 SG8 W3A8 tile kernels with 32-row weight-unpack reuse (XE_MOE_TILE_R32=1).
+    // T13 DG2 SG8 W3A8 tile kernels with 32-row weight-unpack reuse.
+    // Default ON on DG2; XE_MOE_TILE_R32=0 selects the legacy 8-row kernel.
     ze_kernel_handle_t k_moe_w3a8_tile64_r32_  = nullptr;
     ze_kernel_handle_t k_moe_w3a8_tile128_r32_ = nullptr;
     // Track 2: qwen4_moe_w4a8_gu_silu_had128_actq8[_i128|_i256|_i384] in slot I / 128 - 1 (I = 128..512).
@@ -1758,7 +1759,7 @@ private:
     // for it.
     ze_kernel_handle_t moe_tile_kernel(const Q4MoE& m, bool use_t128) const {
         if (m.bits == 3) {
-            static const bool tile_r32 = env_flag_on("XE_MOE_TILE_R32");
+            static const bool tile_r32 = env_flag_default_on("XE_MOE_TILE_R32");
             if (tile_r32 && l0_.arch_tag_ == "acm_g10") {
                 ze_kernel_handle_t kr = use_t128 ? k_moe_w3a8_tile128_r32_ : k_moe_w3a8_tile64_r32_;
                 if (kr != nullptr) return kr;

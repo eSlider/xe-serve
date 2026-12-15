@@ -6636,7 +6636,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         throw std::runtime_error("Fail-closed: QSA needs Hq = gqa * Hkv with 1 <= gqa <= 16 (Hq " + std::to_string(Hq) + ", Hkv " + std::to_string(Hkv) + ")");
     }
     const float scale = 1.0f / std::sqrt((float)D);
-    const bool qsa_qhoist = env_flag_on("XE_QSA_QHOIST") && l0_.arch_tag_ == "acm_g10" &&
+    const bool qsa_qhoist = env_flag_default_on("XE_QSA_QHOIST") && l0_.arch_tag_ == "acm_g10" &&
                             k_qsa_xmx_pre_v2_i8_qh_ != nullptr;
     ze_kernel_handle_t k_qsa_i8 = qsa_qhoist ? k_qsa_xmx_pre_v2_i8_qh_ : k_qsa_xmx_pre_v2_i8_;
     // K = INT8 / V = Manifold4b decode and verify rows (M <= step_decode_rows_), plus XE_K8V4_XMX_PREFILL=0 fallback,
