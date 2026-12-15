@@ -23,7 +23,7 @@ ctx=$(mktemp -d "${TMPDIR:-/tmp}/hc-dpas.XXXXXX")
 trap 'rm -rf "$ctx"' EXIT
 mkdir -p "$ctx/kernels"
 cp "$repo/kernels/qwen4_i8_tiers.cl" "$repo/kernels/dg2_block_io.h" "$repo/kernels/dg2_dpas.h" \
-   "$repo/kernels/dg2_hc_sg8.h" "$ctx/kernels/"
+   "$repo/kernels/dg2_hc_sg8.h" "$repo/kernels/dg2_lmh_sg8.h" "$ctx/kernels/"
 cp "$repo/tests/dg2_hc_dpas_oracle_host.cpp" "$repo/tests/Dockerfile.hc_dpas" "$ctx/"
 img=xe-hc-dpas:dg2
 docker build -q -f "$ctx/Dockerfile.hc_dpas" -t "$img" "$ctx" >/dev/null

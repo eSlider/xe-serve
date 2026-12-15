@@ -715,20 +715,22 @@ int main(int argc, char** argv) {
         std::printf("[T13 QSA indexer K_pool pack + packed score M=29 stride=512]\n");
         const int Gstride = ((stride + 31) / 32) * 32;
         std::vector<uint32_t> pk((size_t)8 * Gstride * 8, 0u);
+        void* diq2 = L0.alloc_dev(iq.size() * 2); L0.copy(diq2, iq.data(), iq.size() * 2);
+        void* dksrc2 = L0.alloc_dev(kp.size() * 2); L0.copy(dksrc2, kp.data(), kp.size() * 2);
+        void* dpos2 = L0.alloc_dev(pos.size() * 4); L0.copy(dpos2, pos.data(), pos.size() * 4);
         void* dpk = L0.alloc_dev(pk.size() * 4);
         ze_kernel_handle_t kpack = create_kernel("qwen4_qsa_indexer_kpool_pack_bf16");
         int gmax = max_g, gs = Gstride;
-        set_args(kpack, {{&dkp, 8}, {&dpk, 8}, {&gmax, 4}, {&gs, 4}});
+        set_args(kpack, {{&dksrc2, 8}, {&dpk, 8}, {&gmax, 4}, {&gs, 4}});
         check(zeKernelSetGroupSize(kpack, 256, 1, 1), "grp pack");
         ze_group_count_t gc_p{(uint32_t)((8LL * Gstride + 255) / 256), 1, 1};
         check(zeCommandListAppendLaunchKernel(L0.list, kpack, &gc_p, nullptr, 0, nullptr), "launch pack");
         L0.exec();
         zeKernelDestroy(kpack);
-        void* dkp2 = L0.alloc_dev(kp.size() * 2); L0.copy(dkp2, kp.data(), kp.size() * 2);
         void* ds2 = L0.alloc_dev((size_t)M * stride * 4);
         ze_kernel_handle_t kscore = create_kernel("qwen4_qsa_indexer_score_xmx_bf16_nb4_pk");
         int mrun2 = M, st2 = stride, gs2 = Gstride;
-        set_args(kscore, {{&diq, 8}, {&dpk, 8}, {&dp, 8}, {&ds2, 8}, {&mrun2, 4}, {&st2, 4}, {&gs2, 4}});
+        set_args(kscore, {{&diq2, 8}, {&dpk, 8}, {&dpos2, 8}, {&ds2, 8}, {&mrun2, 4}, {&st2, 4}, {&gs2, 4}});
         check(zeKernelSetGroupSize(kscore, 64, 1, 1), "grp pk score");
         ze_group_count_t gc2{(uint32_t)((stride + 255) / 256), (uint32_t)((M + 7) / 8), 1};
         check(zeCommandListAppendLaunchKernel(L0.list, kscore, &gc2, nullptr, 0, nullptr), "launch pk score");
@@ -741,7 +743,8 @@ int main(int argc, char** argv) {
         std::printf("  packed vs nb4 bit-diffs=%d/%zu\n", ndp, got.size());
         failures += ndp ? 1 : 0;
         zeKernelDestroy(kscore);
-        zeMemFree(L0.ctx, dpk); zeMemFree(L0.ctx, dkp2); zeMemFree(L0.ctx, ds2);
+        zeMemFree(L0.ctx, diq2); zeMemFree(L0.ctx, dksrc2); zeMemFree(L0.ctx, dpos2);
+        zeMemFree(L0.ctx, dpk); zeMemFree(L0.ctx, ds2);
     }
 
     // ================= 3. GDN WY prep (M=96, partial last chunk) =================
