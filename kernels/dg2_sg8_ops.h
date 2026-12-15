@@ -718,6 +718,86 @@ T6O_SG8 kernel void qwen4_dense_x4_i8_sg8_m64n128(
     }
 }
 
+// M=64 x N=128 dense W4A8 with 16 SG8 work-items (Local=128, 128-GRF):
+// each SG owns 8 N columns and 8 M=8 blocks (64 rows), so one unpacked W
+// block feeds 8 DPAS (2x M reuse vs m32n128) while keeping acc[8] at 64 GRF.
+// Grid: (ceil(M/64), N/128, 1), Local: (128,1,1).  Same K order and epilogue.
+T6O_SG8 kernel void qwen4_dense_x4_i8_sg8_m64n128_v2(
+    global const uint*   restrict wq,
+    global const ushort* restrict wu,
+    global const float*  restrict wd,
+    global const float*  restrict bias,
+    global const char*   restrict xq,
+    global const float*  restrict Sx,
+    global ushort*       restrict dst,
+    const int M, const int N, const int K, const int tp
+) {
+    const int lane = (int)get_sub_group_local_id();
+    const int sg = (int)get_sub_group_id();
+    const int lid = (int)get_local_id(0);
+    const int t0 = (int)get_group_id(0) * 64;
+    const int sg_col0 = ((int)get_group_id(1) * 16 + sg) * 8;
+    const int kblk = K >> 8;
+    int8 acc[8];
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) acc[g] = (int8)(0);
+    local uint A_slm[8][64][8] __attribute__((aligned(64)));
+    for (int kb = 0; kb < kblk; ++kb) {
+        const int jbase = kb * 8;
+        for (int i = lid; i < 1024; i += 128) {
+            const int sb = i >> 7;
+            const int off = i & 127;
+            const long src = ((long)(jbase + sb) * tp + t0) * 32;
+            ((local uint4*)A_slm)[i] = *((global const uint4*)(xq + src) + off);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll 1
+        for (int sb = 0; sb < 8; ++sb) {
+            const int j32 = jbase + sb;
+            const int sh = (j32 & 1) ? 8 : 0;
+            const int col = sg_col0 + lane;
+            const int n = min(col, N - 1);
+            const ushort u16 = wu[(long)(j32 >> 1) * N + n];
+            const int ul = (int)((u16 >> sh) & 0xFu) + 1;
+            const int uh = (int)((u16 >> (sh + 4)) & 0xFu) + 1;
+            const uint w0 = wq[(long)(4 * j32 + 0) * N + n];
+            const uint w1 = wq[(long)(4 * j32 + 1) * N + n];
+            const uint w2 = wq[(long)(4 * j32 + 2) * N + n];
+            const uint w3 = wq[(long)(4 * j32 + 3) * N + n];
+            const int8 bq = t6o_xb4_dec4_32(w0, w1, w2, w3, ul, uh);
+            #pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                const int8 av = as_int8(intel_sub_group_block_read8(
+                    (local const uint*)&A_slm[sb][g * 8][0]));
+                acc[g] = intel_sub_group_i8_i8_matrix_mad_k32(av, bq, acc[g]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    #pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        float8 sx_v = (float8)(0.0f);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int t = t0 + 8 * g + m;
+            sx_v[m] = (t < M) ? Sx[t] : 0.0f;
+        }
+        const int col = sg_col0 + lane;
+        if (col < N) {
+            const float dr = wd[col];
+            const float bc = (bias != 0) ? bias[col] : 0.0f;
+            const float8 fv = fma(convert_float8(acc[g]), sx_v * dr, bc);
+            const float v[8] = { fv.s0, fv.s1, fv.s2, fv.s3,
+                                 fv.s4, fv.s5, fv.s6, fv.s7 };
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const int t = t0 + 8 * g + m;
+                if (t < M) dst[(long)t * N + col] = t6o_f32_to_bf16(v[m]);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // XeBit4 dense decode/verify overrides (native SG8, replaces SG16 FMA shim
 // kernels under the same names; Xe2 definitions are guarded out on DG2).

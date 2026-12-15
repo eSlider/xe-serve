@@ -567,11 +567,11 @@ int main(int argc, char** argv) {
     }
 
     // ---- 5b. T14 XeBit4 dense prefill M/N-reuse variants (K=512) ----
-    for (int arm = 0; arm < 3; ++arm) {
-        const int M = (arm == 2) ? 65 : 37;
+    for (int arm = 0; arm < 4; ++arm) {
+        const int M = (arm >= 2) ? 65 : 37;
         const int N = (arm == 1) ? 256 : 128;
         const int K = 512;
-        const int tmm = (arm == 2) ? 64 : 32;
+        const int tmm = (arm >= 2) ? 64 : 32;
         const int tp = ((M + tmm - 1) / tmm) * tmm;
         std::vector<uint32_t> q((size_t)(K / 8) * N);
         std::vector<uint16_t> u((size_t)(K / 64) * N);
@@ -600,10 +600,10 @@ int main(int argc, char** argv) {
         int m = M, n = N, kk = K, tpp = tp;
         void *pq=dQ,*pu=dU,*pd=dDr,*pb=dB,*px=dXq,*ps=dSx,*py=dY;
         auto run = [&](const char* kname, uint32_t gx, uint32_t gy,
-                       std::vector<uint16_t>& out) {
+                       std::vector<uint16_t>& out, uint32_t lx = 64) {
             auto k = get_kernel(m_ops, kname,
                 {{&pq,8},{&pu,8},{&pd,8},{&pb,8},{&px,8},{&ps,8},{&py,8},
-                 {&m,4},{&n,4},{&kk,4},{&tpp,4}}, 64,1,1);
+                 {&m,4},{&n,4},{&kk,4},{&tpp,4}}, lx,1,1);
             ze_group_count_t gc{gx, gy, 1};
             check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), kname);
             D.exec();
@@ -613,9 +613,11 @@ int main(int argc, char** argv) {
         run("qwen4_dense_x4_i8_sg8_t32", (uint32_t)((M + 31) / 32), (uint32_t)((N + 63) / 64), Ybase);
         const char* kname = (arm == 0) ? "qwen4_dense_x4_i8_sg8_m32n128" :
                             (arm == 1) ? "qwen4_dense_x4_i8_sg8_m32n256" :
-                                         "qwen4_dense_x4_i8_sg8_m64n128";
+                            (arm == 2) ? "qwen4_dense_x4_i8_sg8_m64n128" :
+                                         "qwen4_dense_x4_i8_sg8_m64n128_v2";
         run(kname,
-            (uint32_t)((M + tmm - 1) / tmm), (uint32_t)(N / 128), Ynew);
+            (uint32_t)((M + tmm - 1) / tmm), (uint32_t)(N / 128), Ynew,
+            arm == 3 ? 128u : 64u);
         int bdiff = 0;
         for (size_t i = 0; i < Ynew.size(); ++i) if (Ynew[i] != Ybase[i]) ++bdiff;
         std::printf("[T14 dense %s M=%d N=%d K=512] bit-exact vs t32 diffs=%d\n",
