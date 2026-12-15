@@ -1503,7 +1503,7 @@ pre-existing and not a T18 regression).
 ## T19 (#116): continuous DG2 optimization loop (batches 1–3)
 
 All changes are opt-in or validated defaults on local A770M (`card1`/`renderD129`, pci 0x5690, acm_g10),
-Docker only, one GPU client, `arc-xe` stopped, remote untouched. Kernel pack unchanged from T18
+Docker only, one GPU client, no remote hosts used. Kernel pack unchanged from T18
 (`bmg_g21,bmg_g31,acm_g10`, Xe2 strict 0-spill; `qwen4_dg2_sg8` 15/15 acm_g10 0-spill).
 
 ### Accepted changes
@@ -1583,8 +1583,8 @@ partial and DFlash; plain 8000 chunk1024 greedy salts match baseline (`3213400ef
 
 ## T20 (#119): long-context (128K/200K) DFlash, static KV and MoE slab split
 
-Local A770M (`card1`/`renderD129`, pci 0x5690, `acm_g10`), Docker only, one GPU client,
-`arc-xe` stopped, remote `naj-arc` untouched. Prompts are deterministic 131,000/65,000/32,500/200,000-token
+Local A770M (`card1`/`renderD129`, pci 0x5690, `acm_g10`), Docker only, one GPU client, no
+remote hosts used. Prompts are deterministic 131,000/65,000/32,500/200,000-token
 windows from the local corpus pool; real sampling `T=1.0, top_p=0.95, top_k=20, seed=42`, max_tokens=32,
 cold `cache_n=0` except the explicit snapshot-hit rows. Kernel pack unchanged from T18.
 
