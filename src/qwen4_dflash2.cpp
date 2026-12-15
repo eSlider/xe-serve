@@ -24,6 +24,18 @@ namespace xe2 {
 namespace {
 
 static constexpr int kIngestChunkRows = 256; // bounded prefill-ingest scratch chunk (saves ~60-180 MiB VRAM)
+// DG2 fallback W8A8 ingest scratch can cover a whole 1024-row prefill chunk when the configured chunk is that large;
+// fewer host syncs and one command list for the last chunk (opt-in env for A/B, 256 restores the old cap).
+static int q4df_ingest_rows(int max_batch, bool use_i8) {
+    static const int env_cap = []() {
+        const char* e = std::getenv("XE_DFLASH_INGEST_ROWS");
+        if (e == nullptr || *e == '\0') return 1024;
+        const int v = std::atoi(e);
+        return (v >= 256 && v <= 2048) ? v : 1024;
+    }();
+    const int cap = use_i8 ? env_cap : kIngestChunkRows;
+    return (int)std::min<size_t>((size_t)std::max(1, max_batch), (size_t)cap);
+}
 
 [[noreturn]] void df_fail(const std::string& why) {
     throw std::runtime_error("DFlash2 (Qwen4): " + why + " (fail-closed)");
@@ -2051,7 +2063,7 @@ void Qwen4DFlash2Drafter::RankCtx::alloc_scratch() {
     const size_t Hq = (size_t)d_.tp_plan_.num_heads_local;
     const size_t q_dim = Hq * 128, kv_dim = (size_t)d_.tp_plan_.kv_dim_local;
     const size_t conv_n = 4 * (H / (size_t)cfg.conv_group_size);
-    const size_t ingest_rows = std::min((size_t)target_.max_batch_, (size_t)kIngestChunkRows);
+    const size_t ingest_rows = (size_t)q4df_ingest_rows(target_.max_batch_, d_.use_ingest_i8_);
     const size_t tk = (size_t)cfg.selector_top_k;
     const size_t B = (size_t)d_.scratch_rows_;
 
@@ -2626,7 +2638,8 @@ void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
         // out in one command list (launch_i8_dpas slices B internally), and the prefill scratch is sized for
         // kIngestChunkRows rows, so a 256-row slice avoids the per-8-row host sync without changing math.
         static const bool batch_ingest = env_switch_default("XE_DFLASH_INGEST_BATCH", true);
-        const int step = (slice_i8_fallback && !batch_ingest) ? kDraftSliceRows : kIngestChunkRows;
+        const int fallback_step = q4df_ingest_rows(target_.max_batch_, use_ingest_i8_);
+        const int step = (slice_i8_fallback && !batch_ingest) ? kDraftSliceRows : fallback_step;
         const bool uses_args = use_ingest_i8_ || kv_i8_;
         if (uses_args) {
             for (auto& rk : ranks_) rk->l0_.wait_submission(rk->ingest_seq_);
@@ -2920,24 +2933,55 @@ void Qwen4DFlash2Drafter::RankCtx::launch_i8_dpas(const Q4Linear& w_i8, void* y,
             return;
         }
     }
-    for_each_row_slice(B, [&](int r0, int m) {
-        void* xi = static_cast<int8_t*>(d_xi8_) + (size_t)r0 * K;
-        void* sx = static_cast<float*>(d_xsx_) + r0;
-        void* ys = static_cast<uint16_t*>(y) + (size_t)r0 * N;
-        if (!d_.use_fast_proj_) {
-            l0_.launch(k_i8_dpas_, (uint32_t)(N / 16), 1, 1, (K >= 4096) ? 256u : 128u, 1, 1,
-                       xi, sx, w_i8.q_pack, w_i8.d_row, ys, m, N, K);
-        } else if (N >= 4096) {
-            l0_.launch(k_i8_dpas_nosplit_, (uint32_t)((N + 127) / 128), 1, 1, 128, 1, 1,
-                       xi, sx, w_i8.q_pack, w_i8.d_row, ys, m, N, K);
-        } else if (N >= 1024) {
-            l0_.launch(k_i8_dpas_ks8_, (uint32_t)((N + 31) / 32), 1, 1, 256, 1, 1,
-                       xi, sx, w_i8.q_pack, w_i8.d_row, ys, m, N, K);
-        } else {
-            l0_.launch(k_i8_dpas_ks16_, (uint32_t)(N / 16), 1, 1, 256, 1, 1,
-                       xi, sx, w_i8.q_pack, w_i8.d_row, ys, m, N, K);
+    auto launch8_range = [&](int base, int count) {
+        for_each_row_slice(count, [&](int ro, int m) {
+            const int r0 = base + ro;
+            void* xi = static_cast<int8_t*>(d_xi8_) + (size_t)r0 * K;
+            void* sx = static_cast<float*>(d_xsx_) + r0;
+            void* ys = static_cast<uint16_t*>(y) + (size_t)r0 * N;
+            if (!d_.use_fast_proj_) {
+                l0_.launch(k_i8_dpas_, (uint32_t)(N / 16), 1, 1, (K >= 4096) ? 256u : 128u, 1, 1,
+                           xi, sx, w_i8.q_pack, w_i8.d_row, ys, m, N, K);
+            } else if (N >= 4096) {
+                l0_.launch(k_i8_dpas_nosplit_, (uint32_t)((N + 127) / 128), 1, 1, 128, 1, 1,
+                           xi, sx, w_i8.q_pack, w_i8.d_row, ys, m, N, K);
+            } else if (N >= 1024) {
+                l0_.launch(k_i8_dpas_ks8_, (uint32_t)((N + 31) / 32), 1, 1, 256, 1, 1,
+                           xi, sx, w_i8.q_pack, w_i8.d_row, ys, m, N, K);
+            } else {
+                l0_.launch(k_i8_dpas_ks16_, (uint32_t)(N / 16), 1, 1, 256, 1, 1,
+                           xi, sx, w_i8.q_pack, w_i8.d_row, ys, m, N, K);
+            }
+        });
+    };
+    // Prefill/ingest B > 16: run full 16-row blocks through the single-pass m16 kernels (half the launches and
+    // half the weight reads of 8-row slices; same kb-ascending int32 sums per row, bit-exact with m8 slices).
+    static const bool ingest_m16 = []() {
+        const char* e = std::getenv("XE_DFLASH_INGEST_M16");
+        return !(e != nullptr && std::string(e) == "0");
+    }();
+    if (ingest_m16 && B > 16 && d_.m16_proj_ && d_.use_fast_proj_ &&
+        k_i8_dpas_m16_nosplit_ != nullptr && k_i8_dpas_m16_ks8_ != nullptr && k_i8_dpas_m16_ks16_ != nullptr) {
+        const int full16 = (B / 16) * 16;
+        for (int r0 = 0; r0 < full16; r0 += 16) {
+            void* xi = static_cast<int8_t*>(d_xi8_) + (size_t)r0 * K;
+            void* sx = static_cast<float*>(d_xsx_) + r0;
+            void* ys = static_cast<uint16_t*>(y) + (size_t)r0 * N;
+            if (N >= 4096) {
+                l0_.launch(k_i8_dpas_m16_nosplit_, (uint32_t)((N + 127) / 128), 1, 1, 128, 1, 1,
+                           xi, sx, w_i8.q_pack, w_i8.d_row, ys, 16, N, K);
+            } else if (N >= 1024) {
+                l0_.launch(k_i8_dpas_m16_ks8_, (uint32_t)((N + 31) / 32), 1, 1, 256, 1, 1,
+                           xi, sx, w_i8.q_pack, w_i8.d_row, ys, 16, N, K);
+            } else {
+                l0_.launch(k_i8_dpas_m16_ks16_, (uint32_t)(N / 16), 1, 1, 256, 1, 1,
+                           xi, sx, w_i8.q_pack, w_i8.d_row, ys, 16, N, K);
+            }
         }
-    });
+        if (full16 < B) launch8_range(full16, B - full16);
+        return;
+    }
+    launch8_range(0, B);
 }
 
 // y[B, N] = x[B, K] W^T. INT8 path: per-row INT8 activations, then XMX i8 DPAS with exact int32 sums.
