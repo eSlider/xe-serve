@@ -4278,10 +4278,29 @@ private:
                     }
                     is_last = (j->prefill_pos + ch == n_prompt);
                     for (int k = 0; k < ch; ++k) pos_buf[k] = j->prefill_pos + k;
+                    int lm_done = 0;
                     if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                        // Single-job full-res plain prefill: group multiple --prefill-chunk chunks in the
+                        // layer-major path so resident MoE expert weights are read once per group instead
+                        // of once per 512-row chunk. Falls back to the normal chunk path when ineligible.
+                        if (active.size() == 1 && j->cached_tokens == 0 && !j->mtp_ready && !j->dflash &&
+                            j->tier2.system_len == 0 && j->vision.keys.empty() && !j->vision.context.active() &&
+                            engine_.can_layer_major_prefill() && !engine_.has_loop_adapter()) {
+                            const int lm_rem = n_prompt - j->prefill_pos;
+                            int lm_tok = 0;
+                            lm_done = engine_.forward_prefill_layer_major(
+                                &j->req.prompt_ids[j->prefill_pos], j->prefill_pos, lm_rem, prefill_chunk_,
+                                &lm_tok, /*compute_lm_head=*/true, nullptr, /*compute_topk=*/true,
+                                [&]() { return j->cancelled.load(std::memory_order_relaxed); }, /*feed_mtp=*/false);
+                            if (lm_done > 0) {
+                                ch = lm_done;
+                                is_last = (j->prefill_pos + ch == n_prompt);
+                                if (is_last) out_tok = lm_tok;
+                            }
+                        }
                         // Only issue a hint when this text prompt is the sole active job.
                         // The normal chunk plan remains authoritative on the next iteration.
-                        if (engine_.scheduler_ple_hint_ && active.size() == 1 && !is_last &&
+                        if (lm_done <= 0 && engine_.scheduler_ple_hint_ && active.size() == 1 && !is_last &&
                             ch > engine_.max_decode_batch_ && !j->dflash && !j->vision.context.active() &&
                             j->vision.keys.empty() && engine_.moe_slots_ == 0 && !engine_.has_loop_adapter()) {
                             const int next_pos = j->prefill_pos + ch;
@@ -4292,8 +4311,10 @@ private:
                                 engine_.set_next_prefill_hint(j->req.prompt_ids.data(), n_prompt, next_pos, next_m);
                         }
                     }
-                    engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
-                                          is_last ? &out_tok : nullptr, is_last, nullptr, false);
+                    if (lm_done <= 0) {
+                        engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
+                                              is_last ? &out_tok : nullptr, is_last, nullptr, false);
+                    }
                 }
                 if (auto* df = j->dflash) {
                     const int end = j->prefill_pos + ch;
@@ -4952,9 +4973,13 @@ static int run_qwen4_session(EngineT& engine,
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> mtp_tok_buf(std::max(prefill_chunk, 16));
     const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens, image_keys);
+    // Layer-major grouping is bit-exact with chunk-major and skips mid-prompt snapshot points;
+    // allow it with the prefix cache only when this request has none (system split, ladder, tail).
+    const bool lm_no_mid_snap = !pc_on ||
+        (plan.system_len == 0 && plan.split_at == 0 && !plan.tail_on && plan.next_ladder >= n_prompt);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
-        if (prefill_layer_slice == 0 && engine.can_layer_major_prefill() && !(vision && vision->context.active()) && !pc_on) {
+        if (prefill_layer_slice == 0 && engine.can_layer_major_prefill() && !(vision && vision->context.active()) && lm_no_mid_snap) {
             const int lm_n = n_prompt - pos;
             const bool lm_want_lm = true;
             const bool want_full_logits = (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
@@ -4994,6 +5019,7 @@ static int run_qwen4_session(EngineT& engine,
                     engine.mtp_forward(&first_tok, &mtp_last_pos, 1, /*from_target_h=*/true, nullptr,
                                        /*compute_lm_head=*/false, /*compute_topk=*/false);
                 }
+                if (pc_on) checkpoint.save(pos, engine, use_mtp, first_tok);
                 break;
             }
         }

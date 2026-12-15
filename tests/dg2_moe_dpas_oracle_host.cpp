@@ -351,6 +351,17 @@ bool run_tile_case(Dev& D, const char* kname, int tile_sz, int P, int E, int N, 
         td.tiles.push_back(sent_rows);
     }
     const int rows_alloc = P + sent_rows;
+    const bool is_pk = (std::strstr(kname, "_pk") != nullptr);
+    std::vector<int> toff;
+    size_t pad_rows = 0;
+    if (is_pk) {
+        toff.assign((size_t)nt, 0);
+        for (int t = 0; t < nt; ++t) {
+            toff[(size_t)t] = (int)pad_rows;
+            const int tlen = td.tiles[3 * t + 2];
+            pad_rows += (size_t)(((tlen + 7) / 8) * 8);
+        }
+    }
 
     const int w_rows = (K / 32) * 3;
     const int k64 = K / 64;
@@ -418,6 +429,8 @@ bool run_tile_case(Dev& D, const char* kname, int tile_sz, int P, int E, int N, 
     void* pTiles = D.alloc(td.tiles.size() * 4);
     void* pNt = D.alloc(4);
     void* pC = D.alloc((size_t)rows_alloc * N * 2);
+    void* pToff = is_pk ? D.alloc((size_t)nt * 4) : nullptr;
+    void* pPacked = is_pk ? D.alloc(std::max<size_t>(1, pad_rows) * (size_t)K) : nullptr;
     std::memcpy(pXi, Xi8.data(), Xi8.size());
     std::memcpy(pSx, Sx.data(), Sx.size() * 4);
     std::memcpy(pW, W.data(), W.size() * 4);
@@ -427,14 +440,23 @@ bool run_tile_case(Dev& D, const char* kname, int tile_sz, int P, int E, int N, 
     if (use_perm) std::memcpy(pPerm, perm.data(), perm.size() * 4);
     std::memcpy(pTiles, td.tiles.data(), td.tiles.size() * 4);
     std::memcpy(pNt, ntiles.data(), 4);
+    if (is_pk) {
+        std::memcpy(pToff, toff.data(), toff.size() * 4);
+        ze_kernel_handle_t pk = D.kernel("qwen4_moe_pack_a8_tiles_pk");
+        D.launch(pk, 256, (uint32_t)nt, 16, {pXi, pTiles, pToff, pPacked}, {K, nt, E});
+        zeKernelDestroy(pk);
+    }
 
     ze_kernel_handle_t k = D.kernel(kname);
     const uint32_t cols = (std::string(kname).find("tile128") != std::string::npos) ? 128u : 64u;
     (void)cols;
     const uint32_t gx = (uint32_t)(nt * ((N + 255) / 256));
-    const std::vector<const void*> ptrs = {pXi, pSx, pW, pU, pD, pB, pPerm, pTiles, pNt, pC};
+    const uint32_t lx_tile = 128u;
+    const std::vector<const void*> ptrs = is_pk
+        ? std::vector<const void*>{pPacked, pSx, pW, pU, pD, pB, pPerm, pTiles, pToff, pNt, pC}
+        : std::vector<const void*>{pXi, pSx, pW, pU, pD, pB, pPerm, pTiles, pNt, pC};
     const std::vector<int> ints = {P, N, K, E};
-    D.launch(k, 128, gx, 1, ptrs, ints);
+    D.launch(k, lx_tile, gx, 1, ptrs, ints);
 
     const uint16_t* got = (const uint16_t*)pC;
     CaseStats st;
@@ -467,6 +489,8 @@ bool run_tile_case(Dev& D, const char* kname, int tile_sz, int P, int E, int N, 
     zeMemFree(D.ctx, pXi); zeMemFree(D.ctx, pSx); zeMemFree(D.ctx, pW); zeMemFree(D.ctx, pU);
     zeMemFree(D.ctx, pD); zeMemFree(D.ctx, pB); if (pPerm) zeMemFree(D.ctx, pPerm);
     zeMemFree(D.ctx, pTiles); zeMemFree(D.ctx, pNt); zeMemFree(D.ctx, pC);
+    if (pToff) zeMemFree(D.ctx, pToff);
+    if (pPacked) zeMemFree(D.ctx, pPacked);
     return ok;
 }
 
@@ -502,6 +526,17 @@ bool run_fused_case(Dev& D, const char* kname, int I, int tile_sz, int P, int E,
     }
     const int nt = (int)td.tiles.size() / 3;
     std::vector<int> ntiles = {nt};
+    const bool is_pk = (std::strstr(kname, "_pk") != nullptr);
+    std::vector<int> toff;
+    size_t pad_rows = 0;
+    if (is_pk) {
+        toff.assign((size_t)nt, 0);
+        for (int t = 0; t < nt; ++t) {
+            toff[(size_t)t] = (int)pad_rows;
+            const int tlen = td.tiles[3 * t + 2];
+            pad_rows += (size_t)(((tlen + 7) / 8) * 8);
+        }
+    }
     const int N2 = 2 * I;
     const int w_rows = (K / 32) * 3;
     const int k64 = K / 64;
@@ -598,8 +633,12 @@ bool run_fused_case(Dev& D, const char* kname, int I, int tile_sz, int P, int E,
     void* pSigns = D.alloc(Signs.size());
     void* pTiles = D.alloc(td.tiles.size() * 4);
     void* pNt = D.alloc(4);
-    void* pOutXi = D.alloc((size_t)P * I);
+    const size_t out_xi_bytes = is_pk ? std::max<size_t>((size_t)P, pad_rows) * (size_t)I
+                                       : (size_t)P * I;
+    void* pOutXi = D.alloc(out_xi_bytes);
     void* pOutSx = D.alloc((size_t)P * 4);
+    void* pToff = is_pk ? D.alloc((size_t)nt * 4) : nullptr;
+    void* pPacked = is_pk ? D.alloc(std::max<size_t>(1, pad_rows) * (size_t)K) : nullptr;
     std::memcpy(pXi, Xi8.data(), Xi8.size());
     std::memcpy(pSx, Sx.data(), Sx.size() * 4);
     std::memcpy(pW, W.data(), W.size() * 4);
@@ -609,16 +648,50 @@ bool run_fused_case(Dev& D, const char* kname, int I, int tile_sz, int P, int E,
     std::memcpy(pSigns, Signs.data(), Signs.size());
     std::memcpy(pTiles, td.tiles.data(), td.tiles.size() * 4);
     std::memcpy(pNt, ntiles.data(), 4);
+    if (is_pk) {
+        std::memcpy(pToff, toff.data(), toff.size() * 4);
+        ze_kernel_handle_t pk = D.kernel("qwen4_moe_pack_a8_tiles_pk");
+        D.launch(pk, 256, (uint32_t)nt, 16, {pXi, pTiles, pToff, pPacked}, {K, nt, E});
+        zeKernelDestroy(pk);
+    }
 
     ze_kernel_handle_t k = D.kernel(kname);
     const uint32_t lx = 256u;
     const uint32_t gx = (uint32_t)(nt * 2);
-    const std::vector<const void*> ptrs = {pXi, pSx, pW, pU, pD, pB, pSigns, pTiles, pNt, pOutXi, pOutSx};
+    const std::vector<const void*> ptrs = is_pk
+        ? std::vector<const void*>{pPacked, pSx, pW, pU, pD, pB, pSigns, pTiles, pToff, pNt, pOutXi, pOutSx}
+        : std::vector<const void*>{pXi, pSx, pW, pU, pD, pB, pSigns, pTiles, pNt, pOutXi, pOutSx};
     const std::vector<int> ints = {P, K, E};
     D.launch(k, lx, gx, 1, ptrs, ints);
 
     const int8_t* gq = (const int8_t*)pOutXi;
     const float* gsx = (const float*)pOutSx;
+    std::vector<int> row_t, row_r;
+    if (is_pk) {
+        row_t.assign((size_t)P, -1);
+        row_r.assign((size_t)P, -1);
+        for (int t = 0; t < nt; ++t) {
+            const int et = td.tiles[3 * t + 0];
+            if (et < 0 || et >= E) continue;
+            const int stt = td.tiles[3 * t + 1];
+            const int lnt = td.tiles[3 * t + 2];
+            for (int r = 0; r < lnt && stt + r < P; ++r) {
+                row_t[(size_t)(stt + r)] = t;
+                row_r[(size_t)(stt + r)] = r;
+            }
+        }
+    }
+    auto get_gq = [&](int p, int k2) -> int8_t {
+        if (!is_pk) return gq[(size_t)p * I + k2];
+        const int t = row_t[(size_t)p];
+        if (t < 0) return 0;
+        const int rr = row_r[(size_t)p];
+        const int rb = rr >> 3, m = rr & 7;
+        const int k32 = k2 >> 5, l = (k2 & 31) >> 2;
+        const long off = ((long)(toff[(size_t)t] + rb * 8)) * I +
+                         (long)k32 * 256 + m * 32 + l * 4 + (k2 & 3);
+        return gq[off];
+    };
     CaseStats st;
     double max_sx_rel = 0.0;
     int bad_sx = 0;
@@ -628,16 +701,17 @@ bool run_fused_case(Dev& D, const char* kname, int I, int tile_sz, int P, int E,
         max_sx_rel = std::max(max_sx_rel, srel);
         if (srel > 0.02) bad_sx++;
         for (int k2 = 0; k2 < I; ++k2) {
-            const double gval = (double)gq[(size_t)p * I + k2] * (double)gsx[p];
+            const int8_t gqk = get_gq(p, k2);
+            const double gval = (double)gqk * (double)gsx[p];
             const double rval = (double)ref_q[(size_t)p * I + k2] * (double)ref_sx[p];
             const double ad = std::fabs(gval - rval);
             const double denom = std::fmax(std::fabs(rval), 1.0);
             st.max_abs = std::max(st.max_abs, ad);
             st.max_rel = std::max(st.max_rel, ad / denom);
-            if (gq[(size_t)p * I + k2] == ref_q[(size_t)p * I + k2]) st.exact++;
+            if (gqk == ref_q[(size_t)p * I + k2]) st.exact++;
             if (ad > 0.05 * denom + 2.0) {
                 if (st.bad < 3) std::printf("  mismatch p=%d k=%d exp_q=%d got_q=%d exp_sx=%g got_sx=%g\n",
-                                            p, k2, (int)ref_q[(size_t)p * I + k2], (int)gq[(size_t)p * I + k2],
+                                            p, k2, (int)ref_q[(size_t)p * I + k2], (int)gqk,
                                             ref_sx[p], gsx[p]);
                 st.bad++;
             }
@@ -657,6 +731,8 @@ bool run_fused_case(Dev& D, const char* kname, int I, int tile_sz, int P, int E,
     zeMemFree(D.ctx, pXi); zeMemFree(D.ctx, pSx); zeMemFree(D.ctx, pW); zeMemFree(D.ctx, pU);
     zeMemFree(D.ctx, pD); zeMemFree(D.ctx, pB); zeMemFree(D.ctx, pSigns);
     zeMemFree(D.ctx, pTiles); zeMemFree(D.ctx, pNt); zeMemFree(D.ctx, pOutXi); zeMemFree(D.ctx, pOutSx);
+    if (pToff) zeMemFree(D.ctx, pToff);
+    if (pPacked) zeMemFree(D.ctx, pPacked);
     return ok;
 }
 
@@ -1234,10 +1310,15 @@ int main(int argc, char** argv) {
     run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile64_bf16_r32", 64, 50, 4, 300, 64, true, 0, true, true, false));
     run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile128_bf16_r32", 128, 120, 4, 520, 128, true, 0, true, true, false));
     run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile128_bf16_r32", 128, 512, 4, 260, 256, false, 1, true, true, false));
+    run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile128_bf16_r32_pk", 128, 120, 4, 520, 128, true, 0, true, true, false));
+    run(run_tile_case(D, "qwen4_moe_w3a8_dpas_tile128_bf16_r32_pk", 128, 512, 4, 260, 256, false, 1, true, true, false));
 
     std::printf("\n==== DG2 SG8 MoE W3A8 fused gate_up+SiLU+Had128+actq8 oracle ====\n");
     run(run_fused_case(D, "qwen4_moe_w3a8_gu_silu_had128_actq8_i512", 512, 64, 29, 8, 2048, 0, true));
     run(run_fused_case(D, "qwen4_moe_w3a8_gu_silu_had128_actq8_i512", 512, 64, 47, 4, 192, 0, false));
+    run(run_fused_case(D, "qwen4_moe_w3a8_gu_silu_had128_actq8_i512_pk", 512, 64, 29, 8, 2048, 0, false));
+    run(run_fused_case(D, "qwen4_moe_w3a8_gu_silu_had128_actq8_i512_pk", 512, 64, 47, 4, 192, 0, false));
+    run(run_fused_case(D, "qwen4_moe_w3a8_gu_silu_had128_actq8_i512_pk", 512, 128, 160, 4, 256, 0, false));
     // vr > 32 exercises the two-half path (rows 32..63 then 0..31).
     run(run_fused_case(D, "qwen4_moe_w3a8_gu_silu_had128_actq8_i640", 640, 64, 37, 4, 128, 0, false));
     run(run_fused_case(D, "qwen4_moe_w3a8_gu_silu_had128_actq8_i640", 640, 64, 9, 4, 512, 0, false));
