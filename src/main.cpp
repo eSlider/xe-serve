@@ -10272,12 +10272,16 @@ static int run_main(int argc, char** original_argv) {
             // near-tie greedy token on a long prompt, so keep it opt-in (--prefill-chunk 2048).
             const char* ac = std::getenv("XE_QWEN4_AUTO_CHUNK");
             const bool auto_on = !(ac != nullptr && std::string(ac) == "0");
-            if (auto_on && dflash_dir.empty() && moe_cache.enabled && max_seq <= 8192 && no_vision &&
-                l0.total_vram_bytes_ >= (15ULL << 30) + (64ULL << 20) && l0.total_vram_bytes_ < (20ULL << 30) &&
-                (chunk == 512 || prefill_chunk == 0)) {
-                chunk = 1024;
-                std::fprintf(stderr, "[Qwen4] Plain full-res: raising prefill chunk %d -> 1024 (phase scratch savings)\n",
-                             prefill_chunk > 0 ? prefill_chunk : 1024);
+            if (auto_on && dflash_dir.empty() && moe_cache.enabled && no_vision &&
+                l0.total_vram_bytes_ >= (15ULL << 30) + (64ULL << 20) && l0.total_vram_bytes_ < (20ULL << 30)) {
+                if (max_seq <= 8192 && (chunk == 512 || prefill_chunk == 0)) {
+                    chunk = 1024;
+                    std::fprintf(stderr, "[Qwen4] Plain full-res: raising prefill chunk %d -> 1024 (phase scratch savings)\n",
+                                 prefill_chunk > 0 ? prefill_chunk : 1024);
+                } else if (max_seq > 8192 && prefill_chunk == 0 && chunk == 1024) {
+                    chunk = 2048;
+                    std::fprintf(stderr, "[Qwen4] Partial/131K: raising default prefill chunk 1024 -> 2048 (phase scratch savings)\n");
+                }
             }
         }
         if (moe_cache.enabled) {
