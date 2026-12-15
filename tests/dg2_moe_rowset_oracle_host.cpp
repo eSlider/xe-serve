@@ -329,7 +329,8 @@ void silu_quant_ref(const uint16_t* GU, const int8_t* signs, int P, int I, int t
 struct Weights {
     int E = 0, N = 0, K = 0;
     bool has_bias = false;
-    std::vector<uint32_t> q, u;
+    std::vector<uint32_t> q;
+    std::vector<uint16_t> u;
     std::vector<float> d, bias;
     std::vector<int8_t> dec;  // [E][K/32][N][32]
     void make(Rng& rng, int e_, int n_, int k_, bool bias_on) {
@@ -528,6 +529,58 @@ struct Kernels {
 Kernels g_k{};
 
 int g_fail = 0, g_total = 0;
+
+// Chunked layer-major calls pass local activation rows with a non-zero global
+// output column tok0: X row 0 maps to xq/xd column tok0.
+void run_quant_tok0_case(Dev& D) {
+    ++g_total;
+    Rng rng;
+    const int K = 512, n = 17, tok0 = 32;
+    const int tpc = ((tok0 + n + 31) / 32) * 32;
+    std::vector<int8_t> signs((size_t)K);
+    for (auto& s : signs) s = (rng.next() & 1u) ? 1 : -1;
+    std::vector<uint16_t> X((size_t)n * K);
+    for (auto& x : X) x = f2bf(0.5f * rng.sym());
+    void* pX = D.alloc(X.size() * 2);
+    void* pSigns = D.alloc(signs.size());
+    void* pXq = D.alloc((size_t)K * tpc);
+    void* pXd = D.alloc((size_t)(K / 256) * tpc * 4);
+    std::memcpy(pX, X.data(), X.size() * 2);
+    std::memcpy(pSigns, signs.data(), signs.size());
+    const uint32_t lx = (uint32_t)((K / 128) * 8);
+    D.launch(g_k.quant, lx, (uint32_t)n, 1,
+             {PA(pX), PA(pSigns), PA(pXq), PA(pXd), IA(K), IA(tpc), IA(tok0)});
+    std::vector<int8_t> rq;
+    std::vector<float> rd;
+    quant_ref(X.data(), signs.data(), n, K, rq, rd);
+    const int tpc_ref = ((n + 31) / 32) * 32;
+    size_t bad = 0, exact = 0, total = 0;
+    for (int kb = 0; kb < K / 256; ++kb) {
+        for (int c = 0; c < n; ++c) {
+            const int gc = tok0 + c;
+            const float gs = ((const float*)pXd)[(size_t)kb * tpc + gc];
+            const float rs = rd[(size_t)kb * tpc_ref + c];
+            if (std::fabs((double)gs - (double)rs) > 0.02 * std::fmax(std::fabs((double)rs), 1e-12)) ++bad;
+            for (int k = 0; k < 256; ++k) {
+                const int gidx = kb * 256 + k;
+                const int j32 = gidx / 32, off = gidx & 31;
+                const int gq = (int)((const int8_t*)pXq)[((size_t)j32 * tpc + gc) * 32 + off];
+                const int rq_ = (int)rq[((size_t)j32 * tpc_ref + c) * 32 + off];
+                const double gv = (double)gq * (double)gs, rv = (double)rq_ * (double)rs;
+                if (std::fabs(gv - rv) > 0.05 * std::fmax(std::fabs(rv), 1.0) + 2.0) ++bad;
+                if (gq == rq_) ++exact;
+                ++total;
+            }
+        }
+    }
+    const bool ok = (bad == 0);
+    std::printf("  %-18s K=%d rows=%d tok0=%d tpc=%d q_exact=%d%% %s\n",
+                "quant_tok0", K, n, tok0, tpc,
+                (int)(exact * 100 / std::max<size_t>(total, 1)), ok ? "PASS" : "FAIL");
+    if (!ok) ++g_fail;
+    zeMemFree(D.ctx, pX); zeMemFree(D.ctx, pSigns); zeMemFree(D.ctx, pXq); zeMemFree(D.ctx, pXd);
+}
+
 void run_case(Dev& D, const std::string& name, int M, int topk, int E, int N, int K,
               bool bias_on, bool inject_invalid, bool pair_columns) {
     ++g_total;
@@ -788,6 +841,7 @@ int main(int argc, char** argv) {
     run_case(D, "tail_M2048",  2048, 8, 8,  16,   256, false, true,  false);
 
     run_two_stage_case(D, 64, 2, 4, 256, 64, true);
+    run_quant_tok0_case(D);
 
     std::printf("\n==== SUMMARY ====\n%d/%d cases FAILED\n", g_fail, g_total);
     return g_fail ? 1 : 0;
