@@ -266,6 +266,7 @@ SUITES = [
     py("test_xe_release_bench"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
+    py("test_dg2_t13_layout_cpu"),  # T13 DG2 prefill layouts (indexer pack, HC Xn recompute, W3A8 r32, Q hoist)
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
