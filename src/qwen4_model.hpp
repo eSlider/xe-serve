@@ -512,6 +512,7 @@ public:
     ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk4_m8_  = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk4_m8 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk4_m16_ = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk4_m16 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8g32_pre_s16_      = nullptr; // qwen4_hc_down_w8g32_pre_s16 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_m32n32_   = nullptr; // T14 DG2 HC down 32x32 M/N-reuse (256-GRF)
     ze_kernel_handle_t k_hc_comb_norm_inj_inv_       = nullptr; // T13 DG2 SG8 HC combine with inv_o output (XE_HC_TRAFFIC)
     ze_kernel_handle_t k_hc_down_w8g32_pre_s16_xn_   = nullptr; // T13 DG2 SG8 HC down recomputing Xn (XE_HC_TRAFFIC)
     ze_kernel_handle_t k_hc_up_w8g32_pre_v3_xn_      = nullptr; // T13 DG2 SG8 HC up recomputing Xn (XE_HC_TRAFFIC)
@@ -519,7 +520,8 @@ public:
     ze_kernel_handle_t k_hc_up_w8g32_pre_v3_         = nullptr; // qwen4_hc_up_w8g32_pre_v3 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m64_n64_  = nullptr; // qwen4_hc_down_w8g32_pre_m64_n64 (256-GRF, 0-spill, bit-exact 64M)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n256_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n256 (256-GRF, 0-spill, SK=2 32Mx256N)
-    ze_kernel_handle_t k_hc_up_w8g32_pre_m64_        = nullptr; // qwen4_hc_up_w8g32_pre_m64 (256-GRF, 0-spill, bit-exact 64M x 64H)
+    ze_kernel_handle_t k_hc_up_w8g32_pre_m64_        = nullptr; // qwen4_hc_up_w8g32_pre_m64 (256-GRF, 0-spill, bit-exact 64M)
+    ze_kernel_handle_t k_hc_up_w8g32_pre_v3_m64_     = nullptr; // T14 DG2 HC up 64-row M-reuse (256-GRF)
     bool has_hc_g32_kernels() const {
         return k_hc_down_w8g32_dec_sk4_ != nullptr && k_hc_down_w8g32_dec_sk4_m16_ != nullptr &&
                k_hc_up_w8g32_dec_fast_sk4_m1_ != nullptr && k_hc_up_w8g32_dec_fast_sk4_m8_ != nullptr &&
@@ -628,11 +630,16 @@ public:
     ze_kernel_handle_t k_bf16_pack_sg8_       = nullptr; // qwen4_bf16_pack_sg8
     ze_kernel_handle_t k_bf16_gemm_sg8_t32_   = nullptr; // qwen4_bf16_gemm_sg8_t32
     ze_kernel_handle_t k_bf16_gemm_sg8_t64_   = nullptr; // qwen4_bf16_gemm_sg8_t64
+    ze_kernel_handle_t k_bf16_gemm_sg8_t8_    = nullptr; // T14 narrow-N 8-row tile
+    ze_kernel_handle_t k_bf16_gemm_sg8_m64n64_ = nullptr; // T14 BF16 M/N-reuse 64x64 tile
     ze_kernel_handle_t k_lm_head_bf16_xmx_sg8_= nullptr; // lm_head_bf16_xmx_f32_sg8
     ze_kernel_handle_t k_actq_i8_pack_sg8_    = nullptr; // qwen4_actq_i8_pack_sg8
     ze_kernel_handle_t k_dense_x4_i8_sg8_t8_  = nullptr; // qwen4_dense_x4_i8_sg8_t8
     ze_kernel_handle_t k_dense_x4_i8_sg8_t16_ = nullptr; // qwen4_dense_x4_i8_sg8_t16
     ze_kernel_handle_t k_dense_x4_i8_sg8_t32_ = nullptr; // qwen4_dense_x4_i8_sg8_t32
+    ze_kernel_handle_t k_dense_x4_i8_sg8_m32n128_ = nullptr; // T14 DG2 M/N-reuse 32x128 tile
+    ze_kernel_handle_t k_dense_x4_i8_sg8_m32n256_ = nullptr; // T14 DG2 M/N-reuse 32x256 tile
+    ze_kernel_handle_t k_dense_x4_i8_sg8_m64n128_ = nullptr; // T14 DG2 64x128 M-reuse tile
     bool t6_dg2_ = false;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_g12_  = nullptr;

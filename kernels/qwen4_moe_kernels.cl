@@ -7561,47 +7561,55 @@ inline void q4_dg2_w3a8_tile_body_r32(
         int8 acB0 = (int8)(0), acB1 = (int8)(0), acB2 = (int8)(0), acB3 = (int8)(0);
         for (int kb = 0; kb < k64; ++kb) {
             const int wb = kb * 6;
-            const uint uA = q4_dg2_ld_u(U_base, 0, kb, N, colA, okA);
-            const uint uB = q4_dg2_ld_u(U_base, 0, kb, N, colB, okB);
-            const uint wA0 = q4_dg2_ld_w(W_base, 0, wb + 0, N, colA, okA);
-            const uint wA1 = q4_dg2_ld_w(W_base, 0, wb + 1, N, colA, okA);
-            const uint wA2 = q4_dg2_ld_w(W_base, 0, wb + 2, N, colA, okA);
-            const uint wA3 = q4_dg2_ld_w(W_base, 0, wb + 3, N, colA, okA);
-            const uint wA4 = q4_dg2_ld_w(W_base, 0, wb + 4, N, colA, okA);
-            const uint wA5 = q4_dg2_ld_w(W_base, 0, wb + 5, N, colA, okA);
-            const int8 bA0 = q4_unpack_x3_k32_s8_us(wA0, wA1, wA2,
-                (ushort)((uA & 0xFu) + 1u), (ushort)(((uA >> 4) & 0xFu) + 1u));
-            const int8 bA1 = q4_unpack_x3_k32_s8_us(wA3, wA4, wA5,
-                (ushort)(((uA >> 8) & 0xFu) + 1u), (ushort)(((uA >> 12) & 0xFu) + 1u));
-            int8 bB0 = (int8)(0), bB1 = (int8)(0);
+            const int row0 = start + grp;
+            {
+                const uint uA = q4_dg2_ld_u(U_base, 0, kb, N, colA, okA);
+                const uint wA0 = q4_dg2_ld_w(W_base, 0, wb + 0, N, colA, okA);
+                const uint wA1 = q4_dg2_ld_w(W_base, 0, wb + 1, N, colA, okA);
+                const uint wA2 = q4_dg2_ld_w(W_base, 0, wb + 2, N, colA, okA);
+                const uint wA3 = q4_dg2_ld_w(W_base, 0, wb + 3, N, colA, okA);
+                const uint wA4 = q4_dg2_ld_w(W_base, 0, wb + 4, N, colA, okA);
+                const uint wA5 = q4_dg2_ld_w(W_base, 0, wb + 5, N, colA, okA);
+                const int8 bA0 = q4_unpack_x3_k32_s8_us(wA0, wA1, wA2,
+                    (ushort)((uA & 0xFu) + 1u), (ushort)(((uA >> 4) & 0xFu) + 1u));
+                const int8 bA1 = q4_unpack_x3_k32_s8_us(wA3, wA4, wA5,
+                    (ushort)(((uA >> 8) & 0xFu) + 1u), (ushort)(((uA >> 12) & 0xFu) + 1u));
+                #define Q4_DG2_R32_STEP_A(IDX, ROW0, NR) { \
+                    const int8 _a0 = q4_dg2_load_a8(Xi8, K, (ROW0), (NR), kb * 64); \
+                    const int8 _a1 = q4_dg2_load_a8(Xi8, K, (ROW0), (NR), kb * 64 + 32); \
+                    acA##IDX = intel_sub_group_i8_i8_matrix_mad_k32(_a0, bA0, acA##IDX); \
+                    acA##IDX = intel_sub_group_i8_i8_matrix_mad_k32(_a1, bA1, acA##IDX); \
+                }
+                Q4_DG2_R32_STEP_A(0, row0 + 0, min(8, rows))
+                if (nrb > 1) Q4_DG2_R32_STEP_A(1, row0 + 8, min(8, rows - 8))
+                if (nrb > 2) Q4_DG2_R32_STEP_A(2, row0 + 16, min(8, rows - 16))
+                if (nrb > 3) Q4_DG2_R32_STEP_A(3, row0 + 24, min(8, rows - 24))
+                #undef Q4_DG2_R32_STEP_A
+            }
             if (okB) {
+                const uint uB = q4_dg2_ld_u(U_base, 0, kb, N, colB, okB);
                 const uint wB0 = q4_dg2_ld_w(W_base, 0, wb + 0, N, colB, 1);
                 const uint wB1 = q4_dg2_ld_w(W_base, 0, wb + 1, N, colB, 1);
                 const uint wB2 = q4_dg2_ld_w(W_base, 0, wb + 2, N, colB, 1);
                 const uint wB3 = q4_dg2_ld_w(W_base, 0, wb + 3, N, colB, 1);
                 const uint wB4 = q4_dg2_ld_w(W_base, 0, wb + 4, N, colB, 1);
                 const uint wB5 = q4_dg2_ld_w(W_base, 0, wb + 5, N, colB, 1);
-                bB0 = q4_unpack_x3_k32_s8_us(wB0, wB1, wB2,
+                const int8 bB0 = q4_unpack_x3_k32_s8_us(wB0, wB1, wB2,
                     (ushort)((uB & 0xFu) + 1u), (ushort)(((uB >> 4) & 0xFu) + 1u));
-                bB1 = q4_unpack_x3_k32_s8_us(wB3, wB4, wB5,
+                const int8 bB1 = q4_unpack_x3_k32_s8_us(wB3, wB4, wB5,
                     (ushort)(((uB >> 8) & 0xFu) + 1u), (ushort)(((uB >> 12) & 0xFu) + 1u));
-            }
-            #define Q4_DG2_R32_STEP(IDX, ROW0, NR) { \
-                const int8 _a0 = q4_dg2_load_a8(Xi8, K, (ROW0), (NR), kb * 64); \
-                const int8 _a1 = q4_dg2_load_a8(Xi8, K, (ROW0), (NR), kb * 64 + 32); \
-                acA##IDX = intel_sub_group_i8_i8_matrix_mad_k32(_a0, bA0, acA##IDX); \
-                acA##IDX = intel_sub_group_i8_i8_matrix_mad_k32(_a1, bA1, acA##IDX); \
-                if (okB) { \
+                #define Q4_DG2_R32_STEP_B(IDX, ROW0, NR) { \
+                    const int8 _a0 = q4_dg2_load_a8(Xi8, K, (ROW0), (NR), kb * 64); \
+                    const int8 _a1 = q4_dg2_load_a8(Xi8, K, (ROW0), (NR), kb * 64 + 32); \
                     acB##IDX = intel_sub_group_i8_i8_matrix_mad_k32(_a0, bB0, acB##IDX); \
                     acB##IDX = intel_sub_group_i8_i8_matrix_mad_k32(_a1, bB1, acB##IDX); \
-                } \
+                }
+                Q4_DG2_R32_STEP_B(0, row0 + 0, min(8, rows))
+                if (nrb > 1) Q4_DG2_R32_STEP_B(1, row0 + 8, min(8, rows - 8))
+                if (nrb > 2) Q4_DG2_R32_STEP_B(2, row0 + 16, min(8, rows - 16))
+                if (nrb > 3) Q4_DG2_R32_STEP_B(3, row0 + 24, min(8, rows - 24))
+                #undef Q4_DG2_R32_STEP_B
             }
-            const int row0 = start + grp;
-            Q4_DG2_R32_STEP(0, row0 + 0, min(8, rows))
-            if (nrb > 1) Q4_DG2_R32_STEP(1, row0 + 8, min(8, rows - 8))
-            if (nrb > 2) Q4_DG2_R32_STEP(2, row0 + 16, min(8, rows - 16))
-            if (nrb > 3) Q4_DG2_R32_STEP(3, row0 + 24, min(8, rows - 24))
-            #undef Q4_DG2_R32_STEP
         }
         #define Q4_DG2_R32_STORE(IDX, ROW0, NR) { \
             int _avA[8], _avB[8]; \
