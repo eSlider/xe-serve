@@ -14,6 +14,7 @@
 #include "mem_summary.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_idx_rows.hpp"
+#include "exl3_dense_dec_sk.hpp"
 #include "qwen4_exl3.hpp"
 #include "qwen4_kv_layout.hpp"
 #include "qwen4_mlp_geometry.hpp"
@@ -566,6 +567,7 @@ public:
     ze_kernel_handle_t k_exl3_moe_silu_i8_   = nullptr;
     ze_kernel_handle_t k_exl3_moe_red_       = nullptr;
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_dec_{};     // b4..b16 (128-GRF)
+    Exl3DecSk exl3_sk_;   // Split-K dense decode for narrow-N projections (src/exl3_dense_dec_sk.hpp)
     std::array<ze_kernel_handle_t, 9> k_exl3_lmhead_dec_{};    // b8,b10,b12,b16 (128-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_dec_{};       // b4..b12 (128-GRF, grouped M=1..16 + dual gate/up)
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_i8_{};  // b4..b10 (256-GRF)
@@ -1568,6 +1570,8 @@ public:
     }
     // Largest prompt + generation (tokens) one request can hold with the pool to itself, chunk-exact.
     int kv_pool_capacity_tokens() const;
+    // Live free tokens available right now in the unified KV pool for a new sequence; -1 when the pool is off.
+    int kv_pool_free_tokens() const;
     // Chunks slot `slot_id` holds once it covers `tokens` positions; `fresh` = after a reset (no pages kept).
     uint64_t kv_slot_commit_chunks(int slot_id, int tokens, bool fresh) const;
     // Whether `incoming` fits next to `active` for their whole lives (see kv_pool_admission.hpp).
@@ -2188,6 +2192,16 @@ public:
         for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
         return m;
     }
+    int kv_pool_free_tokens() const {
+        if (!kv_unified()) return -1;
+        int m = max_seq_;
+        for (const auto& rk : ranks_) {
+            const int f = rk->kv_pool_free_tokens();
+            if (f < 0) return -1;
+            m = std::min(m, f);
+        }
+        return m;
+    }
     // Every rank maps its own copy of a slot's ranges, so a job must fit on each rank.
     KvAdmitVerdict kv_pool_admit(std::span<const KvSlotTarget> active, const KvSlotTarget& incoming) const {
         KvAdmitVerdict v;
@@ -2338,6 +2352,16 @@ public:
     int kv_pool_capacity_tokens() const {
         int m = max_seq_;
         for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
+        return m;
+    }
+    int kv_pool_free_tokens() const {
+        if (!kv_unified()) return -1;
+        int m = max_seq_;
+        for (const auto& rk : ranks_) {
+            const int f = rk->kv_pool_free_tokens();
+            if (f < 0) return -1;
+            m = std::min(m, f);
+        }
         return m;
     }
     // Every rank maps its own copy of a slot's ranges, so a job must fit on each rank.

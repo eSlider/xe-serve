@@ -7,12 +7,15 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace xe2 {
@@ -304,6 +307,122 @@ std::string DsEngramStore::describe() const {
     }
     s += ", io=" + std::string(direct_ ? "O_DIRECT" : "buffered");
     return s;
+}
+
+struct DsEngramPrefetch::Impl {
+    DsEngramStore* store = nullptr;
+    std::vector<Layer> layers;
+    const int64_t* rows = nullptr;
+    int n_tokens = 0, n_layers = 0, cols = 0, tile = 0;
+    mutable std::mutex m;
+    std::condition_variable cv;
+    std::vector<size_t> done;   // per layers[] entry
+    bool stop = false, finished = false;
+    std::exception_ptr err;
+    std::thread worker;
+
+    bool stopped() {
+        std::lock_guard<std::mutex> g(m);
+        return stop;
+    }
+
+    void run() {
+        try {
+            std::vector<int64_t> r;
+            for (size_t sl = 0; sl < layers.size(); ++sl) {
+                const Layer& L = layers[sl];
+                const size_t pb = (size_t)store->table(L.li).payload;
+                for (int t0 = 0; t0 < n_tokens; t0 += tile) {
+                    if (stopped()) return;
+                    const int nt = std::min(tile, n_tokens - t0);
+                    const size_t nrows = (size_t)nt * (size_t)cols;
+                    r.resize(nrows);
+                    for (int t = 0; t < nt; ++t)
+                        for (int j = 0; j < cols; ++j)
+                            r[(size_t)t * (size_t)cols + (size_t)j] =
+                                rows[((size_t)(t0 + t) * (size_t)n_layers + (size_t)L.li) * (size_t)cols + (size_t)j];
+                    const size_t row0 = (size_t)t0 * (size_t)cols;
+                    store->fetch(L.li, r.data(), nrows, L.codes + row0 * pb,
+                                 L.scales + row0 * DsEngramStore::kScaleBytes);
+                    {
+                        std::lock_guard<std::mutex> g(m);
+                        done[sl] = row0 + nrows;
+                    }
+                    cv.notify_all();
+                }
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> g(m);
+            err = std::current_exception();
+        }
+        {
+            std::lock_guard<std::mutex> g(m);
+            finished = true;
+        }
+        cv.notify_all();
+    }
+};
+
+DsEngramPrefetch::DsEngramPrefetch(DsEngramStore& store, std::vector<Layer> layers, const int64_t* rows, int n_tokens,
+                                   int n_layers, int cols, int tile_tokens)
+    : impl_(std::make_unique<Impl>()), row_count_((size_t)(n_tokens > 0 ? n_tokens : 0) * (size_t)(cols > 0 ? cols : 0)) {
+    if (rows == nullptr) throw std::invalid_argument("DsEngramPrefetch: null rows");
+    if (n_tokens < 0 || n_layers <= 0 || cols <= 0 || tile_tokens <= 0)
+        throw std::invalid_argument("DsEngramPrefetch: invalid geometry");
+    if (layers.empty()) throw std::invalid_argument("DsEngramPrefetch: no layers");
+    for (const Layer& L : layers) {
+        if (L.li < 0 || L.li >= n_layers)
+            throw std::invalid_argument("DsEngramPrefetch: layer index " + std::to_string(L.li) + " out of range");
+        if (L.codes == nullptr || L.scales == nullptr)
+            throw std::invalid_argument("DsEngramPrefetch: layer " + std::to_string(L.li) + " has no staging buffer");
+        (void)store.table(L.li);   // fail closed on an unknown layer before the worker starts
+    }
+    Impl& s = *impl_;
+    s.store = &store;
+    s.layers = std::move(layers);
+    s.rows = rows;
+    s.n_tokens = n_tokens;
+    s.n_layers = n_layers;
+    s.cols = cols;
+    s.tile = tile_tokens;
+    s.done.assign(s.layers.size(), 0);
+    Impl* raw = impl_.get();
+    s.worker = std::thread([raw] { raw->run(); });
+}
+
+DsEngramPrefetch::~DsEngramPrefetch() {
+    if (!impl_) return;
+    {
+        std::lock_guard<std::mutex> g(impl_->m);
+        impl_->stop = true;
+    }
+    impl_->cv.notify_all();
+    if (impl_->worker.joinable()) impl_->worker.join();
+}
+
+void DsEngramPrefetch::wait_rows(int li, size_t row_end) {
+    Impl& s = *impl_;
+    if (row_end > row_count_) throw std::runtime_error("Engram prefetch: row range exceeds the call");
+    size_t sl = s.layers.size();
+    for (size_t i = 0; i < s.layers.size(); ++i)
+        if (s.layers[i].li == li) { sl = i; break; }
+    if (sl == s.layers.size())
+        throw std::runtime_error("Engram prefetch: engram layer " + std::to_string(li) + " was not requested");
+    std::unique_lock<std::mutex> lk(s.m);
+    s.cv.wait(lk, [&] { return s.done[sl] >= row_end || s.finished || s.stop; });
+    if (s.err) std::rethrow_exception(s.err);
+    if (s.done[sl] < row_end)
+        throw std::runtime_error("Engram prefetch: worker stopped before the requested rows were fetched");
+}
+
+size_t DsEngramPrefetch::done_rows(int li) const {
+    const Impl& s = *impl_;
+    for (size_t i = 0; i < s.layers.size(); ++i)
+        if (s.layers[i].li == li) {
+            std::lock_guard<std::mutex> g(s.m);
+            return s.done[i];
+        }
+    return 0;
 }
 
 } // namespace xe2

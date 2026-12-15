@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_exl3.hpp"
@@ -143,6 +144,7 @@ public:
     ze_kernel_handle_t k_exl3_in_i8_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_f16_ = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_dec_{};
+    Exl3DecSk exl3_sk_;   // Split-K dense decode for narrow-N projections (src/exl3_dense_dec_sk.hpp)
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_lmhead_dec_{};
     std::array<ze_kernel_handle_t, kExl3NumMoeBitrates> k_exl3_moe_dec_{};
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates>  k_exl3_dense_pre_i8_{};

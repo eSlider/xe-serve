@@ -3,6 +3,7 @@
 
 #pragma once
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -380,19 +381,88 @@ inline std::string json_stringify_ordered(const JsonVal& v) {
     }
 }
 
+// A number as Python's json.dumps writes it: integers as parsed, floats as repr() (shortest round-trip digits,
+// fixed notation for decimal exponents -4..15 with at least one fractional digit, else d.ddde+XX).
+inline std::string json_number_py(const JsonVal& v) {
+    if (v.is_int) return std::to_string(v.i64);
+    if (!std::isfinite(v.num)) return "null";
+    char buf[64];
+    const auto res = std::to_chars(buf, buf + sizeof(buf), v.num, std::chars_format::scientific);
+    std::string sci(buf, res.ptr);
+    std::string out;
+    if (sci[0] == '-') {
+        out = "-";
+        sci.erase(0, 1);
+    }
+    const size_t e = sci.find('e');
+    const int exp = std::atoi(sci.c_str() + e + 1);
+    std::string digits;
+    for (size_t i = 0; i < e; ++i)
+        if (sci[i] != '.') digits.push_back(sci[i]);
+    if (exp >= -4 && exp < 16) {
+        if (exp < 0) {
+            out += "0." + std::string((size_t)(-exp - 1), '0') + digits;
+        } else if (digits.size() <= (size_t)exp + 1) {
+            out += digits + std::string((size_t)exp + 1 - digits.size(), '0') + ".0";
+        } else {
+            out += digits.substr(0, (size_t)exp + 1) + "." + digits.substr((size_t)exp + 1);
+        }
+    } else {
+        out += digits.substr(0, 1);
+        if (digits.size() > 1) out += "." + digits.substr(1);
+        char eb[16];
+        std::snprintf(eb, sizeof(eb), "e%c%02d", exp < 0 ? '-' : '+', exp < 0 ? -exp : exp);
+        out += eb;
+    }
+    return out;
+}
+
+// Python json.dumps(..., ensure_ascii=False) / transformers `tojson`: ", " and ": " separators, keys in their
+// recorded order (JsonVal::key_order, then any others sorted), floats as repr().
+inline std::string json_stringify_py_ordered(const JsonVal& v) {
+    switch (v.type) {
+        case JsonVal::Number:
+            return json_number_py(v);
+        case JsonVal::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i) out += ", ";
+                out += json_stringify_py_ordered(v.arr[i]);
+            }
+            out.push_back(']');
+            return out;
+        }
+        case JsonVal::Object: {
+            std::string out = "{";
+            std::unordered_set<std::string_view> seen;
+            auto emit = [&](const std::string& k, const JsonVal& val) {
+                if (!seen.insert(k).second) return;
+                if (seen.size() > 1) out += ", ";
+                out += json_escape(k);
+                out += ": ";
+                out += json_stringify_py_ordered(val);
+            };
+            for (const auto& k : v.key_order) {
+                auto it = v.obj.find(k);
+                if (it != v.obj.end()) emit(it->first, it->second);
+            }
+            for (const auto& kv : v.obj) emit(kv.first, kv.second);
+            out.push_back('}');
+            return out;
+        }
+        default:
+            return json_stringify(v);
+    }
+}
+
 inline std::string json_stringify_py(const JsonVal& v) {
     switch (v.type) {
         case JsonVal::Null:
             return "null";
         case JsonVal::Bool:
             return v.b ? "true" : "false";
-        case JsonVal::Number: {
-            if (v.is_int) return std::to_string(v.i64);
-            if (!std::isfinite(v.num)) return "null";
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "%.17g", v.num);
-            return std::string(buf);
-        }
+        case JsonVal::Number:
+            return json_number_py(v);
         case JsonVal::String:
             return json_escape(v.str);
         case JsonVal::Array: {

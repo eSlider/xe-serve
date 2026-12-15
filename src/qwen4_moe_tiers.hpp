@@ -93,14 +93,16 @@ public:
         head_ = tail_ = -1;
         for (int s = 0; s < slots(); ++s) push_tail(s);
     }
-    void note_hit(int key) {
+    void note_hit(int key, uint64_t decay_interval = 8192) {
         uint16_t& f = freq_.at((size_t)key);
         if (f < 65000u) ++f;
-        if ((++freq_ops_ & 8191u) == 0u) {
+        if (++freq_ops_ >= decay_interval) {
+            freq_ops_ = 0;
             for (uint16_t& x : freq_) x >>= 1;
         }
     }
     uint16_t hit_freq(int key) const { return freq_.at((size_t)key); }
+    void seed_freq(int key, uint16_t f) { freq_.at((size_t)key) = f > 65000u ? 65000u : f; }
     const std::vector<uint16_t>& freq_table() const { return freq_; }
     // Frequency-aware victim selection:
     //  1) Always prefers ANY unpinned/unheld free (unmapped) slot first (O(1) when evict_key pushes to head_).

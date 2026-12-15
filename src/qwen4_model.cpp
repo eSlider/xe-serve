@@ -2798,6 +2798,7 @@ void Qwen4Engine::load_exl3_kernels() {
     k_exl3_dense_dec_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b12"), "exl3_mul1_dense_dec_b12");
     k_exl3_dense_dec_[7] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b14"), "exl3_mul1_dense_dec_b14");
     k_exl3_dense_dec_[8] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b16"), "exl3_mul1_dense_dec_b16");
+    exl3_sk_ = exl3_dec_sk_load(l0_, mod_exl3_128_);   // Split-K narrow-N decode (XE_EXL3_NO_SK=1 disables)
 
     // 4 lm_head FP32 decode kernels (128-GRF, exact FP16 DPAS, M=1..16 M-invariant)
     k_exl3_lmhead_dec_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_lmhead_dec_b8"),  "exl3_mul1_lmhead_dec_b8");
@@ -5781,8 +5782,8 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
         if (use_dec) {
             l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
                        x, part.suh, d_exl3_a_f16_, M, part.K);
-            l0_.launch(k_exl3_dense_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                       d_exl3_a_f16_, part.w_pack, part.svh, dst, M, part.N, part.K, apply_h128);
+            exl3_dense_dec_launch(l0_, exl3_sk_, k_exl3_dense_dec_[(size_t)slot], part.bits2, d_exl3_a_f16_, part.w_pack,
+                                  part.svh, dst, M, part.N, part.K, apply_h128);
         } else if (exl3_prefill_uses_int8(exl3_prefill_dtype_, part.bits2, /*is_routed_moe=*/false, /*is_lm_head=*/false)) {
             l0_.launch(k_exl3_in_i8_, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
                        x, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, part.K);
@@ -15652,6 +15653,11 @@ size_t Qwen4Engine::reclaim_slot_kv(int slot_id) {
 int Qwen4Engine::kv_pool_capacity_tokens() const {
     if (!kv_unified_ || !l0_.vmem_ready() || kv_slot_shapes_.empty()) return max_seq_;
     return (int)kv_max_tokens_alone(kv_slot_shapes_, l0_.vmem_chunk_bytes(), l0_.vmem_max_chunks(), (uint64_t)max_seq_);
+}
+
+int Qwen4Engine::kv_pool_free_tokens() const {
+    if (!kv_unified_ || !l0_.vmem_ready() || kv_slot_shapes_.empty()) return -1;
+    return (int)kv_max_tokens_alone(kv_slot_shapes_, l0_.vmem_chunk_bytes(), l0_.vmem_available_chunks(), (uint64_t)max_seq_);
 }
 
 uint64_t Qwen4Engine::kv_slot_commit_chunks(int slot_id, int tokens, bool fresh) const {

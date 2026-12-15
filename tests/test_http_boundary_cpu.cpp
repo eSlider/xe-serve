@@ -1253,6 +1253,104 @@ int main() {
         });
     }
 
+    // Effective context budget & compaction-trigger signals (KV-pool-capped effective_max_seq, live /health
+    // used/free tokens, /v1/models max_model_len, /v1/capabilities, /tokenize, /v1/messages/count_tokens,
+    // X-Xe-Context-* + X-Xe-Compact-Recommended on SSE/plain/400, and Anthropic prompt_too_long on pool overflow).
+    {
+        HttpServerConfig cfg;
+        cfg.max_seq = 128;
+        cfg.kv_pool_capacity_tokens = [] { return 20; };
+        cfg.kv_pool_free_tokens = [] { return 12; };
+        cfg.compact_threshold = 0.75; // compact_at_tokens = floor(20 * 0.75) = 15
+        with_server(tok, cfg, [](int port) {
+            auto get = [&](const char* path) {
+                Client c(port);
+                c.send(std::string("GET ") + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                return c.response();
+            };
+            const std::string models = get("/v1/models");
+            check(has(models, "\"max_model_len\":20"), "models reports KV-pool-capped effective_max_seq", models);
+            const std::string caps = get("/v1/capabilities");
+            check(has(caps, "\"max_seq\":128") && has(caps, "\"effective_max_seq\":20") &&
+                  has(caps, "\"kv_pool_capacity_tokens\":20") && has(caps, "\"compact_threshold\":0.75") &&
+                  has(caps, "\"compact_at_tokens\":15"),
+                  "capabilities exposes effective_max_seq and compaction threshold", caps);
+            const std::string health = get("/health");
+            check(has(health, "\"effective_max_seq\":20") && has(health, "\"kv_pool_capacity_tokens\":20") &&
+                  has(health, "\"kv_pool_used_tokens\":8") && has(health, "\"kv_pool_free_tokens\":12") &&
+                  has(health, "\"compact_at_tokens\":15"),
+                  "health exposes live KV pool used/free tokens and compaction threshold", health);
+
+            // Preflight /tokenize below vs at compaction threshold.
+            const std::string tok_low = request(port, "/tokenize", R"({"prompt":"aaaaaaaaaa"})"); // 10 tokens
+            check(has(tok_low, "\"count\":10") && has(tok_low, "\"max_model_len\":20") &&
+                  has(tok_low, "\"remaining_tokens\":10") && has(tok_low, "\"fits\":true") &&
+                  has(tok_low, "\"compact_at_tokens\":15") && has(tok_low, "\"compact_recommended\":false"),
+                  "tokenize below threshold reports fits=true, compact_recommended=false", tok_low);
+            const std::string tok_hi = request(port, "/tokenize", R"({"prompt":"aaaaaaaaaaaaaaaa"})"); // 16 tokens
+            check(has(tok_hi, "\"count\":16") && has(tok_hi, "\"remaining_tokens\":4") &&
+                  has(tok_hi, "\"fits\":true") && has(tok_hi, "\"compact_recommended\":true"),
+                  "tokenize at/above threshold reports compact_recommended=true", tok_hi);
+
+            // Preflight /v1/messages/count_tokens preserves input_tokens and adds budget fields.
+            const std::string cnt = request(port, "/v1/messages/count_tokens",
+                R"({"messages":[{"role":"user","content":"aaaaaaaaaaaaaaaa"}]})");
+            check(has(cnt, "\"input_tokens\":") && has(cnt, "\"effective_max_seq\":20") &&
+                  has(cnt, "\"compact_at_tokens\":15") && has(cnt, "\"compact_recommended\":true"),
+                  "messages/count_tokens reports compaction recommendation", cnt);
+
+            // Non-streaming completion below vs crossing threshold (prompt + completion_tokens).
+            g_backend.tokens = 2;
+            const std::string r_low = request(port, "/v1/completions", R"({"prompt":"aaaaa","max_tokens":2})"); // 5+2=7
+            check(header_of(r_low, "X-Xe-Context-Limit") == "20" &&
+                  header_of(r_low, "X-Xe-Context-Used") == "7" &&
+                  header_of(r_low, "X-Xe-Context-Remaining") == "13" &&
+                  header_of(r_low, "X-Xe-Context-Pressure") == "0.350" &&
+                  header_of(r_low, "X-Xe-Compact-Recommended").empty(),
+                  "plain response below threshold carries X-Xe-Context-* without Compact-Recommended", r_low);
+
+            g_backend.tokens = 3;
+            const std::string r_hi = request(port, "/v1/completions",
+                R"({"prompt":"aaaaaaaaaaaaa","max_tokens":3})"); // 13+3=16 >= 15
+            check(header_of(r_hi, "X-Xe-Context-Limit") == "20" &&
+                  header_of(r_hi, "X-Xe-Context-Used") == "16" &&
+                  header_of(r_hi, "X-Xe-Context-Remaining") == "4" &&
+                  header_of(r_hi, "X-Xe-Compact-Recommended") == "true",
+                  "plain response crossing threshold emits X-Xe-Compact-Recommended: true", r_hi);
+
+            // Streaming SSE carries X-Xe-Context-* and X-Xe-Compact-Recommended right on the initial 200 header.
+            const std::string r_sse = stream_to_end(port, "/v1/completions",
+                R"({"prompt":"aaaaaaaaaaaaaaaa","max_tokens":2,"stream":true})"); // 16 >= 15
+            check(status_of(r_sse) == "HTTP/1.1 200 OK" &&
+                  header_of(r_sse, "X-Xe-Context-Limit") == "20" &&
+                  header_of(r_sse, "X-Xe-Context-Used") == "16" &&
+                  header_of(r_sse, "X-Xe-Context-Remaining") == "4" &&
+                  header_of(r_sse, "X-Xe-Compact-Recommended") == "true",
+                  "SSE stream emits X-Xe-Context-* and X-Xe-Compact-Recommended on initial header", r_sse);
+
+            // Overflow on /v1/messages when pool-limited leads with Anthropic prompt_too_long AND names the KV pool.
+            const std::string too_long(24, 'a');
+            const std::string m400 = request(port, "/v1/messages",
+                "{\"max_tokens\":2,\"messages\":[{\"role\":\"user\",\"content\":\"" + too_long + "\"}]}");
+            check(status_of(m400) == "HTTP/1.1 400 Bad Request" &&
+                  has(m400, "prompt is too long:") && has(m400, "unified KV pool") &&
+                  header_of(m400, "X-Xe-Context-Limit") == "20" &&
+                  header_of(m400, "X-Xe-Context-Remaining") == "0" &&
+                  header_of(m400, "X-Xe-Compact-Recommended") == "true",
+                  "pool-limited /v1/messages 400 leads with prompt is too long + unified KV pool + headers", m400);
+        });
+
+        // compact_threshold = 0 disables X-Xe-Compact-Recommended on in-budget requests.
+        cfg.compact_threshold = 0.0;
+        with_server(tok, cfg, [](int port) {
+            g_backend.tokens = 2;
+            const std::string r = request(port, "/v1/completions", R"({"prompt":"aaaaaaaaaaaaaaaa","max_tokens":2})");
+            check(header_of(r, "X-Xe-Context-Limit") == "20" &&
+                  header_of(r, "X-Xe-Compact-Recommended").empty(),
+                  "compact_threshold=0 omits X-Xe-Compact-Recommended on in-budget requests", r);
+        });
+    }
+
     if (g_failures) {
         std::fprintf(stderr, "test_http_boundary_cpu: %d failure(s)\n", g_failures);
         return 1;

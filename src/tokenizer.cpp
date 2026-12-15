@@ -1316,7 +1316,8 @@ void Tokenizer::encode_segment_metaspace(std::string_view seg, bool prepend_spac
     emit_chunk(std::string_view(norm.data() + start, n - start));
 }
 
-void Tokenizer::encode_into(std::string_view text, bool add_bos, bool allow_special, BpeWorkspace& ws, std::vector<int32_t>& out) const {
+void Tokenizer::encode_into(std::string_view text, bool add_bos, bool allow_special, BpeWorkspace& ws, std::vector<int32_t>& out,
+                            const std::vector<uint8_t>* scaffold_mask) const {
     if (!loaded_) return;
     if (add_bos && bos_id_ >= 0) out.push_back(bos_id_);
 
@@ -1348,7 +1349,10 @@ void Tokenizer::encode_into(std::string_view text, bool add_bos, bool allow_spec
         for (size_t idx : cands) {
             const auto& at = added_tokens_[idx];
             if (pos + at.content.size() <= n &&
-                std::memcmp(text.data() + pos, at.content.data(), at.content.size()) == 0) {
+                std::memcmp(text.data() + pos, at.content.data(), at.content.size()) == 0 &&
+                (!scaffold_mask || std::all_of(scaffold_mask->begin() + (ptrdiff_t)pos,
+                                               scaffold_mask->begin() + (ptrdiff_t)(pos + at.content.size()),
+                                               [](uint8_t m) { return m != 0; }))) {
                 matched_idx = (int)idx;
                 break;
             }
@@ -1371,6 +1375,26 @@ void Tokenizer::encode_into(std::string_view text, bool add_bos, bool allow_spec
         }
     }
     flush_seg(seg_start, n);
+}
+
+void Tokenizer::encode_spans_joined(const std::vector<ChatSpan>& spans, BpeWorkspace& ws, std::vector<int32_t>& out) const {
+    std::string text;
+    std::vector<uint8_t> mask;
+    auto flush = [&] {
+        encode_into(text, /*add_bos=*/false, /*allow_special=*/true, ws, out, &mask);
+        text.clear();
+        mask.clear();
+    };
+    for (const auto& s : spans) {
+        if (s.direct_count > 0 && s.direct_token >= 0) {
+            flush();
+            out.insert(out.end(), (size_t)s.direct_count, s.direct_token);
+            continue;
+        }
+        text += s.text;
+        mask.insert(mask.end(), s.text.size(), s.scaffold ? 1 : 0);
+    }
+    flush();
 }
 
 std::vector<int32_t> Tokenizer::encode(const std::string& text, bool add_bos, bool allow_special) const {
@@ -1663,7 +1687,8 @@ bool Tokenizer::is_supported_role(const std::string& role) {
 bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
     // nemotron_h: the template's tool block and <tool_call> XML are not rendered yet (refused, fail-closed).
     if (model_family == "inkling2_loop" || model_family == "inkling2" || model_family == "nemotron_h") return false;
-    return model_family == "gemma4" || model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" ||
+    return model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
+           model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" ||
            model_family == "qwen4" || model_family == "qwen3_5" || model_family == "qwen3_5_text" ||
            model_family == "qwen3_next" || token_to_id("<|im_start|>") >= 0;
 }
@@ -1685,6 +1710,244 @@ void Tokenizer::build_chat_spans(const std::string& model_family, const std::vec
         }
     }
 }
+
+namespace {
+
+const std::string kDsml = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+
+// DeepSeek-V4.1 template macro qualified_name(name, ns): "ns::name" splits into its namespace, which must agree with
+// an explicit one. `ns` is null when absent.
+std::string ds_qualified_name(std::string name, const JsonVal* ns) {
+    bool has_ns = false;
+    std::string nsn;
+    if (ns && ns->type == JsonVal::Object && ns->has("name") && ns->at("name").type == JsonVal::String) ns = &ns->at("name");
+    if (ns && ns->type == JsonVal::String) {
+        has_ns = true;
+        nsn = ns->str;
+    }
+    const size_t sep = name.find("::");
+    if (sep != std::string::npos) {
+        if (has_ns && nsn != name.substr(0, sep))
+            throw std::invalid_argument("Conflicting tool namespaces: " + nsn + " != " + name.substr(0, sep));
+        has_ns = true;
+        nsn = name.substr(0, sep);
+        name = name.substr(sep + 2);
+    }
+    if (name.find("::") != std::string::npos) throw std::invalid_argument("Tool name must not contain '::': " + name);
+    if (has_ns && nsn.find("::") != std::string::npos)
+        throw std::invalid_argument("Tool namespace must not contain '::': " + nsn);
+    return has_ns ? nsn + "::" + name : name;
+}
+
+// One entry of the template's "### Available Tool Schemas" (macro render_tools): the function object without its
+// "namespace" key, with the qualified name, as `tojson` writes it.
+std::string ds_tool_schema(const std::string& tool_json) {
+    JsonVal tool;
+    if (!JsonParser::try_parse_strict(tool_json, tool, false, JsonParser::Order::All) || tool.type != JsonVal::Object)
+        throw std::invalid_argument("deepseek_v41 chat template: a tool is not a JSON object");
+    const JsonVal& fn = tool.has("function") ? tool.at("function") : tool;
+    if (fn.type != JsonVal::Object || !fn.has("name") || fn.at("name").type != JsonVal::String)
+        throw std::invalid_argument("deepseek_v41 chat template: a tool has no function name");
+    const JsonVal* ns = nullptr;
+    if (tool.has("namespace") && tool.at("namespace").type != JsonVal::Null) ns = &tool.at("namespace");
+    else if (fn.has("namespace")) ns = &fn.at("namespace");
+    if (ns && ns->type == JsonVal::Null) ns = nullptr;
+    JsonVal schema = fn;
+    schema.obj.erase("namespace");
+    std::erase(schema.key_order, std::string("namespace"));
+    schema.obj["name"].type = JsonVal::String;
+    schema.obj["name"].str = ds_qualified_name(fn.at("name").str, ns);
+    if (ns && ns->type == JsonVal::Object && ns->has("description") && ns->at("description").type == JsonVal::String &&
+        !ns->at("description").str.empty()) {
+        const std::string fn_desc = fn.has("description") && fn.at("description").type == JsonVal::String
+                                        ? fn.at("description").str : std::string();
+        if (!schema.has("description")) schema.key_order.push_back("description");
+        JsonVal d;
+        d.type = JsonVal::String;
+        d.str = ns->at("description").str + "\n" + fn_desc;
+        schema.obj["description"] = std::move(d);
+    }
+    return json_stringify_py_ordered(schema);
+}
+
+template <class Sp, class Dt>
+void render_deepseek_v41(const std::vector<ChatMessage>& messages, const ChatTemplateOptions& opt,
+                                    bool thinking, Sp&& sp, Dt&& dt) {
+    // DeepSeek-V4.1 (1017 & 1214) chat_template.jinja, tool calling included. Steps follow the template.
+    const std::string budget =
+        (opt.effort_numeric >= 1 && opt.effort_numeric <= 100) ? std::to_string(opt.effort_numeric)
+        : (opt.effort == ThinkEffort::Low)                     ? std::string("50")
+        : (opt.effort == ThinkEffort::XHigh)                   ? std::string("100")
+                                                               : std::string("75");
+    struct Block {
+        bool tool_result = false;
+        std::string text;        // text, or the tool result
+        std::string tool_use_id; // tool results: the tool_call_id
+    };
+    struct Turn {
+        std::string role;                 // system | user | assistant
+        const ChatMessage* msg = nullptr; // system / assistant source message (null: the empty system turn for tools)
+        std::vector<Block> blocks;        // user turns
+        bool tools = false;               // system turn carrying the request's tools
+    };
+    // 1. Tool results and consecutive user messages merge into one user turn of content blocks.
+    std::vector<Turn> turns;
+    for (const auto& m : messages) {
+        if (m.role == "user" || m.role == "tool") {
+            Block b{m.role == "tool", m.content, m.tool_call_id};
+            if (!turns.empty() && turns.back().role == "user") turns.back().blocks.push_back(std::move(b));
+            else turns.push_back(Turn{"user", nullptr, {std::move(b)}, false});
+        } else if (m.role == "system" || m.role == "developer" || m.role == "assistant") {
+            turns.push_back(Turn{m.role == "assistant" ? "assistant" : "system", &m, {}, false});
+        } else {
+            throw std::invalid_argument("deepseek_v41 chat template: unsupported role '" + m.role + "'");
+        }
+    }
+    // Top-level tools attach to a leading system message, or to a new empty one.
+    const bool has_tools = !opt.tools_json.empty();
+    if (has_tools) {
+        if (!turns.empty() && turns[0].role == "system") turns[0].tools = true;
+        else turns.insert(turns.begin(), Turn{"system", nullptr, {}, true});
+    }
+    // 2. Tool results follow the tool_calls order of the latest assistant message that made calls (a result whose id
+    //    matches none sorts as index 0); other blocks keep their slots.
+    std::vector<std::string> call_ids;
+    for (auto& t : turns) {
+        if (t.role == "assistant" && !t.msg->tool_calls.empty()) {
+            call_ids.clear();
+            for (const auto& tc : t.msg->tool_calls) call_ids.push_back(tc.id);
+        } else if (t.role == "user") {
+            std::vector<std::pair<size_t, size_t>> order; // (call index, block index)
+            for (size_t k = 0; k < t.blocks.size(); ++k) {
+                if (!t.blocks[k].tool_result) continue;
+                size_t idx = 0;
+                for (size_t j = 0; j < call_ids.size(); ++j)
+                    if (!call_ids[j].empty() && call_ids[j] == t.blocks[k].tool_use_id) idx = j;
+                order.emplace_back(idx, k);
+            }
+            if (order.size() > 1) {
+                auto sorted = order;
+                std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                std::vector<Block> reordered = t.blocks;
+                for (size_t r = 0; r < order.size(); ++r) reordered[order[r].second] = t.blocks[sorted[r].second];
+                t.blocks = std::move(reordered);
+            }
+        }
+    }
+    // 3. A mid-conversation system message starts a turn, a user turn holding only tool results does not. Tools
+    //    anywhere keep the reasoning of every assistant turn (drop_thinking off).
+    int last_user = -1;
+    for (size_t i = 0; i < turns.size(); ++i) {
+        const Turn& t = turns[i];
+        bool starts = t.role == "system" && i > 0;
+        if (t.role == "user")
+            starts = t.blocks.empty() || std::ranges::any_of(t.blocks, [](const Block& b) { return !b.tool_result; });
+        if (starts) last_user = (int)i;
+    }
+    const bool effective_drop = !has_tools;
+
+    sp("<\xEF\xBD\x9C" "begin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>");
+    for (size_t i = 0; i < turns.size(); ++i) {
+        const Turn& t = turns[i];
+        if (i == 0) {
+            if (thinking || t.role == "system") sp("<\xEF\xBD\x9CSystem\xEF\xBD\x9C>");
+            if (thinking) sp("Reasoning Effort: " + budget + " (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
+        }
+        if (t.role == "system") {
+            if (i > 0) sp("<\xEF\xBD\x9CSystem\xEF\xBD\x9C>");
+            if (t.msg) dt(t.msg->content);
+            if (t.tools) {
+                sp("\n\n## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke "
+                   "tools by writing a \"<" + kDsml + " calls>\" block like the following:\n\n<" + kDsml + " calls>\n<" +
+                   kDsml + " invoke name=\"$TOOL_NAME\">\n<" + kDsml + " parameter name=\"$PARAMETER_NAME\" "
+                   "string=\"true|false\">$PARAMETER_VALUE</" + kDsml + " parameter>\n...\n</" + kDsml + " invoke>\n<" +
+                   kDsml + " invoke name=\"$TOOL_NAME2\">\n...\n</" + kDsml + " invoke>\n</" + kDsml + " calls>\n\n"
+                   "String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, "
+                   "booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf "
+                   "thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside "
+                   "<think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after "
+                   "</think> with tool calls or final response.\n\n### Available Tool Schemas\n\n");
+                for (size_t k = 0; k < opt.tools_json.size(); ++k) {
+                    if (k) sp("\n");
+                    dt(ds_tool_schema(opt.tools_json[k]));
+                }
+                sp("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+            }
+        } else if (t.role == "user") {
+            sp("<\xEF\xBD\x9CUser\xEF\xBD\x9C>");
+            for (size_t k = 0; k < t.blocks.size(); ++k) {
+                if (k) sp("\n\n");
+                if (t.blocks[k].tool_result) sp("<tool_result>");
+                dt(t.blocks[k].text);
+                if (t.blocks[k].tool_result) sp("</tool_result>");
+            }
+        } else {
+            const ChatMessage& m = *t.msg;
+            if (thinking && (!effective_drop || (int)i > last_user)) {
+                dt(m.reasoning);
+                sp("</think>");
+            }
+            dt(m.content);
+            if (!m.tool_calls.empty()) {
+                sp("\n\n<" + kDsml + " calls>\n");
+                for (size_t c = 0; c < m.tool_calls.size(); ++c) {
+                    const ChatToolCall& tc = m.tool_calls[c];
+                    JsonVal parsed;
+                    if (!JsonParser::try_parse_strict(tc.arguments_json, parsed, false, JsonParser::Order::All))
+                        throw std::invalid_argument("deepseek_v41 chat template: tool call arguments are not JSON");
+                    JsonVal args;
+                    if (parsed.type == JsonVal::Object) {
+                        args = std::move(parsed);
+                    } else { // the template wraps a non-mapping value as {"arguments": value}
+                        args.type = JsonVal::Object;
+                        args.key_order.push_back("arguments");
+                        args.obj["arguments"] = std::move(parsed);
+                    }
+                    if (c) sp("\n");
+                    sp("<" + kDsml + " invoke name=\"");
+                    dt(ds_qualified_name(tc.name, nullptr));
+                    sp("\">\n");
+                    std::vector<const std::string*> keys;
+                    for (const auto& k : args.key_order)
+                        if (args.obj.count(k) && std::ranges::find_if(keys, [&](const std::string* x) { return *x == k; }) == keys.end())
+                            keys.push_back(&args.obj.find(k)->first);
+                    for (const auto& kv : args.obj)
+                        if (std::ranges::find(args.key_order, kv.first) == args.key_order.end()) keys.push_back(&kv.first);
+                    for (size_t k = 0; k < keys.size(); ++k) {
+                        const JsonVal& v = args.obj.at(*keys[k]);
+                        const bool is_str = v.type == JsonVal::String;
+                        if (k) sp("\n");
+                        sp("<" + kDsml + " parameter name=\"");
+                        dt(*keys[k]);
+                        sp(is_str ? "\" string=\"true\">" : "\" string=\"false\">");
+                        dt(is_str ? v.str : json_stringify_py_ordered(v));
+                        sp("</" + kDsml + " parameter>");
+                    }
+                    sp("\n</" + kDsml + " invoke>");
+                }
+                sp("\n</" + kDsml + " calls>");
+            }
+            sp("<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>");
+        }
+        const bool last = i + 1 == turns.size();
+        if ((last || turns[i + 1].role == "assistant") && (t.role == "user" || (t.role == "system" && i > 0)) &&
+            (opt.add_generation_prompt || !last))
+            sp(std::string("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>") +
+               (thinking && (!effective_drop || (int)i >= last_user) ? "<think>" : "</think>"));
+    }
+    // tool_choice "required" / a named function with thinking off: the reply opens the calls block, as the
+    // template writes an assistant turn whose content is empty (chat_tool_choice_prefill without the "\n\n").
+    if (opt.add_generation_prompt && !thinking && has_tools &&
+        (opt.tool_choice_mode == "required" || (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()))) {
+        sp("\n\n<" + kDsml + " calls>\n<" + kDsml + " invoke name=\"");
+        if (opt.tool_choice_mode == "function") {
+            dt(opt.tool_choice_name);
+            sp("\">\n");
+        }
+    }
+}
+
+} // namespace
 
 void Tokenizer::render_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                                   const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans,
@@ -2288,38 +2551,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
     }
 
     if (model_family == "deepseek_v41" || model_family == "deepseek_v41_text") {
-        // DeepSeek-V4.1 (1017 & 1214) chat_template.jinja (text turns; tools are refused above). Thinking mode opens
-        // the reply with <think>; chat mode with </think>. Reasoning of earlier assistant turns is dropped.
-        const char* budget = opt.effort == ThinkEffort::Low ? "50" : "75";
-        int last_user = -1;
-        for (size_t i = 0; i < messages.size(); ++i)
-            if (messages[i].role == "user" || (messages[i].role == "system" && i > 0)) last_user = (int)i;
-        sp("<\xEF\xBD\x9C" "begin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>");
-        for (size_t i = 0; i < messages.size(); ++i) {
-            const auto& m = messages[i];
-            const std::string role = m.role == "developer" ? "system" : m.role;
-            if (i == 0) {
-                if (thinking || role == "system") sp("<\xEF\xBD\x9CSystem\xEF\xBD\x9C>");
-                if (thinking) sp(std::string("Reasoning Effort: ") + budget + " (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
-            }
-            if (role == "system") {
-                if (i > 0) sp("<\xEF\xBD\x9CSystem\xEF\xBD\x9C>");
-                dt(m.content);
-            } else if (role == "user") {
-                sp("<\xEF\xBD\x9CUser\xEF\xBD\x9C>");
-                dt(m.content);
-            } else if (role == "assistant") {
-                if (thinking && (int)i > last_user) { dt(m.reasoning); sp("</think>"); }
-                dt(m.content);
-                sp("<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>");
-            } else {
-                throw std::invalid_argument("deepseek_v41 chat template: unsupported role '" + m.role + "'");
-            }
-            const bool last = i + 1 == messages.size();
-            if ((last || messages[i + 1].role == "assistant") && (role == "user" || (role == "system" && i > 0)) &&
-                (add_gen || !last))
-                sp(std::string("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>") + (thinking && (int)i >= last_user ? "<think>" : "</think>"));
-        }
+        render_deepseek_v41(messages, opt, thinking, sp, dt);
         return;
     }
 
@@ -2521,6 +2753,13 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
     // With thinking on the template opens a reasoning block (render_chat_spans), which the model closes before any call.
     if (opt.enable_thinking && opt.effort != ThinkEffort::Off && (model_family == "gemma4" || token_to_id("<think>") >= 0))
         return "";
+    if (model_family == "deepseek_v41" || model_family == "deepseek_v41_text") {
+        // render_deepseek_v41 writes "\n\n" before this, as the template does before an assistant turn's calls block.
+        const std::string open = "<" + kDsml + " calls>\n<" + kDsml + " invoke name=\"";
+        if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) return open + opt.tool_choice_name + "\">\n";
+        if (opt.tool_choice_mode == "required") return open;
+        return "";
+    }
     if (model_family == "gemma4" && (opt.tool_choice_mode == "required" || opt.tool_choice_mode == "function")) {
         if (opt.enable_thinking && opt.effort != ThinkEffort::Off) return "";
         const bool legacy = token_to_id("<|tool_call>") < 0 && token_to_id("<|call>") >= 0;
@@ -2652,6 +2891,20 @@ std::vector<int32_t> Tokenizer::encode_chat_with_prefix(
     std::vector<int32_t> out;
     out.reserve(approx_bytes / 3 + 16);
     BpeWorkspace ws;
+    if (model_family == "deepseek_v41" || model_family == "deepseek_v41_text") {
+        // The template is tokenized as one string: text on both sides of a span edge (a parameter value and the
+        // "</" after it) can form one pre-token, so spans are joined; control tokens still come only from scaffold.
+        encode_spans_joined(spans, ws, out);
+        if (out_prefix_tokens && !head_spans.empty()) {
+            std::vector<int32_t> head;
+            encode_spans_joined(head_spans, ws, head);
+            if (!head.empty() && head.size() < out.size() &&
+                std::memcmp(head.data(), out.data(), head.size() * sizeof(int32_t)) == 0) {
+                *out_prefix_tokens = (int)head.size();
+            }
+        }
+        return out;
+    }
     int matched_prefix_len = 0;
     for (size_t i = 0; i < spans.size(); ++i) {
         const auto& s = spans[i];

@@ -6,7 +6,11 @@
 //   dsv41_tok_dump <tokenizer_dir> <records_file>
 // Records are separated by 0x1E. A plain record is encoded as text (special tokens allowed). A record starting with
 // "\x1DT" (thinking) or "\x1DC" (chat mode) is a conversation: fields separated by 0x1F, each "role=content", rendered
-// with add_generation_prompt. Prints one line of comma-separated ids per record.
+// with add_generation_prompt. A record starting with "\x1DJ" is a JSON conversation:
+//   {"mode": "T|L|X|N|C", "messages": [...OpenAI messages, arguments as objects...], "tools": [...], "tool_choice": ...}
+// rendered the way the HTTP layer builds ChatTemplateOptions (tools as json_stringify_py). Prints one line of
+// comma-separated ids per record.
+#include "json_mini.hpp"
 #include "tokenizer.hpp"
 
 #include <cstdio>
@@ -27,6 +31,57 @@ static std::vector<std::string> split(const std::string& s, char sep) {
     }
 }
 
+static void set_mode(char mode, ChatTemplateOptions& o) {
+    o.add_generation_prompt = true;
+    if (mode == 'C') {
+        o.enable_thinking = false;
+        o.effort = ThinkEffort::Off;
+        return;
+    }
+    o.enable_thinking = true;
+    if (mode == 'L') o.effort = ThinkEffort::Low;
+    else if (mode == 'X') o.effort = ThinkEffort::XHigh;
+    else if (mode == 'N') { o.effort = ThinkEffort::Low; o.effort_numeric = 25; }
+    else o.effort = ThinkEffort::High;
+}
+
+static std::string str_of(const JsonVal& o, const char* k) {
+    return o.has(k) && o.at(k).type == JsonVal::String ? o.at(k).str : std::string();
+}
+
+static std::vector<int32_t> json_record(const Tokenizer& tok, const std::string& text) {
+    const JsonVal rec = JsonParser::parse_document(text, false, JsonParser::Order::All);
+    ChatTemplateOptions o;
+    set_mode(str_of(rec, "mode")[0], o);
+    std::vector<ChatMessage> msgs;
+    for (const auto& jm : rec.at("messages").arr) {
+        ChatMessage m;
+        m.role = str_of(jm, "role");
+        m.content = str_of(jm, "content");
+        m.reasoning = str_of(jm, "reasoning_content");
+        m.tool_call_id = str_of(jm, "tool_call_id");
+        if (jm.has("tool_calls")) {
+            for (const auto& jc : jm.at("tool_calls").arr) {
+                const JsonVal& fn = jc.at("function");
+                m.tool_calls.push_back({str_of(jc, "id"), str_of(fn, "name"), json_stringify_ordered(fn.at("arguments"))});
+            }
+        }
+        msgs.push_back(std::move(m));
+    }
+    if (rec.has("tools"))
+        for (const auto& t : rec.at("tools").arr) o.tools_json.push_back(json_stringify_py(t));
+    if (rec.has("tool_choice")) {
+        const JsonVal& tc = rec.at("tool_choice");
+        if (tc.type == JsonVal::String) {
+            o.tool_choice_mode = tc.str;
+        } else {
+            o.tool_choice_mode = "function";
+            o.tool_choice_name = tc.at("function").at("name").str;
+        }
+    }
+    return tok.encode_chat("deepseek_v41", msgs, o);
+}
+
 int main(int argc, char** argv) {
     if (argc != 3) { std::fprintf(stderr, "usage: %s <tokenizer_dir> <records_file>\n", argv[0]); return 2; }
     Tokenizer tok;
@@ -35,7 +90,9 @@ int main(int argc, char** argv) {
     const std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     for (const auto& rec : split(all, '\x1E')) {
         std::vector<int32_t> ids;
-        if (rec.size() >= 2 && rec[0] == '\x1D') {
+        if (rec.size() >= 2 && rec[0] == '\x1D' && rec[1] == 'J') {
+            ids = json_record(tok, rec.substr(2));
+        } else if (rec.size() >= 2 && rec[0] == '\x1D') {
             std::vector<ChatMessage> msgs;
             for (const auto& fld : split(rec.substr(2), '\x1F')) {
                 const size_t eq = fld.find('=');
@@ -45,9 +102,7 @@ int main(int argc, char** argv) {
                 msgs.push_back(m);
             }
             ChatTemplateOptions o;
-            o.add_generation_prompt = true;
-            o.enable_thinking = rec[1] == 'T';
-            o.effort = o.enable_thinking ? ThinkEffort::High : ThinkEffort::Off;
+            set_mode(rec[1], o);
             ids = tok.encode_chat("deepseek_v41", msgs, o);
         } else {
             ids = tok.encode(rec, false);

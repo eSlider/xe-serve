@@ -410,6 +410,7 @@ void LlamaDenseEngine::load_exl3_kernels(const std::string& kernel_dir) {
     k_exl3_dense_dec_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b12"), "exl3_mul1_dense_dec_b12");
     k_exl3_dense_dec_[7] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b14"), "exl3_mul1_dense_dec_b14");
     k_exl3_dense_dec_[8] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b16"), "exl3_mul1_dense_dec_b16");
+    exl3_sk_ = exl3_dec_sk_load(l0_, mod_exl3_128_);   // Split-K narrow-N decode (XE_EXL3_NO_SK=1 disables)
 
     k_exl3_lmhead_dec_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_lmhead_dec_b8"),  "exl3_mul1_lmhead_dec_b8");
     k_exl3_lmhead_dec_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_lmhead_dec_b10"), "exl3_mul1_lmhead_dec_b10");
@@ -968,8 +969,8 @@ void LlamaDenseEngine::launch_exl3_linear(const LlamaPackedLinear& lin, void* x,
                 void* dr = multi_part
                                ? static_cast<void*>(static_cast<uint16_t*>(d_exl3_part_out_) + (size_t)r0 * (size_t)part.N)
                                : static_cast<void*>(static_cast<uint16_t*>(out) + (size_t)r0 * (size_t)part.N);
-                l0_.launch(k_exl3_dense_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                           ar, part.w_pack, part.svh, dr, rm, part.N, part.K, apply_h128);
+                exl3_dense_dec_launch(l0_, exl3_sk_, k_exl3_dense_dec_[(size_t)slot], part.bits2, ar, part.w_pack, part.svh,
+                                      dr, rm, part.N, part.K, apply_h128);
             }
             prev_prep_valid = true;
             prev_used_i8 = false;
@@ -996,8 +997,8 @@ void LlamaDenseEngine::launch_exl3_linear(const LlamaPackedLinear& lin, void* x,
                 l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
                            x, part.suh, d_exl3_a_f16_, M, part.K);
             }
-            l0_.launch(k_exl3_dense_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                       d_exl3_a_f16_, part.w_pack, part.svh, dst, M, part.N, part.K, apply_h128);
+            exl3_dense_dec_launch(l0_, exl3_sk_, k_exl3_dense_dec_[(size_t)slot], part.bits2, d_exl3_a_f16_, part.w_pack,
+                                  part.svh, dst, M, part.N, part.K, apply_h128);
         } else if (want_i8) {
             if (!can_reuse) {
                 l0_.launch(k_exl3_in_i8_, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,

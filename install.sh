@@ -7,9 +7,9 @@ set -euo pipefail
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
 # Release version and compatible prebuilt kernel pack (93 files across 31 required modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.15.0-rc.4"
-KERNEL_PACK_VERSION="v0.15.0-rc.4"
-KERNELS_SHA256="6feb15bfb04517fb58948f4c188fbc2c0a4e6d8fbf443de759d6c186c8e8240c"
+XE_SERVE_VERSION="v0.15.0"
+KERNEL_PACK_VERSION="v0.15.0"
+KERNELS_SHA256="3a5bae0fa52f925b40afb34d8e6af26b38f257ddabcde42064ac0357b42819ee"
 PREBUILT_BUNDLE_SHA256=""
 INSTALL_BIN=0
 PREBUILT=0
@@ -65,7 +65,7 @@ while [ $# -gt 0 ]; do
       echo "Usage: ./install.sh [--install-bin] | [--prebuilt [--bundle <tar.gz>] [--bundle-sha256 <hex>] [--prefix <dir>] [--bin-dir <dir>]]"
       echo "  Default: builds build/xe-serve from source, ensures Xe2 AOT + SPIR-V kernels are present, and verifies Intel GPU detection."
       echo "  --install-bin       Also symlink ~/.local/bin/xe-serve (so 'xe-serve' is in PATH)."
-      echo "  --prebuilt          Install SHA-256-verified prebuilt xe-serve binary + 87 Xe2 kernels (no cmake/g++ required)."
+      echo "  --prebuilt          Install SHA-256-verified prebuilt xe-serve binary + 93 Xe2 kernels (no cmake/g++ required)."
       echo "  --bundle <tar.gz>   Use a local prebuilt bundle archive created by tools/package_release_bundle.sh (implies --prebuilt)."
       echo "  --bundle-sha256 HEX Expected SHA-256 hex digest for the prebuilt tarball."
       echo "  --prefix <dir>      Install directory for --prebuilt (default: ~/.local/share/xe-serve)."
@@ -154,7 +154,7 @@ install_prebuilt() {
     exit 1
   fi
 
-  echo "==> Verifying internal SHA256SUMS manifest and all 84 Xe2 kernel binaries..."
+  echo "==> Verifying internal SHA256SUMS manifest and all 93 Xe2 kernel binaries..."
   (cd "$bundle_root" && sha256sum -c SHA256SUMS >/dev/null)
   for req_file in bin/xe-serve LICENSE NOTICE; do
     if [ ! -f "${bundle_root}/${req_file}" ]; then
@@ -245,7 +245,7 @@ for source in kernels/*.cl; do
   stem="${source##*/}"
   [[ " $OPTIONAL_KERNEL_STEMS " == *" ${stem%.cl} "* ]] || required_sources+=("$source")
 done
-SRC_SHA="v0.15.0-rc.4-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.15.0-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
@@ -303,7 +303,7 @@ download_kernels() {
 
 if [ "$need_kernels" -eq 1 ]; then
   if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    echo "==> Building all 28 Xe2 kernel modules locally with ocloc (0-spill verified)..."
+    echo "==> Building all 31 Xe2 kernel modules locally with ocloc (0-spill verified)..."
     if ONLY_STEMS="${KERNEL_STEMS// /,}" bash kernels/build_all.sh; then
       echo "$SRC_SHA" > kernels/.src_sha256
     else
@@ -316,7 +316,7 @@ if [ "$need_kernels" -eq 1 ]; then
     download_kernels
   fi
 else
-  echo "    Found all 25 compiled kernel modules (bmg_g21 + bmg_g31 + SPIR-V) in kernels/."
+  echo "    Found all 31 compiled kernel modules (bmg_g21 + bmg_g31 + SPIR-V) in kernels/."
 fi
 
 echo "==> Building xe-serve (Release)..."

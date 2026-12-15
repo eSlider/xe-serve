@@ -22,8 +22,10 @@ This map reflects the real `src/`, `kernels/`, and `docs/` tree. Treat it as a r
 | `Qwen4Engine` | `src/qwen4_model.*` plus many `qwen4_*` helpers | Qwen4-35B-A3B and related hybrid MoE checkpoints: Hyper-Connections, GDN linear attention, QSA sparse attention, PLE n-gram embeddings, routed-expert offload, MTP, DFlash-2, TP/PP, vision, and compressed KV. |
 | `Qwen3HybridEngine` | `src/qwen3_hybrid_model.*`, `qwen3_hybrid_layout.hpp` | Qwen3.5/3.6/3.8 hybrid GDN + full-attention XeBit checkpoints, with native MTP/DFlash-2 and TP support. |
 | `Gemma4Engine` | `src/gemma4_model.*`, `gemma4_mtp.*`, `gemma4_dflash.*` | Gemma-4 sparse/dense variants, sliding/full attention KV layouts, MoE residency, and model-specific speculative drafters. |
-| `Inkling2Engine` | `src/inkling2_model.*`, `inkling2_dspark.*` | Inkling-style native NVFP4/MXFP8 checkpoints and DSpark drafting without offline requantization. |
-| `LlamaDenseEngine` | `src/llama_model.*` | Generic dense Llama/Qwen2/Qwen3/Nanbeige/Mistral-family XeBit4 checkpoints. |
+| `Inkling2Engine` | `src/inkling2_model.*`, `src/inkling2_dspark.*` | Inkling-style native NVFP4/MXFP8 and EXL3 checkpoints with DSpark drafting without offline requantization. |
+| `NemotronHEngine` | `src/nemotron_h_model.*`, `src/nemotron_h_dflash.*` | Hybrid Mamba-2 + MoE checkpoints (`30B-A3B`) with XMX DFlash drafting and EXL3/XeBit support. |
+| `DeepseekV41Pipeline` | `src/deepseek_v41_model.*`, `src/deepseek_v41_*`, `kernels/deepseek_v41*.cl` | DeepSeek-V4.1-Flash (`748B`/`763B` `1017` & `1214`): MLA + sparse indexer, mHC x4, Engram L3/NVMe tables, 3-tier VRAM→RAM→NVMe EXL3/FP8/MXFP4 MoE offload, DSpark, and `--pp auto` multi-GPU wavefronts. |
+| `LlamaDenseEngine` | `src/llama_model.*` | Generic dense Llama/Qwen2/Qwen3/Nanbeige/Mistral-family XeBit4 and EXL3 checkpoints. |
 
 The families are separate because their persistent state, attention cadence, quantization contracts, speculative state rollback, and kernel geometry differ. Shared utilities are extracted only when the contract is genuinely shared.
 

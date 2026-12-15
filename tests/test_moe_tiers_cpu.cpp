@@ -99,6 +99,18 @@ static void test_host_tier() {
     CHECK(t.take_victim(epoch) == -1);
     CHECK(throws([&] { t.assign(0, 0); t.assign(1, 0); }));   // double map of one key
     CHECK(throws([] { MoeHostTier(0, 4); }));
+    // seed_freq protects known-hot experts from LFU eviction (and clamps to 65000).
+    {
+        MoeHostTier lt(16, 4);
+        for (int s = 0; s < 4; ++s) lt.assign(s, s);
+        lt.seed_freq(0, 40);
+        lt.seed_freq(1, 20);
+        lt.seed_freq(2, 65500u);
+        CHECK(lt.hit_freq(2) == 65000u);
+        int evicted = -1;
+        const int vs = lt.take_victim_lfu(1, 4, &evicted);
+        CHECK(vs == 3 && evicted == 3);
+    }
     std::puts("host tier: model match over 20000 ops, invariants hold");
 }
 

@@ -245,7 +245,7 @@ static void part1_components(L0Runtime& rt, ze_module_handle_t mod, const std::s
         // split the KV rows at 128 into two bases to exercise the window / compressed addressing
         void* dkv_b = (uint8_t*)dkv + 128 * D * 2;
         // all indices go through the window list; the compressed list is empty (nc = 0)
-        rt.launch(K("dsv41_sparse_attn"), h / 4, m, 1, 64, 1, 1, dq, dkv, dkv_b, dsk, di, di, dout, h, 128, topk, 0, 1.0f / std::sqrt(512.0f));
+        rt.launch(K("dsv41_sparse_attn"), (h + 31) / 32, m, 1, 256, 1, 1, dq, dkv, dkv_b, dsk, di, di, dout, h, 128, topk, 0, 1.0f / std::sqrt(512.0f));
         auto s = cmp_bf16(d.down<uint16_t>(dout, (size_t)m * h * D), tget<uint16_t>(st, "sa.out"));
         report("sparse_attn MQA 64x512", s);
         CHECK(s.max_ulp <= 4 && s.gt2 * 200 <= s.n, "sparse attn ulp %d (>2: %zu)", s.max_ulp, s.gt2);

@@ -21,6 +21,9 @@
 #include "llama_model.hpp"
 #include "mem_summary.hpp"
 #include "quickstart_advisor.hpp"
+#include "launcher_catalog.hpp"
+#include "launcher_server.hpp"
+#include "launcher_ui_asset.hpp"
 #include "nemotron_h_cli.hpp"
 #include "nemotron_h_dflash.hpp"
 #include "nemotron_h_model.hpp"
@@ -58,6 +61,7 @@
 #include <charconv>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <filesystem>
 #include <condition_variable>
@@ -6587,6 +6591,14 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         std::vector<std::vector<float>> q_probs;
         std::vector<float> logits_all;
         const int block_sz = pipe.config().dspark_block_size;
+        const bool use_suffix_hybrid = !(std::getenv("XE_DSV41_SUFFIX_HYBRID") &&
+                                         std::string(std::getenv("XE_DSV41_SUFFIX_HYBRID")) == "0");
+        xe2::SuffixDrafter suffix_drafter(3, 6);
+        if (use_suffix_hybrid) {
+            std::vector<int> p_int(prompt.begin(), prompt.end());
+            suffix_drafter.ingest(p_int.data(), p_int.size());
+        }
+        int suffix_steps = 0, suffix_accepted = 0;
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
             const int rem = std::min(max_tokens - (int)gen.size(), max_seq - pos);
@@ -6594,18 +6606,48 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             if (k_cur < 1 || pos + block_sz > max_seq || pos + 1 + k_cur > max_seq) {
                 tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
                 if (do_sample) tok = sampler.sample_one(logits.data(), vocab, sp);
+                if (use_suffix_hybrid) suffix_drafter.ingest(&tok, 1);
                 ++pos;
                 gen.push_back(tok);
                 emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
                 continue;
             }
-            auto td0 = std::chrono::steady_clock::now();
-            pipe.dspark_propose(tok, n_acc_prev, acc_start_prev, k_cur, sp, sampler, !do_sample, draft_toks, q_ids, q_probs);
-            draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+            bool used_suffix = false;
+            draft_toks.clear();
+            q_ids.clear();
+            q_probs.clear();
+            if (use_suffix_hybrid) {
+                const int max_suf = std::min({xe2::DeepseekV41Model::kMaxVerify - 1, rem - 1, max_seq - pos - 1});
+                if (max_suf > block_sz) {
+                    const auto sm = suffix_drafter.match_tail(&tok, 1, max_suf, /*min_match_n=*/4);
+                    if (sm.match_len >= 4 && sm.num_draft > block_sz) {
+                        auto td0 = std::chrono::steady_clock::now();
+                        pipe.dspark_ingest_hidden(n_acc_prev, acc_start_prev);
+                        draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                        draft_toks.reserve((size_t)sm.num_draft);
+                        for (int j = 0; j < sm.num_draft; ++j) {
+                            const int dt = sm.tokens[(size_t)j];
+                            draft_toks.push_back(dt);
+                            if (do_sample) {
+                                q_ids.push_back({dt});
+                                q_probs.push_back({1.0f});
+                            }
+                        }
+                        used_suffix = true;
+                        ++suffix_steps;
+                    }
+                }
+            }
+            if (!used_suffix) {
+                auto td0 = std::chrono::steady_clock::now();
+                pipe.dspark_propose(tok, n_acc_prev, acc_start_prev, k_cur, sp, sampler, !do_sample, draft_toks, q_ids, q_probs);
+                draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+            }
             const int k_got = (int)draft_toks.size();
             if (k_got < 1) {
                 tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
                 if (do_sample) tok = sampler.sample_one(logits.data(), vocab, sp);
+                if (use_suffix_hybrid) suffix_drafter.ingest(&tok, 1);
                 ++pos;
                 gen.push_back(tok);
                 emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
@@ -6654,11 +6696,16 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
                 next_tok = do_sample ? sampler.sample_one(bonus_row, vocab, sp) : argmax_row(bonus_row);
             }
             total_accepted += n_draft_acc;
+            if (used_suffix) suffix_accepted += n_draft_acc;
             const int n_acc_step = n_draft_acc + 1;
             pipe.rollback(pos + n_acc_step);
             acc_start_prev = pos;
             n_acc_prev = n_acc_step;
             pos += n_acc_step;
+            if (use_suffix_hybrid) {
+                suffix_drafter.ingest(&tok, 1);
+                if (n_draft_acc > 0) suffix_drafter.ingest(draft_toks.data(), (size_t)n_draft_acc);
+            }
             for (int j = 0; j < n_draft_acc && !hit_eos && (int)gen.size() < max_tokens; ++j) {
                 const int em = draft_toks[(size_t)j];
                 gen.push_back(em);
@@ -6670,6 +6717,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             }
             tok = next_tok;
         }
+        (void)suffix_steps; (void)suffix_accepted;
     } else {
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
@@ -6711,6 +6759,7 @@ static void print_usage() {
         "Usage:\n"
         "  xe-serve --list-devices\n"
         "  xe-serve quickstart [--json] [--ram-gb N] [--vram-gb N] [--gpus N]\n"
+        "  xe-serve launcher|ui [--host 127.0.0.1] [--port 8080] [--serve-port 8000] [--models-dir DIR] [--api-key KEY] [--open]\n"
         "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve repl --model <dir> [--system <text>] [--no-think] [--config <file.json>]\n"
         "  xe-serve agent|launch <harness> [--model <dir>] [--port 8000] [--max-seq N] [--idle-exit 15m | --keep] [--sync] [-- <args...>]\n"
@@ -6731,7 +6780,7 @@ static void print_usage() {
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 32768; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -6754,6 +6803,10 @@ static void print_usage() {
         "  --default-max-tokens N        Serve mode: default output token cap (used for both KV admission and generation)\n"
         "                                when a request omits max_tokens / max_completion_tokens / max_output_tokens\n"
         "                                (default unset = fill remaining context up to max_seq / KV pool; Issue #98).\n"
+        "  --compact-threshold F         Serve mode: fraction of effective context (0..1, default 0.85; 0 disables) at\n"
+        "                                which X-Xe-Compact-Recommended: true and preflight compact_recommended fire so\n"
+        "                                clients can summarize/compact before hitting HTTP 400 context_length_exceeded\n"
+        "                                (env XE_COMPACT_THRESHOLD).\n"
         "  --log-requests                Serve mode with --max-concurrent >= 2: print one stderr line for every request that\n"
         "                                leaves the batch scheduler (cancelled while queued included): token counts, cache tier\n"
         "                                and miss reason, effective max_tokens (and whether it was the server default), queue\n"
@@ -6838,10 +6891,163 @@ static void print_usage() {
         "      --engram-dir <dir> (repeatable) --engram-format auto|fp8|lm4 --vram-cap <GiB>\n");
 }
 
+static std::atomic<xe2::launcher::LauncherServer*> g_active_launcher{nullptr};
+static void launcher_signal_handler(int) {
+    if (auto* srv = g_active_launcher.load(std::memory_order_acquire)) {
+        srv->request_stop();
+    }
+}
+
+static int run_launcher_subcommand(int argc, char** original_argv) {
+    using namespace xe2::launcher;
+    LauncherConfig lcfg;
+    std::string err;
+    const ArgsResult ar = parse_launcher_args(argc - 1, original_argv + 1, lcfg, &err);
+    if (ar == ArgsResult::Help) {
+        std::fputs(launcher_usage().c_str(), stdout);
+        return 0;
+    }
+    if (ar == ArgsResult::Error) {
+        std::fprintf(stderr, "Error: %s\n\n%s", err.c_str(), launcher_usage().c_str());
+        return 2;
+    }
+    if (lcfg.models_dir.empty()) {
+        const char* home = std::getenv("HOME");
+        lcfg.models_dir = (home && *home) ? (std::string(home) + "/models") : "/tmp/xe-serve-models";
+    } else if (lcfg.models_dir.rfind("~/", 0) == 0) {
+        const char* home = std::getenv("HOME");
+        if (home && *home) lcfg.models_dir = std::string(home) + lcfg.models_dir.substr(1);
+    }
+    try {
+        lcfg.models_dir = std::filesystem::weakly_canonical(std::filesystem::absolute(lcfg.models_dir)).string();
+    } catch (...) {}
+
+    std::vector<xe2::quickstart::DetectedGpu> detected;
+    try {
+        for (const auto& d : xe2::L0Runtime::probe_devices()) {
+            detected.push_back(xe2::quickstart::DetectedGpu{d.name, d.vram_bytes, d.device_id, d.arch_tag});
+        }
+    } catch (...) {}
+
+    auto make_hw = [&]() -> HardwareState {
+        HardwareState hw;
+        hw.devices = detected;
+        hw.gpus = detected.empty() ? 1 : (int)detected.size();
+        if (!detected.empty()) {
+            uint64_t min_vram = detected.front().vram_bytes;
+            for (const auto& d : detected) min_vram = std::min(min_vram, d.vram_bytes);
+            hw.per_gpu_vram_gb = (double)min_vram / 1073741824.0;
+        }
+        const HostRam ram = probe_host_ram_gb();
+        hw.host_ram_gb = ram.total_gb;
+        hw.host_ram_avail_gb = ram.avail_gb;
+        hw.storage = probe_storage(lcfg.models_dir);
+        return hw;
+    };
+
+    const std::string default_serve_host = lcfg.host == "0.0.0.0" ? "0.0.0.0" : "127.0.0.1";
+
+    LauncherCallbacks cb;
+    cb.ui_html = []() -> std::string { return std::string(kLauncherUiHtml); };
+    cb.build_state_json = [&](const ServerRuntimeState& s, const DownloadRuntimeState& d) -> std::string {
+        const HardwareState hw = make_hw();
+        const auto recipes = build_catalog(hw, lcfg.models_dir, lcfg.serve_port, default_serve_host);
+        std::string base = catalog_state_to_json(hw, recipes, lcfg.models_dir, default_serve_host, lcfg.serve_port);
+        if (!base.empty() && base.back() == '}') base.pop_back();
+        base += ",\"version\":" + json_stringify(xe2::proto::jv_str(XE_SERVE_VERSION));
+        base += ",\"models_dir\":" + json_stringify(xe2::proto::jv_str(lcfg.models_dir));
+        base += ",\"serve_port\":" + std::to_string(lcfg.serve_port);
+        base += ",\"serve_host\":" + json_stringify(xe2::proto::jv_str(default_serve_host));
+        base += ",\"server\":" + server_state_json(s);
+        base += ",\"download\":" + download_state_json(d);
+        base += "}";
+        return base;
+    };
+    cb.resolve_start = [&](const std::string& recipe_id, const std::string& overrides_json) -> LauncherCallbacks::StartSpec {
+        const HardwareState hw = make_hw();
+        const auto recipes = build_catalog(hw, lcfg.models_dir, lcfg.serve_port, default_serve_host);
+        const Recipe* rec = nullptr;
+        for (const auto& r : recipes) {
+            if (r.id == recipe_id) { rec = &r; break; }
+        }
+        if (!rec) throw std::invalid_argument("Unknown recipe_id: " + recipe_id);
+
+        LaunchOverrides ov;
+        if (!overrides_json.empty()) {
+            const JsonVal j = JsonParser::parse(overrides_json);
+            if (j.type == JsonVal::Object) {
+                if (j.has("max_seq") && j.at("max_seq").type == JsonVal::Number)
+                    ov.max_seq = (int)j.at("max_seq").as_int();
+                if (j.has("moe_host_gb") && j.at("moe_host_gb").type == JsonVal::Number)
+                    ov.moe_host_gb = (int)j.at("moe_host_gb").as_int();
+                if (j.has("kv_quant") && j.at("kv_quant").type == JsonVal::String)
+                    ov.kv_quant = j.at("kv_quant").str;
+                if (j.has("spec_k") && j.at("spec_k").type == JsonVal::Number)
+                    ov.spec_k = (int)j.at("spec_k").as_int();
+                if (j.has("compact_threshold") && j.at("compact_threshold").type == JsonVal::Number)
+                    ov.compact_threshold = j.at("compact_threshold").num;
+                if (j.has("port") && j.at("port").type == JsonVal::Number)
+                    ov.port = (int)j.at("port").as_int();
+                if (j.has("expose_lan") && j.at("expose_lan").type == JsonVal::Bool)
+                    ov.expose_lan = j.at("expose_lan").b;
+            }
+        }
+        LauncherCallbacks::StartSpec spec;
+        spec.recipe_id = rec->id;
+        spec.port = ov.port > 0 ? ov.port : lcfg.serve_port;
+        spec.host = ov.expose_lan ? "0.0.0.0" : default_serve_host;
+        spec.serve_argv = build_serve_argv(*rec, ov, lcfg.models_dir, default_serve_host, lcfg.serve_port);
+        spec.display_cmd = join_cmd("xe-serve", spec.serve_argv);
+        return spec;
+    };
+    cb.resolve_downloads = [&](const std::string& recipe_id, const std::string& part_id) -> std::vector<LauncherCallbacks::DownloadSpec> {
+        const HardwareState hw = make_hw();
+        const auto recipes = build_catalog(hw, lcfg.models_dir, lcfg.serve_port, default_serve_host);
+        const Recipe* rec = nullptr;
+        for (const auto& r : recipes) {
+            if (r.id == recipe_id) { rec = &r; break; }
+        }
+        if (!rec) throw std::invalid_argument("Unknown recipe_id: " + recipe_id);
+        std::vector<LauncherCallbacks::DownloadSpec> out;
+        const bool want_all = part_id.empty() || part_id == "all";
+        for (const auto& p : rec->downloads) {
+            if (!want_all && p.id != part_id) continue;
+            if (want_all && p.installed) continue;
+            LauncherCallbacks::DownloadSpec ds;
+            ds.recipe_id = rec->id;
+            ds.part_id = p.id;
+            ds.repo = p.repo;
+            ds.revision = p.revision;
+            ds.include = p.include;
+            ds.exclude = p.exclude;
+            ds.target_dir = p.target_subdir;
+            out.push_back(std::move(ds));
+        }
+        if (out.empty()) {
+            if (want_all) throw std::invalid_argument("All downloadable parts for " + recipe_id + " are already installed");
+            throw std::invalid_argument("Unknown download part_id: " + part_id);
+        }
+        return out;
+    };
+
+    LauncherServer server(lcfg, std::move(cb));
+    if (!server.listen(&err)) {
+        std::fprintf(stderr, "Error: %s\n", err.c_str());
+        return 1;
+    }
+    g_active_launcher.store(&server, std::memory_order_release);
+    std::signal(SIGINT, launcher_signal_handler);
+    std::signal(SIGTERM, launcher_signal_handler);
+    server.serve();
+    g_active_launcher.store(nullptr, std::memory_order_release);
+    return 0;
+}
+
 static int run_main(int argc, char** original_argv) {
     if (argc >= 2) {
         const std::string cmd = original_argv[1];
         if (cmd == "inspect") return xe2::run_checkpoint_inspect(argc, original_argv);
+        if (cmd == "launcher" || cmd == "ui") return run_launcher_subcommand(argc, original_argv);
         if (cmd == "quickstart") {
             auto probe_quickstart = []() -> std::vector<xe2::quickstart::DetectedGpu> {
                 std::vector<xe2::quickstart::DetectedGpu> out;
@@ -6961,6 +7167,8 @@ static int run_main(int argc, char** original_argv) {
     int max_seq = 32768;
     int max_tokens = 128;
     int default_max_tokens = 0;
+    double compact_threshold = HttpServerConfig{}.compact_threshold;
+    bool compact_threshold_set = false;
     bool log_requests = false;
     int suffix_k = 0;
     int dspark_k = 0;
@@ -7138,6 +7346,13 @@ static int run_main(int argc, char** original_argv) {
             const int n = parse_int(a, next_val(a, i));
             if (n < 1) throw std::runtime_error("--default-max-tokens must be >= 1 (got " + std::to_string(n) + ")");
             default_max_tokens = n;
+        }
+        else if (a == "--compact-threshold") {
+            const double f = parse_f64(a, next_val(a, i));
+            if (!std::isfinite(f) || f < 0.0 || f > 1.0)
+                throw std::runtime_error("--compact-threshold must be in [0, 1] (got " + std::to_string(f) + ")");
+            compact_threshold = f;
+            compact_threshold_set = true;
         }
         else if (a == "--log-requests") log_requests = true;
         else if (a == "--suffix-draft") suffix_k = parse_int(a, next_val(a, i));
@@ -7367,7 +7582,7 @@ static int run_main(int argc, char** original_argv) {
     if (suffix_k < 0) throw std::runtime_error("--suffix-draft must be >= 0");
     if (dspark_k < 0) throw std::runtime_error("--dspark must be >= 0");
     if (bench_depth < 0) throw std::runtime_error("--bench-depth must be >= 0");
-    if (prefill_chunk < 0 || prefill_chunk > 8192) throw std::runtime_error("--prefill-chunk must be in 0..8192 (0 = auto)");
+    if (prefill_chunk < 0 || prefill_chunk > 32768) throw std::runtime_error("--prefill-chunk must be in 0..32768 (0 = auto)");
     const xe2::NvmePrefixCliOptions nvme_prefix_cli = xe2::resolve_nvme_prefix_cli(
         prefix_cache_enabled,
         prefix_cache_nvme_dir_set, prefix_cache_nvme_dir_arg,
@@ -7416,6 +7631,15 @@ static int run_main(int argc, char** original_argv) {
             const bool from_cli = moe_kv_lend_arg.has_value();
             const char* env = from_cli ? nullptr : std::getenv("XE_MOE_KV_LEND");
             moe_cache.kv_lend = xe2::parse_moe_kv_lend(from_cli ? moe_kv_lend_arg->c_str() : env, from_cli ? "--moe-kv-lend" : "XE_MOE_KV_LEND");
+        }
+        if (!compact_threshold_set) {
+            if (const char* env = std::getenv("XE_COMPACT_THRESHOLD"); env && *env) {
+                const double f = parse_f64("XE_COMPACT_THRESHOLD", env);
+                if (!std::isfinite(f) || f < 0.0 || f > 1.0) {
+                    throw std::runtime_error("XE_COMPACT_THRESHOLD must be in [0, 1] (got '" + std::string(env) + "')");
+                }
+                compact_threshold = f;
+            }
         }
         if (!moe_hot_profile_arg) {
             if (const char* env = std::getenv("XE_MOE_HOT_PROFILE")) moe_hot_profile_arg = env;
@@ -7512,6 +7736,9 @@ static int run_main(int argc, char** original_argv) {
     if (!dsv41_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1 || moe_cache_bias > 0.0f || moe_host_off)) {
         throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots / --moe-cache-bias / --moe-host-gb off are DeepSeek-V4.1 only (got model_type=" + model_type + ")");
     }
+    if (!dsv41_type && prefill_chunk > 8192) {
+        throw std::runtime_error("--prefill-chunk must be in 0..8192 (0 = auto); only DeepSeek-V4.1 accepts up to 32768");
+    }
     if (dsv41_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
         throw std::runtime_error("deepseek_v41 supports --pp N|auto (not --tp / --pp-split) and --dspark 0..5, batch 1, no --moe-cache-slots / --dflash / --loop");
     }
@@ -7566,9 +7793,17 @@ static int run_main(int argc, char** original_argv) {
     if (qwen4_moe_type && moe_cache.host_gb >= 0.0 && !moe_cache.enabled) {
         throw std::runtime_error("--moe-host-gb needs --moe-cache-slots <N|auto>: it sizes the host side of the expert cache");
     }
-    if (moe_cache.kv_lend || !moe_cache.hot_profile.empty()) {
-        if (!qwen4_moe_type) throw std::runtime_error("--moe-kv-lend and --moe-hot-profile are Qwen4 MoE only (got model_type=" + model_type + ")");
-        if (!moe_cache.enabled) throw std::runtime_error("--moe-kv-lend and --moe-hot-profile need --moe-cache-slots <N|auto>: they size and fill the expert cache");
+    if (moe_cache.kv_lend) {
+        if (!qwen4_moe_type) throw std::runtime_error("--moe-kv-lend is Qwen4 MoE only (got model_type=" + model_type + ")");
+        if (!moe_cache.enabled) throw std::runtime_error("--moe-kv-lend needs --moe-cache-slots <N|auto>: it sizes the expert cache");
+    }
+    if (!moe_cache.hot_profile.empty()) {
+        if (!qwen4_moe_type && !dsv41_type) {
+            throw std::runtime_error("--moe-hot-profile is Qwen4 MoE / DeepSeek-V4.1 only (got model_type=" + model_type + ")");
+        }
+        if (qwen4_moe_type && !moe_cache.enabled) {
+            throw std::runtime_error("--moe-hot-profile on Qwen4 MoE needs --moe-cache-slots <N|auto>");
+        }
     }
     if (model_type == "gemma4") {
         if (!moe_policy_arg.empty() && (moe_policy_arg == "global" || moe_policy_arg == "rrip")) {
@@ -7624,9 +7859,9 @@ static int run_main(int argc, char** original_argv) {
         // serve renders every chat request with the C++ copy of the checkpoint's template: refuse a different one.
         if (serve_mode || !chat_text.empty()) xe2::nemotron_h_check_chat_template(model_dir);
     }
-    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && model_type != "nemotron_h" && prefill_chunk > 128) {
+    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && model_type != "nemotron_h" && prefill_chunk > 128) {
         // Gemma-4 and Llama/Qwen3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3 up to 2048).
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, and Gemma-4");
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, Gemma-4 and deepseek_v41");
     }
     xe2::Q4KvLayout kv_layout = xe2::q4_kv_layout_from_cli(kv_quant_str);
     const xe2::Q4KvQuant kv_quant = kv_layout.asymmetric() ? xe2::Q4KvQuant::Bf16 : kv_layout.k_quant;
@@ -8147,6 +8382,7 @@ static int run_main(int argc, char** original_argv) {
             };
             hcfg.max_seq = max_seq;
             hcfg.default_max_tokens = default_max_tokens;
+            hcfg.compact_threshold = compact_threshold;
             hcfg.max_concurrent = max_concurrent;
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             hcfg.sse_keep_alive_interval = sse_keep_alive_interval;
@@ -8190,6 +8426,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.drafter = dflash ? "dflash" : (mtp_k > 0 ? "mtp" : "none");
             // A prompt the unified KV pool cannot hold is refused as HTTP 400 before any header is sent.
             hcfg.kv_pool_capacity_tokens = [&tp_engine] { return tp_engine.kv_unified() ? tp_engine.kv_pool_capacity_tokens() : 0; };
+            hcfg.kv_pool_free_tokens = [&tp_engine] { return tp_engine.kv_unified() ? tp_engine.kv_pool_free_tokens() : -1; };
             hcfg.kv_pool_explain = [&tp_engine](int tokens) {
                 return xe2::kv_admit_message(tp_engine.kv_pool_alone(tokens), tokens, tp_engine.kv_pool_capacity_tokens(),
                                              tp_engine.kv_pool_chunk_bytes());
@@ -8270,6 +8507,7 @@ static int run_main(int argc, char** original_argv) {
         po.model.max_seq_len = max_seq;
         po.model.expert_vram_slots = expert_vram_slots;
         po.model.moe_cache_bias = moe_cache_bias;
+        po.model.moe_hot_profile = moe_cache.hot_profile;
         po.model.host_tier_disabled = moe_host_off;
         if (!vram_reserve_arg.empty() || std::getenv("XE_VRAM_RESERVE_MB") != nullptr) {
             po.model.vram_reserve_bytes = xe2::vram_reserve_bytes();
@@ -8306,6 +8544,7 @@ static int run_main(int argc, char** original_argv) {
             hc.device_name = "pipeline x" + std::to_string(pipe.num_stages());
             hc.max_seq = pipe.max_seq_len();
             hc.default_max_tokens = default_max_tokens;
+            hc.compact_threshold = compact_threshold;
             hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             hc.sse_keep_alive_interval = sse_keep_alive_interval;
             hc.header_timeout_seconds = header_timeout_s;
@@ -8324,12 +8563,14 @@ static int run_main(int argc, char** original_argv) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 run_dsv41_session(pipe, req.prompt_ids, req.max_tokens, eff_dspark_k, prefill_chunk, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                pipe.save_hot_profile();
                 return st;
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
         int rc = run_dsv41_session(pipe, prompt, max_tokens, eff_dspark_k, prefill_chunk, stop_on_eos, eos_ids, sp, dump_logits_path, io);
+        pipe.save_hot_profile();
         finish_cli_io(dec);
         return rc;
     }
@@ -8403,6 +8644,7 @@ static int run_main(int argc, char** original_argv) {
         hc.vram_gib = (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0);
         hc.max_seq = max_seq;
         hc.default_max_tokens = default_max_tokens;
+        hc.compact_threshold = compact_threshold;
         hc.sse_keep_alive_interval = sse_keep_alive_interval;
         hc.header_timeout_seconds = header_timeout_s;
         hc.keep_alive_idle_seconds = keep_alive_timeout_s;
@@ -8931,6 +9173,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.drafter = dflash ? "dflash" : (mtp_k > 0 ? "mtp" : "none");
             // A prompt the unified KV pool cannot hold is refused as HTTP 400 before any header is sent.
             hcfg.kv_pool_capacity_tokens = [&engine] { return engine.kv_unified() ? engine.kv_pool_capacity_tokens() : 0; };
+            hcfg.kv_pool_free_tokens = [&engine] { return engine.kv_unified() ? engine.kv_pool_free_tokens() : -1; };
             hcfg.kv_pool_explain = [&engine](int tokens) {
                 return xe2::kv_admit_message(engine.kv_pool_alone(tokens), tokens, engine.kv_pool_capacity_tokens(),
                                              engine.kv_pool_chunk_bytes());

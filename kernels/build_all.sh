@@ -184,13 +184,15 @@ TARGETS = [
          "qwen4_moe_w3a8_dpas_tile128_bf16_r32_pk", "qwen4_moe_pack_a8_tiles_pk",
      )),
     # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
-    # 30 kernels + Intel_Symbol_Table_Void_Program (IGC emits it for the .data.const of the math builtins).
+    # Kernel counts include Intel_Symbol_Table_Void_Program for the math builtins.
+    # 47 = 46 kernels + Intel_Symbol_Table_Void_Program (includes DSpark fused Markov/init/r4 + MoE SwiGLU+rot + 1-launch repack).
     ("deepseek_v41_ops", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     36, True, None),
+     47, True, None),
+    # One 8-head group per subgroup on the narrower register file.
     ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
-     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     36, False, ("dsv41_",)),
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DDSV41_GRF128",
+     47, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
@@ -220,22 +222,25 @@ TARGETS = [
     # 118 = 12 prep/glue + 9 dense dec + 4 lm_head FP32 dec + 7 MoE dec (grouped M=1..16 + dual gate/up)
     #     + 6 dense i8 pre + 6 MoE i8 pre + 9 dense f16 pre + 7 MoE 128M f16 pre + 7 MoE 32M 128-GRF f16 pre
     #     + 21 MoE 128M raw1024 fast H128/fused-SiLU pre (t128/t256/t256_silu x b4..b12)
-    #     + 30 MoE 128M Zero-Bias i8 x u8 fast H128/fused-SiLU pre (t256/t256_silu/t256_silu_row/t512/t512_silu_row x b4..b10).
+    #     + 30 MoE 128M Zero-Bias i8 x u8 fast H128/fused-SiLU pre (t256/t256_silu/t256_silu_row/t512/t512_silu_row x b4..b10)
+    #     + 11 expert-slab grouped MoE decode (1 input rotation + 10 dec b3..b16, DeepSeek-V4.1 VRAM pool)
+    #     + 7 expert-slab grouped MoE prefill (1 INT8 input quantization + 6 Zero-Bias i8 pre b4..b10).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     120, True, None),
+     150, True, None),
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     39, False, (
+     63, False, (
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
      )),
     # L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): decode a 128-multiple column strip of the
     # trellis weights into an L2-resident VNNI scratch once, then run a pure XMX GEMM with a fused H128/svh/bias epilogue.
-    # 17 = 6 INT8 strip dequant (b4,b5,b6,b7,b8,b10) + 9 exact FP16 strip dequant (b4..b16) + INT8 g128 GEMM + FP16 GEMM.
+    # 24 = 6 INT8 strip dequant (b4,b5,b6,b7,b8,b10) + 9 exact FP16 strip dequant (b4..b16) + INT8 g128 GEMM + FP16 GEMM
+    #    + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM (DeepSeek-V4.1 routed-expert prefill).
     ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     17, True, None),
+     24, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

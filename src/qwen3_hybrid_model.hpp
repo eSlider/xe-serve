@@ -5,6 +5,7 @@
 #include "l0_runtime.hpp"
 #include "qwen3_hybrid_layout.hpp"
 #include "qwen4_exl3.hpp"
+#include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "safetensors.hpp"
 #include <array>
@@ -134,6 +135,7 @@ public:
     ze_module_handle_t mod_exl3_128_ = nullptr; // 128-GRF input prep, decode and lm_head
     ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_dec_{};     // b4..b16 (128-GRF, M = 1..16)
+    Exl3DecSk exl3_sk_;   // Split-K dense decode for narrow-N projections (src/exl3_dense_dec_sk.hpp)
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_f16_{}; // b4..b16 (256-GRF, M > 16)
     ze_kernel_handle_t k_exl3_in_i8_ = nullptr;                // opt-in --exl3-prefill-dtype int8: rotate + g128 A8
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_i8_{};  // b4..b10 (256-GRF, zero-bias W8 x g128 A8)

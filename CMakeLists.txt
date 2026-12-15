@@ -11,6 +11,7 @@ add_executable(xe-serve
     src/checkpoint_inspect.cpp
     src/tokenizer.cpp
     src/http_server.cpp
+    src/launcher_server.cpp
     src/structured_output.cpp
     src/gemma4_model.cpp
     src/gemma4_dflash.cpp

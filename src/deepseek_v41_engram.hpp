@@ -15,7 +15,8 @@
 //   LM4           `engram_layer_<L>_lm4.bin` (DsEngramLm4Header, then rows of 128 B nibbles + 8 B e8m0 scales) in the
 //                 model directory or an --engram-dir directory, symlinks followed.
 // Rows are read with pread (O_DIRECT through an aligned bounce when the file system allows it) into a RAM row cache
-// (LRU, whole rows), so layer 1 and layer 14 can sit on different disks.
+// (LRU, whole rows), so layer 1 and layer 14 can sit on different disks. A forward call fetches its rows through a
+// DsEngramPrefetch worker so the reads overlap the GPU work of the layers before each Engram layer.
 #include "qwen4_moe_tiers.hpp"
 #include "safetensors.hpp"
 
@@ -143,6 +144,40 @@ private:
     bool direct_ = true;
     std::unique_ptr<MoePreadPool> pool_;
     uint32_t take_slot();
+};
+
+// One forward call's Engram row prefetch. The row ids of every Engram layer depend only on the token ids, so they are
+// all known before the first layer runs. A worker thread reads each requested layer's rows (RAM row cache, L3-hot
+// front cache, O_DIRECT misses) in token-tile order into the caller's staging buffers, publishing progress after each
+// tile; the consumer waits only for the rows of the tile it is about to copy to the device.
+class DsEngramPrefetch {
+public:
+    struct Layer {
+        int li = -1;                 // engram layer index (0-based position in the store's table list)
+        uint8_t* codes = nullptr;    // [n_tokens * cols * payload(li)] bytes, row j at j * payload(li)
+        uint8_t* scales = nullptr;   // [n_tokens * cols * 8] bytes, row j at j * 8
+    };
+    // rows: the DsEngramHash::hash output of the call, [n_tokens * n_layers * cols]; it must outlive the prefetch.
+    // The layers are fetched in the order given (give the earliest model layer first). Progress is published per
+    // tile_tokens tokens of a layer.
+    DsEngramPrefetch(DsEngramStore& store, std::vector<Layer> layers, const int64_t* rows, int n_tokens, int n_layers,
+                     int cols, int tile_tokens = 512);
+    ~DsEngramPrefetch();
+    DsEngramPrefetch(const DsEngramPrefetch&) = delete;
+    DsEngramPrefetch& operator=(const DsEngramPrefetch&) = delete;
+
+    // Blocks until rows [0, row_end) of engram layer li are in that layer's staging buffer (row_end is an index into
+    // the layer's row list [0, n_tokens * cols]). Rethrows the worker's error; throws if li was not requested or the
+    // worker finished without the requested rows.
+    void wait_rows(int li, size_t row_end);
+    // Rows already fetched for engram layer li (n_tokens * cols when complete), 0 if li was not requested.
+    size_t done_rows(int li) const;
+    size_t row_count() const { return row_count_; }
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    size_t row_count_ = 0;
 };
 
 } // namespace xe2

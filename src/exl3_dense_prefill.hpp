@@ -52,6 +52,7 @@ struct Exl3DpPart {
     int ldc = 0;                   // output row pitch in elements (the fused projection width)
     int col_off = 0;               // first output column of this part
     int apply_h128 = 1;            // 1 for every dense projection (output Hadamard)
+    bool prep_done = false;        // the scratch already holds this x rotated with this suh (same M, K, path)
 };
 
 inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kernel_dir, bool want_i8,
@@ -111,7 +112,8 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part strip does not fit the scratch");
     }
 
-    if (i8) {
+    if (p.prep_done) {
+    } else if (i8) {
         l0.launch(k.prep_i8, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);
     } else {
         l0.launch(k.prep_f16, (uint32_t)(p.K / 128), (uint32_t)p.M, 1u, 16u, 1u, 1u, p.x, p.suh, s.a_f16, p.M, p.K);

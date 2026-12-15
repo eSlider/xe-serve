@@ -1014,6 +1014,28 @@ int main() {
     test_auto_max_seq_sizing();
     test_harness_plans();
     test_vision_protocols_and_vram_sizing();
+    {
+        agent::ServerCapabilities cap;
+        std::string err;
+        check(agent::parse_capabilities(
+                  R"({"protocols":["chat","responses"],"model":"m","max_seq":262144,"effective_max_seq":112000,"compact_at_tokens":89600})",
+                  cap, err) &&
+                  cap.max_seq == 262144 && cap.effective_max_seq == 112000 && cap.compact_at_tokens == 89600,
+              "capabilities: parses effective_max_seq and compact_at_tokens");
+        agent::LaunchConfig lcfg;
+        lcfg.harness = "codex";
+        lcfg.model_id = "m";
+        lcfg.max_seq = cap.effective_max_seq;
+        lcfg.compact_at_tokens = cap.compact_at_tokens;
+        agent::LaunchPlan plan;
+        check(agent::build_launch_plan(lcfg, plan, err), "codex: builds plan with server compact_at_tokens");
+        bool has_ctx = false, has_cmp = false;
+        for (const auto& a : plan.argv) {
+            if (a == "model_context_window=112000") has_ctx = true;
+            if (a == "model_auto_compact_token_limit=89600") has_cmp = true;
+        }
+        check(has_ctx && has_cmp, "codex: honors effective_max_seq and server compact_at_tokens");
+    }
     if (g_fail > 0) {
         std::fprintf(stderr, "FAILED: %d check(s) failed\n", g_fail);
         return 1;

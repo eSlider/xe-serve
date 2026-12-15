@@ -340,6 +340,8 @@ struct ServerCapabilities {
     std::string model;
     std::string family;
     int max_seq = 0;
+    int effective_max_seq = 0;
+    int compact_at_tokens = 0;
     int max_concurrent = 1;
     bool tools = false;
     bool reasoning = false;
@@ -375,6 +377,12 @@ inline bool parse_capabilities(const std::string& json_body, ServerCapabilities&
     out.model = proto::jget_str(v, "model");
     out.family = proto::jget_str(v, "family");
     if (const JsonVal* ms = proto::jget(v, "max_seq"); ms && ms->type == JsonVal::Number) out.max_seq = (int)ms->as_int(0);
+    if (const JsonVal* ems = proto::jget(v, "effective_max_seq"); ems && ems->type == JsonVal::Number) {
+        out.effective_max_seq = (int)ems->as_int(0);
+    }
+    if (const JsonVal* cat = proto::jget(v, "compact_at_tokens"); cat && cat->type == JsonVal::Number) {
+        out.compact_at_tokens = (int)cat->as_int(0);
+    }
     if (const JsonVal* mc = proto::jget(v, "max_concurrent"); mc && mc->type == JsonVal::Number) out.max_concurrent = (int)mc->as_int(1);
     if (const JsonVal* t = proto::jget(v, "tools"); t && t->type == JsonVal::Bool) out.tools = t->b;
     if (const JsonVal* r = proto::jget(v, "reasoning"); r && r->type == JsonVal::Bool) out.reasoning = r->b;
@@ -480,6 +488,7 @@ struct LaunchConfig {
     int port = 8000;
     std::string model_id;
     int max_seq = 32768;
+    int compact_at_tokens = 0;     // 0 = derive 85% of max_seq for harnesses that support auto-compact limits
     std::string api_key;           // empty -> uses local placeholder token for clients that require one
     bool prefix_cache = false;
     bool sync_config = false;
@@ -568,7 +577,9 @@ inline bool build_launch_plan(const LaunchConfig& cfg, LaunchPlan& out, std::str
         }
         for (const auto& a : cfg.extra_args) out.argv.push_back(a);
     } else if (out.harness == "codex") {
-        const int auto_compact = (int)std::max<int64_t>(2048, ((int64_t)max_seq * 85) / 100);
+        const int auto_compact = (cfg.compact_at_tokens > 0 && cfg.compact_at_tokens < max_seq)
+            ? std::max(2048, cfg.compact_at_tokens)
+            : (int)std::max<int64_t>(2048, ((int64_t)max_seq * 85) / 100);
         out.set_env.emplace_back("OPENAI_API_KEY", token);
         out.set_env.emplace_back("XE_SERVE_API_KEY", token);
         out.argv.push_back("codex");
@@ -1402,7 +1413,9 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
     lcfg.host = host;
     lcfg.port = port;
     lcfg.model_id = !cap.model.empty() ? cap.model : served_model_name;
-    lcfg.max_seq = (cap.max_seq > 0) ? cap.max_seq : ((max_seq_override > 0) ? max_seq_override : 32768);
+    const int reported_max = (cap.effective_max_seq > 0) ? cap.effective_max_seq : cap.max_seq;
+    lcfg.max_seq = (reported_max > 0) ? reported_max : ((max_seq_override > 0) ? max_seq_override : 32768);
+    lcfg.compact_at_tokens = cap.compact_at_tokens;
     lcfg.api_key = api_key;
     lcfg.prefix_cache = cap.prefix_cache;
     lcfg.sync_config = sync_config;

@@ -783,6 +783,7 @@ void Gemma4Engine::load_exl3_kernels() {
     k_exl3_dense_dec_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b12"), "exl3_mul1_dense_dec_b12");
     k_exl3_dense_dec_[7] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b14"), "exl3_mul1_dense_dec_b14");
     k_exl3_dense_dec_[8] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b16"), "exl3_mul1_dense_dec_b16");
+    exl3_sk_ = exl3_dec_sk_load(l0_, mod_exl3_128_);   // Split-K narrow-N decode (XE_EXL3_NO_SK=1 disables)
 
     // 4 lm_head FP32 decode kernels (128-GRF, exact FP16 DPAS, M=1..16 strictly M-invariant)
     k_exl3_lmhead_dec_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_lmhead_dec_b8"),  "exl3_mul1_lmhead_dec_b8");
@@ -1588,7 +1589,9 @@ void Gemma4Engine::launch_exl3_linear(const PackedLinear& lin, void* x, void* ou
             }
             l0_.launch(k_exl3_in_f16_, (uint32_t)(p0.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
                        x, p0.suh, d_exl3_a_f16_, M, p0.K);
-            if (moe_slot0 >= 0) {
+            // A narrow part takes the Split-K decode (more work-groups than the one-per-128-columns kernels below).
+            const bool sk_split = exl3_sk_.enabled && exl3_dec_sk_split(p0.N, p0.K, exl3_sk_.target_wgs) > 1;
+            if (moe_slot0 >= 0 && !sk_split) {
                 // Single-projection 2D-prefetched decode path (E=1) for b4..b12.
                 l0_.launch(k_exl3_moe_dec_[(size_t)moe_slot0],
                            (uint32_t)((p0.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
@@ -1596,8 +1599,8 @@ void Gemma4Engine::launch_exl3_linear(const PackedLinear& lin, void* x, void* ou
                            d_exl3_a_f16_, p0.w_pack, p0.svh, dst,
                            d_exl3_zero_id_, grp_ptr, M, p0.N, p0.K, E_one, topk_one, gs_val, is_m16, apply_h128);
             } else {
-                l0_.launch(k_exl3_dense_dec_[(size_t)slot0], (uint32_t)((p0.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                           d_exl3_a_f16_, p0.w_pack, p0.svh, dst, M, p0.N, p0.K, apply_h128);
+                exl3_dense_dec_launch(l0_, exl3_sk_, k_exl3_dense_dec_[(size_t)slot0], p0.bits2, d_exl3_a_f16_, p0.w_pack,
+                                      p0.svh, dst, M, p0.N, p0.K, apply_h128);
             }
             if (need_d2d) {
                 l0_.d2d_2d(out, (size_t)lin.N * 2u, (size_t)p0.col_offset * 2u,

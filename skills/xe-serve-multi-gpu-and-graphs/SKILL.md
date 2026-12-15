@@ -61,6 +61,8 @@ Explicit `--pp N` uses `pp_balanced_bounds`: a byte-balanced deterministic split
 
 The 4H hyper-connection state is part of the stage handoff. Do not pipeline only the final hidden state and assume the hyper-connection can be reconstructed later. `--pp > 1` is currently Qwen4 MoE-only and incompatible with MTP because the MTP head needs embedding and last hidden state on one GPU; `src/main.cpp` enforces that.
 
+`DeepseekV41Pipeline` (`--pp`) uses device-linked stage hand-off for decode/verify (`S <= kMaxVerify`, `XE_PP_NO_P2P=1` / `XE_DSV41_LINK_SYNC=1` rollbacks) and keeps host hand-off for prefill wavefronts.
+
 ## Command-list graph replay
 
 `src/qwen4_step_graph.hpp` defines the pure shape/key logic:

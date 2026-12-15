@@ -618,6 +618,46 @@ EXL3_DP_DEFINE_STRIP(exl3_dp_strip_f16_b12, 24, EXL3_BLK_STEP_b12, exl3_b12_tile
 EXL3_DP_DEFINE_STRIP(exl3_dp_strip_f16_b14, 28, EXL3_BLK_STEP_b14, exl3_b14_tile_f16_exact,      EXL3_DP_STEP_F16, 8)
 EXL3_DP_DEFINE_STRIP(exl3_dp_strip_f16_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_tile_f16_exact,      EXL3_DP_STEP_F16, 8)
 
+// Grouped dequantization over an expert slab (DeepSeek-V4.1 routed experts, one slot holds all parts of one expert):
+// item z decodes all N columns of the projection at Slab + Items[z] * slot_bytes + w_off into
+// Wq + z * (N / 16) * K * DW_PER_K, the layout EXL3_DP_DEFINE_STRIP writes for one strip with n_begin = 0, n_cnt = N.
+//   Grid: (ceil(N / 128), ceil(K / 128 / blk_per_item), n_items), Local: (128, 1, 1)
+#define EXL3_DP_DEFINE_STRIP_SLAB(KNAME, ROWS_PER_BLK, BLK_MACRO, TILE_FN, STEP_FN, DW_PER_K) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void KNAME( \
+    global const uchar* restrict Slab, \
+    global const int*   restrict Items, \
+    global uint*        restrict Wq, \
+    const ulong slot_bytes, const ulong w_off, const int N, const int K, const int blk_per_item \
+) { \
+    const int sg   = (int)get_sub_group_id(); \
+    const int lane = (int)get_sub_group_local_id(); \
+    const int nt   = (int)get_group_id(0) * 8 + sg; \
+    if (nt * 16 >= N) return; \
+    const int n0   = nt * 16; \
+    const int ch   = lane >> 3; \
+    const int n_blk      = K >> 7; \
+    const int total_rows = n_blk * (ROWS_PER_BLK); \
+    const int blk0 = (int)get_group_id(1) * blk_per_item; \
+    const int blk1 = min(blk0 + blk_per_item, n_blk); \
+    const int item = (int)get_group_id(2); \
+    global const uint* W_pack = (global const uint*)(Slab + (ulong)Items[item] * slot_bytes + w_off); \
+    global uint* wq = Wq + ((long)item * (N >> 4) + nt) * K * (DW_PER_K); \
+    __attribute__((opencl_unroll_hint(1))) \
+    for (int blk = blk0; blk < blk1; ++blk) { \
+        BLK_MACRO(W_pack, total_rows, blk, TILE_FN, STEP_FN); \
+    } \
+}
+
+// INT8 slab strips (b4, b5, b6, b7, b8, b10)
+EXL3_DP_DEFINE_STRIP_SLAB(exl3_dp_strip_i8_slab_b4,   8, EXL3_BLK_STEP_b4,  exl3_dp_tile_i8_pad8, EXL3_DP_STEP_I8, 4)
+EXL3_DP_DEFINE_STRIP_SLAB(exl3_dp_strip_i8_slab_b5,  10, EXL3_BLK_STEP_b5,  exl3_dp_tile_i8_pad8, EXL3_DP_STEP_I8, 4)
+EXL3_DP_DEFINE_STRIP_SLAB(exl3_dp_strip_i8_slab_b6,  12, EXL3_BLK_STEP_b6,  exl3_dp_tile_i8_pad8, EXL3_DP_STEP_I8, 4)
+EXL3_DP_DEFINE_STRIP_SLAB(exl3_dp_strip_i8_slab_b7,  14, EXL3_BLK_STEP_b7,  exl3_dp_tile_i8_pad8, EXL3_DP_STEP_I8, 4)
+EXL3_DP_DEFINE_STRIP_SLAB(exl3_dp_strip_i8_slab_b8,  16, EXL3_BLK_STEP_b8,  exl3_dp_tile_i8_pad8, EXL3_DP_STEP_I8, 4)
+EXL3_DP_DEFINE_STRIP_SLAB(exl3_dp_strip_i8_slab_b10, 20, EXL3_BLK_STEP_b10, exl3_dp_tile_i8_pad8, EXL3_DP_STEP_I8, 4)
+
+#undef EXL3_DP_DEFINE_STRIP_SLAB
 #undef EXL3_DP_DEFINE_STRIP
 
 // =========================================================================
@@ -817,6 +857,109 @@ kernel void exl3_dp_gemm_i8(
     const int colx1 = colx0 + 16;
     const float sv0 = live_n ? (float)Svh[n_begin + nt0 * 16 + lane]       : 0.0f;
     const float sv1 = live_n ? (float)Svh[n_begin + nt0 * 16 + 16 + lane]  : 0.0f;
+    EXL3_DP_EPI_RB(f0, f4, rm0 +  0, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
+    EXL3_DP_EPI_RB(f1, f5, rm0 +  8, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
+    EXL3_DP_EPI_RB(f2, f6, rm0 + 16, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
+    EXL3_DP_EPI_RB(f3, f7, rm0 + 24, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
+}
+
+// ---- B.1g Grouped INT8 strip GEMM over dequantized routed experts (DeepSeek-V4.1) ----
+//   Row tile u = (item RT[4u], slot RT[4u+1], first row RT[4u+2], rows RT[4u+3] in 1..WG_TM) multiplies rows
+//   [r0, r0 + rows) of A_i8 [P, K] (Sx [K/128, P], Xhat_sum [P]) by all N columns of item's weights at
+//   Wq + item * (N / 16) * K * 4 (exl3_dp_strip_i8_slab_b*), with svh from Slab + slot * slot_bytes + svh_off, and writes
+//   the same rows of Out [P, N]. Every row gets the arithmetic of exl3_dp_gemm_i8 (same K loop and epilogue; rows are
+//   independent, so the rows of other tiles that the 32-row sub-group reads are computed but never stored).
+//   Grid: (ceil(N / WG_TN), n_row_tiles, 1), Local: (16 * NSG, 1, 1). K % 128 == 0, N % 128 == 0.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16 * EXL3_DP_NSG, 1, 1)))
+kernel void exl3_dp_gemm_i8_grp(
+    global const char*  restrict A_i8,
+    global const float* restrict Sx,
+    global const float* restrict Xhat_sum,
+    global const uint*  restrict Wq_all,
+    global const uchar* restrict Slab,
+    global const int*   restrict RT,
+    global ushort*      restrict Out,
+    const ulong slot_bytes, const ulong svh_off,
+    const int P, const int N, const int K, const int apply_out_h128
+) {
+    local float slm_epi[EXL3_DP_NSG][2][8][16];
+    const int wg_x   = (int)get_group_id(0);
+    const int u      = (int)get_group_id(1);
+    const int item   = RT[4 * u + 0];
+    global const half* Svh = (global const half*)(Slab + (ulong)RT[4 * u + 1] * slot_bytes + svh_off);
+    const int r0     = RT[4 * u + 2];
+    const int M      = r0 + RT[4 * u + 3];   // store limit: rows of this tile only
+    const int ldc    = N;
+    const int sg     = (int)get_sub_group_id();
+    const int lane   = (int)get_sub_group_local_id();
+    const int sgm    = sg / EXL3_DP_SG_N;
+    const int sgn    = sg - sgm * EXL3_DP_SG_N;
+    const int rm0    = r0 + sgm * 32;
+    const int nt_tot = N >> 4;
+    const int nt0    = wg_x * (EXL3_DP_WG_TN >> 4) + sgn * 2;
+    const bool live_n = nt0 < nt_tot;
+    const int ntc    = live_n ? nt0 : 0;
+    const int kb_tot = K >> 5;
+    global const uint* wt0 = Wq_all + ((long)item * nt_tot + ntc) * kb_tot * 128;
+    global const uint* wt1 = wt0 + (long)kb_tot * 128;
+
+    float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0, f6 = f0, f7 = f0;
+    const int n_grp = K >> 7;
+    const bool sx_full = (rm0 + 32 <= P);
+
+    for (int g = 0; g < n_grp; ++g) {
+        const int kb = g * 4;
+        int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+#ifdef EXL3_DP_PREFETCH
+        if (g + EXL3_DP_PF_DIST < n_grp) {
+            const int kp = kb + 4 * EXL3_DP_PF_DIST;
+            if (sgn == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, P, K, (int2)(kp * 16,       rm0));
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, P, K, (int2)((kp + 2) * 16, rm0));
+            }
+            if (sgm == 0) {
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, (kp + 2) * 8));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, (kp + 2) * 8));
+            }
+        }
+#endif
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const exl3_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                (long)A_i8, K - 1, P - 1, K - 1, (int2)((kb + 2 * h) * 16, rm0));
+            const int8 b00 = EXL3_DP_LDB(wt0, kb + 2 * h),     b01 = EXL3_DP_LDB(wt1, kb + 2 * h);
+            const int8 b10 = EXL3_DP_LDB(wt0, kb + 2 * h + 1), b11 = EXL3_DP_LDB(wt1, kb + 2 * h + 1);
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 0), b00, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 0), b01, d0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 1), b00, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 1), b01, d1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 2), b00, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 2), b01, d2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 3), b01, d3);
+            c0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 4), b10, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 4), b11, d0);
+            c1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 5), b10, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 5), b11, d1);
+            c2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 6), b10, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 6), b11, d2);
+            c3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 7), b11, d3);
+        }
+        global const float* sxg = Sx + (long)g * P + rm0;
+        float8 s0, s1, s2, s3;
+        if (sx_full) {
+            s0 = vload8(0, sxg);      s1 = vload8(0, sxg + 8);
+            s2 = vload8(0, sxg + 16); s3 = vload8(0, sxg + 24);
+        } else {
+            s0 = exl3_load_sx8(sxg, 0,  P - rm0); s1 = exl3_load_sx8(sxg, 8,  P - rm0);
+            s2 = exl3_load_sx8(sxg, 16, P - rm0); s3 = exl3_load_sx8(sxg, 24, P - rm0);
+        }
+        f0 = fma(convert_float8(c0), s0, f0); f1 = fma(convert_float8(c1), s1, f1);
+        f2 = fma(convert_float8(c2), s2, f2); f3 = fma(convert_float8(c3), s3, f3);
+        f4 = fma(convert_float8(d0), s0, f4); f5 = fma(convert_float8(d1), s1, f5);
+        f6 = fma(convert_float8(d2), s2, f6); f7 = fma(convert_float8(d3), s3, f7);
+    }
+
+    const int colx0 = nt0 * 16;
+    const int colx1 = colx0 + 16;
+    const float sv0 = live_n ? (float)Svh[nt0 * 16 + lane]       : 0.0f;
+    const float sv1 = live_n ? (float)Svh[nt0 * 16 + 16 + lane]  : 0.0f;
     EXL3_DP_EPI_RB(f0, f4, rm0 +  0, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
     EXL3_DP_EPI_RB(f1, f5, rm0 +  8, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);
     EXL3_DP_EPI_RB(f2, f6, rm0 + 16, 1, EXL3_C_MUL1_4X_F32 * EXL3_INV_SQRT128, EXL3_C_MUL1_4X_F32);

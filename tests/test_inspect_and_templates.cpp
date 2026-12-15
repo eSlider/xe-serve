@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
 
     std::unordered_map<std::string, ToolParamSchema> tools{{"weather", {}}};
     const std::string call = R"(<|tool_call>call:weather{city:<|"|>Madrid, {Spain}<|"|>,options:[true,null,{x:-1.5}]}<tool_call|>)";
-    ToolCallStreamParser streaming(tools, true);
+    ToolCallStreamParser streaming(tools, ToolFormat::Gemma);
     std::vector<ParsedToolCall> calls;
     for (char c : call) {
         auto parts = streaming.push(std::string(1, c));
@@ -143,11 +143,11 @@ int main(int argc, char** argv) {
     assert(streaming.finish().content.empty());
     assert(calls.size() == 1 && calls[0].name == "weather");
     assert(JsonParser::parse(calls[0].arguments_json).at("city").str == "Madrid, {Spain}");
-    ToolCallStreamParser whole(tools, true);
+    ToolCallStreamParser whole(tools, ToolFormat::Gemma);
     auto result = whole.push("Before " + call + " after");
     assert(result.calls.size() == 1 && result.calls[0].arguments_json == calls[0].arguments_json);
     assert(result.content == "Before  after");
-    ToolCallStreamParser legacy(tools, true, true);
+    ToolCallStreamParser legacy(tools, ToolFormat::GemmaLegacy);
     assert(legacy.push("<|call>call:weather{}<call|>").calls.size() == 1);
     assert(legacy.push("<|call>call:unknown{}<call|>").calls.empty());
 
@@ -156,6 +156,80 @@ int main(int argc, char** argv) {
     opt.effort = ThinkEffort::Low;
     const auto ink = tok.apply_chat_template("inkling2", {{"developer", "Be brief."}}, opt);
     assert(ink.find("Be brief.") != std::string::npos && ink.find("0.3") != std::string::npos);
+
+    // DeepSeek-V4.1 reasoning efforts: off, low (50), high (75), xhigh/max (100), and numeric 1..100.
+    {
+        ChatTemplateOptions ds;
+        ds.add_generation_prompt = true;
+        ds.enable_thinking = true;
+        ds.effort = ThinkEffort::Low;
+        const auto s50 = tok.apply_chat_template("deepseek_v41", {{"user", "hi"}}, ds);
+        assert(s50.find("Reasoning Effort: 50 ") != std::string::npos && s50.find("<think>") != std::string::npos);
+        ds.effort = ThinkEffort::High;
+        const auto s75 = tok.apply_chat_template("deepseek_v41", {{"user", "hi"}}, ds);
+        assert(s75.find("Reasoning Effort: 75 ") != std::string::npos);
+        ds.effort = ThinkEffort::XHigh;
+        const auto s100 = tok.apply_chat_template("deepseek_v41", {{"user", "hi"}}, ds);
+        assert(s100.find("Reasoning Effort: 100 ") != std::string::npos);
+        ds.effort_numeric = 25;
+        const auto s25 = tok.apply_chat_template("deepseek_v41", {{"user", "hi"}}, ds);
+        assert(s25.find("Reasoning Effort: 25 ") != std::string::npos);
+        ds.enable_thinking = false;
+        ds.effort = ThinkEffort::Off;
+        ds.effort_numeric = 0;
+        const auto soff = tok.apply_chat_template("deepseek_v41", {{"user", "hi"}}, ds);
+        assert(soff.find("Reasoning Effort:") == std::string::npos && soff.find("</think>") != std::string::npos);
+    }
+
+    // parse_thinking_options + build_capabilities_json for deepseek_v41: all efforts + numeric 1..100 + fail-closed.
+    {
+        const auto ddir = fs::temp_directory_path() / ("xe-inspect-dsv41-" + std::to_string(getpid()));
+        fs::create_directory(ddir);
+        std::ofstream(ddir / "tokenizer.json") << R"({"model":{"type":"BPE","vocab":{"a":0,"h":1,"i":2},"merges":[]},)"
+            R"("added_tokens":[{"id":3,"content":"<think>","special":true},{"id":4,"content":"</think>","special":true}]})";
+        Tokenizer dtok;
+        assert(dtok.load(ddir.string()));
+        fs::remove_all(ddir);
+
+        HttpServerConfig dcfg;
+        dcfg.model_family = "deepseek_v41";
+        dcfg.max_seq = 4096;
+        dcfg.default_thinking = true;
+        dcfg.default_reasoning_effort = ThinkEffort::High;
+
+        const std::string caps = build_capabilities_json(dcfg, dtok);
+        const auto cj = JsonParser::parse(caps);
+        const auto& effs = cj.at("reasoning_efforts").arr;
+        assert(effs.size() == 4 && effs[0].str == "off" && effs[1].str == "low" &&
+               effs[2].str == "high" && effs[3].str == "xhigh");
+
+        auto check_eff = [&](const std::string& json_val, bool want_ok, bool want_think, ThinkEffort want_lvl, int want_num) {
+            ChatTemplateOptions co;
+            std::string perr;
+            const std::string body = R"({"reasoning_effort":)" + json_val + "}";
+            const bool ok = parse_thinking_options(JsonParser::parse(body), true, ThinkEffort::High, co, perr);
+            assert(ok == want_ok);
+            if (want_ok) {
+                assert(co.enable_thinking == want_think && co.effort == want_lvl && co.effort_numeric == want_num);
+            } else {
+                assert(!perr.empty());
+            }
+        };
+        check_eff("\"low\"", true, true, ThinkEffort::Low, 0);
+        check_eff("\"high\"", true, true, ThinkEffort::High, 0);
+        check_eff("\"xhigh\"", true, true, ThinkEffort::XHigh, 0);
+        check_eff("\"max\"", true, true, ThinkEffort::XHigh, 0);
+        check_eff("\"off\"", true, false, ThinkEffort::Off, 0);
+        check_eff("0", true, false, ThinkEffort::Off, 0);
+        check_eff("25", true, true, ThinkEffort::Low, 25);
+        check_eff("75", true, true, ThinkEffort::High, 75);
+        check_eff("100", true, true, ThinkEffort::XHigh, 100);
+        check_eff("\"15\"", true, true, ThinkEffort::Low, 15);
+        check_eff("101", false, false, ThinkEffort::Off, 0);
+        check_eff("-1", false, false, ThinkEffort::Off, 0);
+        check_eff("12.5", false, false, ThinkEffort::Off, 0);
+        check_eff("\"999\"", false, false, ThinkEffort::Off, 0);
+    }
     const auto body = JsonParser::parse(R"({"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"none"})");
     std::string error;
     assert(!parse_tools_and_choice(body, true, "inkling2", tok, opt, tools, error));

@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "gemma4_config.hpp"
 #include "gemma4_exl3.hpp"
@@ -127,6 +128,7 @@ public:
     ze_kernel_handle_t k_exl3_moe_in_gu_f16_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_i8_ = nullptr;
     ze_kernel_handle_t k_exl3_dense_dec_[kExl3NumAllBitrates] = {};
+    Exl3DecSk exl3_sk_;   // Split-K dense decode for narrow-N projections (src/exl3_dense_dec_sk.hpp)
     ze_kernel_handle_t k_exl3_lmhead_dec_[kExl3NumAllBitrates] = {};
     ze_kernel_handle_t k_exl3_dense_pre_i8_[kExl3NumI8Bitrates] = {};
     ze_kernel_handle_t k_exl3_dense_pre_f16_[kExl3NumAllBitrates] = {};

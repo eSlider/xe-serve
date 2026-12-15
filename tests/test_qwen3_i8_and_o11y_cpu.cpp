@@ -241,7 +241,7 @@ void test_o11y_flash_template() {
         std::unordered_map<std::string, ToolParamSchema> schemas;
         schemas["query_prometheus"].param_types["expr"] = "string";
         schemas["query_prometheus"].param_types["opts"] = "object";
-        ToolCallStreamParser parser(schemas, /*gemma=*/false);
+        ToolCallStreamParser parser(schemas, ToolFormat::Qwen);
         const auto parsed = parser.push(
             "<tool_call>\n<function=query_prometheus>\n"
             "<parameter=expr>\nsum(rate(cpu[5m]))\n</parameter>\n"

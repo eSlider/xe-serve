@@ -49,9 +49,19 @@ inline bool parse_completion_prompt(const Tokenizer& tok, const JsonVal& body, b
     return false;
 }
 
-inline std::string tokenize_result(const std::vector<int32_t>& ids, int max_model_len) {
-    std::string result = "{\"count\":" + std::to_string(ids.size()) + ",\"max_model_len\":" +
-                         std::to_string(max_model_len) + ",\"tokens\":[";
+inline std::string tokenize_result(const std::vector<int32_t>& ids, int max_model_len, int compact_at_tokens = 0) {
+    const int count = (int)ids.size();
+    const int remaining = (max_model_len > count) ? (max_model_len - count) : 0;
+    const bool fits = (max_model_len <= 0) || (count < max_model_len);
+    const bool compact_rec = (compact_at_tokens > 0 && count >= compact_at_tokens);
+    std::string result = "{\"count\":" + std::to_string(count) +
+                         ",\"max_model_len\":" + std::to_string(max_model_len) +
+                         ",\"remaining_tokens\":" + std::to_string(remaining) +
+                         ",\"fits\":" + (fits ? "true" : "false") +
+                         ",\"compact_at_tokens\":" +
+                         (compact_at_tokens > 0 ? std::to_string(compact_at_tokens) : std::string("null")) +
+                         ",\"compact_recommended\":" + (compact_rec ? "true" : "false") +
+                         ",\"tokens\":[";
     bool comma = false;
     for (int32_t id : ids) {
         if (comma) result += ',';
