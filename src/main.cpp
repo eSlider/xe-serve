@@ -8747,7 +8747,18 @@ static int run_main(int argc, char** original_argv) {
         }
         // Demand-paged KV maps VRAM only as a slot's context grows. Older drivers without virtual memory fall back to
         // static KV inside Qwen4Engine. The loop adapter keeps static KV.
-        const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && loop_depth <= 1);
+        bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && loop_depth <= 1);
+        // DG2 / Xe-HPG (A770/A770M): at long max_seq the unified paged-KV virtual ranges make every
+        // immediate-list submission several times slower on the Level-Zero/i915 path (T20 #119: 128K
+        // decode 4.2 -> 22.1 tok/s, prefill 508 -> 1020 tok/s with static KV). Single-slot long-context
+        // sessions fit static KV (1.35 GiB @ 131K INT8), so default to static KV on acm_g10; an explicit
+        // --kv-unified still wins and --no-kv-unified is unchanged.
+        if (kv_unified_flag == -1 && kv_unified && max_concurrent <= 1 && loop_depth <= 1 &&
+            max_seq > 8192 && l0.arch_tag_ == "acm_g10") {
+            kv_unified = false;
+            std::fprintf(stderr, "[Qwen4] DG2 long-context: using static KV by default at max_seq=%d (--kv-unified to override; unified paged KV adds driver-side submission overhead)\n",
+                         max_seq);
+        }
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
         const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_layout, !xe2::env_flag_on("XE_NO_MTP"));
         const uint64_t kv_all_slots = kv_slot_bytes * (uint64_t)std::max(1, max_concurrent);

@@ -8550,21 +8550,59 @@ void Qwen4Engine::init_moe_cache() {
     }
     const int F = 2 * moe_wave_;
     const double n_real = (double)free_bytes / (double)bytes_per_expert_all_layers;
-    std::vector<int> S_cls(groups.size());
+    // A tensor slab is one allocation and must fit maxMemAllocSize (4 GiB on DG2, smaller than the
+    // free VRAM left for the cache). Split a large same-signature class into several residency
+    // classes instead of capping the slot count and wasting the remaining free VRAM.
+    static const bool no_class_split = env_flag_on("XE_NO_MOE_CLASS_SPLIT");
+    std::vector<std::vector<int>> groups_final;
+    std::vector<int> S_cls;
     for (size_t c = 0; c < groups.size(); ++c) {
-        const int Lc = (int)groups[c].size();
-        S_cls[c] = N > 0 ? N * Lc + (global ? 0 : F) : (int)std::floor(n_real * Lc);
-        // A slab is one allocation: S * per_expert must fit the device's maxMemAllocSize (L0, not clinfo).
+        const auto& gl = groups[c];
+        const int Lc = (int)gl.size();
+        const int S_target = N > 0 ? N * Lc + (global ? 0 : F) : (int)std::floor(n_real * Lc);
+        uint64_t cap = UINT64_MAX;
         if (l0_.max_alloc_bytes_ > 0) {
-            uint64_t cap = UINT64_MAX;
-            for (const auto& t : plan[groups[c][0]]) cap = std::min<uint64_t>(cap, l0_.max_alloc_bytes_ / t.per_expert);
-            if ((uint64_t)S_cls[c] > cap) {
-                std::fprintf(stderr, "[moe-cache] class %zu: slab limit: %d slots would need a %.2f GiB allocation, device maxMemAllocSize is %.2f GiB; "
-                                     "S capped to %llu\n", c, S_cls[c], (double)S_cls[c] * (double)plan[groups[c][0]][0].per_expert / (double)GiB,
+            for (const auto& t : plan[gl[0]]) cap = std::min<uint64_t>(cap, l0_.max_alloc_bytes_ / t.per_expert);
+        }
+        int G = 1;
+        if (!no_class_split && cap != UINT64_MAX && (uint64_t)S_target > cap) {
+            G = (int)(((uint64_t)S_target + cap - 1) / cap);
+            if (G > Lc) {
+                std::fprintf(stderr, "[moe-cache] class %zu: slab limit: %d slots would need a %.2f GiB allocation, device maxMemAllocSize is %.2f GiB; S capped to %llu\n",
+                             c, S_target, (double)S_target * (double)plan[gl[0]][0].per_expert / (double)GiB,
                              l0_.max_alloc_bytes_ / (double)GiB, (unsigned long long)cap);
-                S_cls[c] = (int)cap;
+                G = 1;
             }
         }
+        if (G == 1) {
+            groups_final.push_back(gl);
+            S_cls.push_back(std::min(S_target, (int)cap));
+            continue;
+        }
+        std::fprintf(stderr, "[moe-cache] class %zu: slab limit: %d slots would need a %.2f GiB allocation, device maxMemAllocSize is %.2f GiB; "
+                             "splitting %d layers into %d residency classes\n",
+                     c, S_target, (double)S_target * (double)plan[gl[0]][0].per_expert / (double)GiB,
+                     l0_.max_alloc_bytes_ / (double)GiB, Lc, G);
+        int used_slots = 0, used_layers = 0;
+        for (int g = 0; g < G; ++g) {
+            const int a = Lc * g / G, b = Lc * (g + 1) / G;
+            const int Lg = b - a;
+            int sg;
+            if (g + 1 == G) {
+                sg = S_target - used_slots;
+            } else {
+                sg = (int)((int64_t)S_target * (used_layers + Lg) / Lc) - used_slots;
+            }
+            sg = std::min(sg, (int)cap);
+            used_slots += sg;
+            used_layers += Lg;
+            groups_final.emplace_back(gl.begin() + a, gl.begin() + b);
+            S_cls.push_back(sg);
+        }
+    }
+    groups.swap(groups_final);
+    for (size_t c = 0; c < groups.size(); ++c) {
+        const int Lc = (int)groups[c].size();
         try {
             MoeResidency probe(Lc, E, S_cls[c], moe_wave_, global, -1, rrip);   // validates the minimum for this policy
         } catch (const std::invalid_argument& ex) {
