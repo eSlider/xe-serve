@@ -10252,11 +10252,17 @@ static int run_main(int argc, char** original_argv) {
             const bool auto_on = !(ac != nullptr && std::string(ac) == "0");
             const bool inplace_on = !(hi != nullptr && std::string(hi) == "0");
             if (auto_on && inplace_on && !dflash_dir.empty() && moe_cache.enabled && max_seq <= 8192 &&
-                l0.total_vram_bytes_ >= (15ULL << 30) && l0.total_vram_bytes_ < (20ULL << 30) &&
-                (chunk == 256 || (prefill_chunk == 0 && chunk > 512))) {
-                chunk = 512;
-                std::fprintf(stderr, "[Qwen4] DFlash full-res: raising prefill chunk %d -> 512 (in-place compact head frees VRAM)\n",
-                             prefill_chunk > 0 ? prefill_chunk : 1024);
+                l0.total_vram_bytes_ >= (15ULL << 30) && l0.total_vram_bytes_ < (20ULL << 30)) {
+                const bool fits1024 = l0.total_vram_bytes_ >= (15ULL << 30) + (64ULL << 20);
+                if (fits1024 && (chunk == 256 || (prefill_chunk == 0 && chunk >= 512))) {
+                    const int old_chunk = chunk;
+                    chunk = 1024;
+                    std::fprintf(stderr, "[Qwen4] DFlash full-res: raising prefill chunk %d -> 1024 (in-place compact head + phase scratch save VRAM)\n",
+                                 old_chunk);
+                } else if (!fits1024 && (chunk == 256 || (prefill_chunk == 0 && chunk > 512))) {
+                    chunk = 512;
+                    std::fprintf(stderr, "[Qwen4] DFlash full-res: setting prefill chunk 512 (in-place compact head frees VRAM)\n");
+                }
             }
         }
         if (moe_cache.enabled) {
