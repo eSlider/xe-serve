@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Intel Arc DG2 / Xe-HPG (A770/A750/A580/A770M) experimental support, Qwen4-35B-A3B XeBit3, OpenCL C + Level Zero:** optional `acm_g10` AOT kernel target and native SG8 (`intel_reqd_sub_group_size(8)`) DPAS kernels for XeBit3 MoE/DFlash-2/HC/GDN/QSA/LM-head/PLE/dense, an emulated 2-D block-IO helper for DG2, fail-closed discrete-iGPU selection/device probing, and SG8 oracles/layout tests. Xe2 `bmg_g21`/`bmg_g31` modules and their 0-spill strict gates are unchanged; DG2 build is opt-in (`KERNEL_DEVS=bmg_g21,bmg_g31,acm_g10`). Prefill optimizations target T13-T15 (W3A8 `_r32` weight reuse, QSA hoisted-Q prefill, dense/HC M/N-reuse and 128-GRF occupancy, stock-resident layer-major MoE with packed-A input, GDN WY sub-range tuning). Implementation notes, greedy parity/diagnostic A/B history, and real-sampling A770M receipts (`temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=42`, n=3 medians) are in `docs/DG2.md`.
+
+---
+
 ## [0.16.1] - 2026-12-18
 
 > **Mistral 5 / NemoChonk (`Nano 95B-A7B` & `Flash 422B-A24B` MXFP4) native Xe2/XMX engine + Wave 1–4B universal Xe2/XMX MBU gains (Qwen4 EXL3, GLM-5.3, DeepSeek-V4.1, Gemma-4, Qwen3.8, Llama) + bit-exact default-on lineage prefix caching + HTTP anti-`408`/SSE hardening + thinking-budget injection cue (`--thinking-budget-message`) + 6 community PRs — new lean 0-spill kernel pack required.** `v0.16.1` ships `xe-serve-kernels-v0.16.1.tar.gz`, SHA-256 `91487e82e8723971c4a2924fc89399427a8b77d68f7de2b1da08735061e03158`: `105` required files (`35` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; `111` files total with optional `qwen3_verify_shared_kv` and `xe2_ops_decode128`; `0 B` spill on `bmg_g21` and `bmg_g31`, `49 MiB` after pruning 57 dead kernels and deduplicating 10 `_decode128` modules). Upgrade steps: [`docs/AGENT-UPGRADE-v0.16.1.md`](docs/AGENT-UPGRADE-v0.16.1.md). Every speed figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.

@@ -3,6 +3,69 @@
 This fork adds an `acm_g10` target so the engine can run on DG2 silicon, which
 the upstream project does not support. Work in progress.
 
+## Benchmark methodology and real-sampling results
+
+Only the real-sampling tables in this section are published serving-speed
+receipts for the experimental DG2 port. Timing tables in the bring-up and
+T4-T15 sections were measured with greedy `--greedy` (`temperature=0`) for A/B
+diagnostics and `ndiff = 0` parity checks; they are parity/diagnostic only and
+must not be quoted as headline speeds.
+
+### Real-sampling benchmark (Arc A770M, Qwen4-35B-A3B XeBit3)
+
+- **GPU:** 1x Intel Arc A770M 15.11 GiB (DG2/Xe-HPG, PCI `0x5690`, `arch=acm_g10`), only `/dev/dri/renderD129` and `/dev/dri/card1` exposed.
+- **Host & runtime:** 64 GB RAM, local NVMe SSD, Linux, Level Zero runtime inside the Docker image built from this branch (`bmg_g21,bmg_g31,acm_g10` kernel build).
+- **Model & quant:** Qwen4-35B-A3B XeBit3 (`16.24 GiB` weights); PLE LM4 `ngram_lm4_row128.bin` (`9.54 GiB`, `--ngram-residency ram`, `mlock=yes`). The NVMe PLE residency variant was not re-measured here.
+- **Sampling:** `temperature=1.0`, `top_p=0.95`, `top_k=20`, `seed=42`, `max_tokens=32`; n=3 runs per depth (medians), unique prompt token arrays per run and `cache_n=0` verified on every request (no prefix-cache reuse).
+- **Units:** prefill / decode tok/s from the server `timings` block.
+
+Full-res plain flags (`--max-seq 8192`):
+
+```bash
+xe-serve serve --model /path/to/xebit3-qwen4 --kernels /path/to/kernels --device 0 \
+  --ngram-table /path/to/xebit3-ple/ngram_lm4_row128.bin --ngram-residency ram \
+  --kv-quant int8 --moe-cache-slots auto --moe-host-gb 14 --no-vision \
+  --no-mtp --no-kv-unified --vram-reserve-mb 512 --prefill-chunk 512 --max-seq 8192
+```
+
+Partial/131K plain flags: replace `--max-seq 8192` with `--max-seq 131072` and
+drop `--no-kv-unified`, `--vram-reserve-mb 512` and `--prefill-chunk 512`.
+DFlash full-res flags: same as full-res plain with `--vram-reserve-mb 128
+--prefill-chunk 256 --dflash /path/to/qwen4-dflash2 --dflash-k 3`.
+
+**Full-res plain (medians, n=3):**
+
+| Prompt tokens | Prefill tok/s | Decode tok/s |
+|---:|---:|---:|
+| 512 | 1510.07 | 61.51 |
+| 1024 | 1494.96 | 61.45 |
+| 2048 | 1543.25 | 51.95 |
+| 4096 | 1511.25 | 50.87 |
+| 8000 | 1428.24 | 50.39 |
+
+**Partial / 131K plain (medians, n=3):**
+
+| Prompt tokens | Prefill tok/s | Decode tok/s |
+|---:|---:|---:|
+| 4096 | 1529.66 | 20.68 |
+| 8192 | 1520.78 | 19.32 |
+| 16384 | 1291.75 | 18.26 |
+| 32768 | 1215.77 | 15.51 |
+
+**Full-res DFlash-2 K=3 (medians, n=3):**
+
+| Prompt tokens | Prefill tok/s | Decode tok/s | Accept rate |
+|---:|---:|---:|---:|
+| 512 | 1026.24 | 119.67 | 100.0% |
+| 1024 | 994.43 | 115.37 | 95.83% |
+| 2048 | 977.90 | 94.43 | 88.0% |
+| 4096 | 981.40 | 103.70 | 95.83% |
+| 8000 | 952.73 | 97.44 | 91.67% |
+
+Greedy parity only (`temperature=0`, `max_tokens=32`, same prompt token arrays,
+not a speed claim): the merged branch matches the T14 baseline text SHA-256
+(`ndiff = 0`) at full-res 29/512/4096 and partial/131K 4096 tokens.
+
 ## What works
 
 - `L0Runtime` recognises DG2 (`ip 12.55/12.56/12.57`, PCI `0x5690-0x56CF`) and
@@ -20,17 +83,19 @@ the upstream project does not support. Work in progress.
   `ZE_DEVICE_PROPERTY_FLAG_INTEGRATED`, and `main` refuses a device with an
   empty arch tag unless `--force-spirv` is passed. An Alder Lake iGPU sitting at
   index 0 can no longer be selected by a default `--device 0`.
-- **30 of 30 kernel modules build for `acm_g10`** (the two Xe2 targets are
-  unchanged and still pass their strict 0-spill/count gates). `0 [SKIP]`; the
-  build emits 90 `.bin` (30 modules x 3 targets) and 120 `.spv` files. All 30
-  `acm_g10` modules stay under the 64 KiB per-workgroup SLM limit (verified in
-  `.ze_info`), and the Qwen4 XeBit3 server loads its 14 native `acm_g10`
-  modules without SPIR-V fallback. The earlier 27-module pack passed a bare
-  Level Zero load probe (`zeModuleCreate` + `zeModuleGetKernelNames`): 27/27
-  `ZE_RESULT_SUCCESS`. Spills remain in FMA-shimmed / 2-D-shimmed kernels
-  (representative: `qwen4_ops` 18/150 worst 18 KiB, `qwen4_moe_kernels` 17/87
-  worst 24 KiB, `qwen4_exl3` 97/112 worst 21 KiB); they cost throughput, not
-  loading. The engine's zero-spill gate rejects them unless
+- **Current branch builds 33 module stems (`31` required plus optional
+  `qwen3_verify_shared_kv`, `qwen4_dg2_sg8`) with `0 [SKIP]`:** `32` stems
+  build for each Xe2 target and `33` for `acm_g10` (97 `.bin` and 130 `.spv`
+  files in the image). The two Xe2 targets are unchanged and still pass their
+  strict 0-spill/count gates. `acm_g10` stays on the relaxed gate
+  (`KERNEL_GATE_FREE_DEVS=acm_g10`, `ALLOW_MISSING_KERNELS=1`). The Qwen4
+  XeBit3 server loads its native `acm_g10` modules without SPIR-V fallback.
+  The earlier 27-module pack passed a bare Level Zero load probe
+  (`zeModuleCreate` + `zeModuleGetKernelNames`): 27/27 `ZE_RESULT_SUCCESS`.
+  Spills remain in FMA-shimmed / 2-D-shimmed and unported SG16 kernels
+  (representative: `qwen4_ops` 18/165 worst 18208 B, `qwen4_moe_kernels`
+  13/94 worst 22720 B, `qwen4_exl3` 99/114 worst 21408 B); they cost
+  throughput, not loading. The engine's zero-spill gate rejects them unless
   `XE_ALLOW_KERNEL_SPILLS=1` is set (diagnostics switch).
 - The server boots on an A770M and serves the HTTP API:
   ```
@@ -1052,7 +1117,7 @@ benchmark requests are greedy, unique prompt prefixes, `max_tokens=32`,
 `n=3` (medians); short-context chats are 29 tokens ("Say hello in one short
 sentence.") with 4 warm server requests.
 
-### Best configs (29-4K tokens, exact prompt-token arrays, 3 runs)
+### Best configs (greedy parity/diagnostic only: 29-4K tokens, exact prompt-token arrays, 3 runs)
 
 `full-resident` = `--no-mtp --no-vision --no-kv-unified --vram-reserve-mb 512
 --prefill-chunk 512 --max-seq 8192`; DFlash full-res uses `--vram-reserve-mb 128
@@ -1168,9 +1233,10 @@ Module counts (`kernels/build_all.sh`): `qwen4_ops` / `qwen4_ops_decode128`
 `qwen4_moe_kernels*` unchanged 91. Xe2 bmg_g21/bmg_g31 strict gates unchanged;
 full build 31 modules, 0 SKIP.
 
-### GPU A/B (A770M pci 0x5690, 3-run medians, greedy gen=32)
+### GPU A/B (A770M pci 0x5690, 3-run medians, greedy gen=32; parity/diagnostic only)
 
-Full-res plain = `--no-mtp --no-vision --no-kv-unified --vram-reserve-mb 512
+These are greedy A/B diagnostics, not published serving-speed claims (see
+[real-sampling benchmark](#real-sampling-benchmark-arc-a770m-qwen4-35b-a3b-xebit3)). Full-res plain = `--no-mtp --no-vision --no-kv-unified --vram-reserve-mb 512
 --prefill-chunk 512 --max-seq 8192 --kv-quant int8 --moe-cache-slots auto
 --moe-host-gb 14`. `base` = same binary with `XE_DENSE_MREUSE=0
 XE_HC_MREUSE=0 XE_BF16_MREUSE=0 XE_BF16_NARROW_T8=0`; `default` = defaults on.
@@ -1271,9 +1337,10 @@ Module counts (`kernels/build_all.sh`): `qwen4_ops` / `qwen4_ops_decode128`
 91 -> 94; `qwen4_i8_tiers` / `qwen4_i8_tiers_decode128` 47 -> 49. Xe2
 bmg_g21/bmg_g31 strict counts/gates unchanged; full build 31 modules, 0 SKIP.
 
-### GPU A/B (A770M pci 0x5690, 3-run medians, greedy gen=32)
+### GPU A/B (A770M pci 0x5690, 3-run medians, greedy gen=32; parity/diagnostic only)
 
-Full-res plain flags = `--no-mtp --no-vision --no-kv-unified --vram-reserve-mb
+These are greedy A/B diagnostics, not published serving-speed claims (see
+[real-sampling benchmark](#real-sampling-benchmark-arc-a770m-qwen4-35b-a3b-xebit3)). Full-res plain flags = `--no-mtp --no-vision --no-kv-unified --vram-reserve-mb
 512 --prefill-chunk 512 --max-seq 8192 --kv-quant int8 --moe-cache-slots auto
 --moe-host-gb 14`; partial/131K = `--no-mtp --no-vision --max-seq 131072
 --kv-quant int8 --moe-cache-slots auto --moe-host-gb 14`. Baseline is the
@@ -1310,7 +1377,7 @@ identical (`e30276de3d33`): `ndiff=0`. No DEVICE_LOST/OOM or Xe errors.
 
 ### Residual (post-T15)
 
-M=4096 full-res medians reached 1513.4 t/s; one 4096 prefill is ~2.71 s
+Greedy diagnostic M=4096 full-res medians reached 1513.4 t/s; one 4096 prefill is ~2.71 s
 including tokenize/response overhead. Remaining dominant kernels are the
 int8 DPAS dense/MoE GEMMs (near observed ~13-15 TOP/s) and BF16 QSA/GDN-WY/HC
 work. Next step if more speed is needed: reduce BF16 QSA sparse-attention and
