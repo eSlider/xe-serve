@@ -341,17 +341,28 @@ public:
     int* h_mtp_pos_ = nullptr;
     int* h_mtp_out_ = nullptr;
 
-    // Extra kernels used by MTP / Compact INT8 LM head
-    ze_kernel_handle_t k_actq8_rows_ = nullptr;     // qwen4_actq8_rows (mod_q4_128_)
-    ze_kernel_handle_t k_lm_head_i8_vnni_ = nullptr; // qwen4_lm_head_i8_vnni_dpas (mod_q4_128_)
-    ze_kernel_handle_t k_df_taps_gather_ = nullptr; // q4df_taps_gather_bf16 (mod_q4df_)
+    // Extra kernels used by MTP / Compact INT8 LM head / W8A16 int8_had128 decoder tiers
+    ze_kernel_handle_t k_actq8_rows_ = nullptr;       // qwen4_actq8_rows (mod_q4_128_)
+    ze_kernel_handle_t k_lm_head_i8_vnni_ = nullptr;  // qwen4_lm_head_i8_vnni_dpas (mod_q4_128_)
+    ze_kernel_handle_t k_df_taps_gather_ = nullptr;   // q4df_taps_gather_bf16 (mod_q4df_)
     ze_kernel_handle_t k_df_i8_m8_nosplit_ = nullptr; // q4df_i8_dpas_m8_nosplit (mod_q4df_128_)
     ze_kernel_handle_t k_df_i8_m8_ks8_ = nullptr;     // q4df_i8_dpas_m8_ks8 (mod_q4df_128_)
     ze_kernel_handle_t k_df_i8_m8_ks16_ = nullptr;    // q4df_i8_dpas_m8_ks16 (mod_q4df_128_)
     ze_kernel_handle_t k_i8_prefill_ = nullptr;       // qwen4_i8_row_w8a8_prefill (mod_i8_tiers_)
+    ze_kernel_handle_t k_i8_row_pre_ = nullptr;       // qwen4_i8_row_prefill (mod_i8_tiers_)
+    ze_kernel_handle_t k_i8_row_dec_ = nullptr;       // qwen4_i8_row_decode (mod_i8_tiers128_)
+    ze_kernel_handle_t k_i8_row_dec_nosplit_ = nullptr; // qwen4_i8_row_decode_nosplit (mod_i8_tiers128_)
+    ze_kernel_handle_t k_i8_row_dec_pf_ = nullptr;    // qwen4_i8_row_decode_pf (mod_i8_tiers128_)
+    ze_kernel_handle_t k_fwht128_bf16_ = nullptr;     // qwen4_fwht128_bf16 (mod_q4m128_)
     ze_module_handle_t mod_q4df_ = nullptr;
     ze_module_handle_t mod_q4df_128_ = nullptr;
     ze_module_handle_t mod_i8_tiers_ = nullptr;
+    ze_module_handle_t mod_i8_tiers128_ = nullptr;
+    ze_module_handle_t mod_q4m128_ = nullptr;
+    bool has_i8_tiers_ = false;
+    int i8_dec_ks_ = 8;
+    int i8_dec_pfd_ = 4;
+    void* d_i8_x_rot_ = nullptr;                    // BF16 [max_batch_, per.xi8] rotated activations for W8A16 int8_had128
     void* d_topk_part_val_ = nullptr;               // FP32 [max_decode_batch_, 128 * 64]
     void* d_topk_part_idx_ = nullptr;               // I32  [max_decode_batch_, 128 * 64]
     void* d_topk_val_ = nullptr;                    // FP32 [max_decode_batch_, 64]
@@ -419,6 +430,7 @@ private:
     void sync_mtp_sharded_head(int* out_next_token);
 
     void load_kernels(const std::string& kernel_dir);
+    void load_i8_tier_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& model_dir, const std::string& kernel_dir);
     void load_mtp_weights();
     void alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vram_bytes);

@@ -76,7 +76,7 @@ class MoeHostTier {
 public:
     MoeHostTier(int n_keys, int n_slots)
         : slot_of_key_(n_keys, -1), key_of_slot_(n_slots, -1), prev_(n_slots, -1), next_(n_slots, -1),
-          pin_(n_slots, 0), hold_(n_slots, 0) {
+          pin_(n_slots, 0), hold_(n_slots, 0), freq_(n_keys, 0) {
         if (n_keys <= 0 || n_slots <= 0) throw std::invalid_argument("MoeHostTier: needs keys and slots");
         for (int s = 0; s < n_slots; ++s) push_tail(s);
     }
@@ -87,9 +87,69 @@ public:
         std::fill(next_.begin(), next_.end(), -1);
         std::fill(pin_.begin(), pin_.end(), 0);
         std::fill(hold_.begin(), hold_.end(), 0);
+        std::fill(freq_.begin(), freq_.end(), 0);
+        freq_ops_ = 0;
         resident_ = 0;
         head_ = tail_ = -1;
         for (int s = 0; s < slots(); ++s) push_tail(s);
+    }
+    void note_hit(int key) {
+        uint16_t& f = freq_.at((size_t)key);
+        if (f < 65000u) ++f;
+        if ((++freq_ops_ & 8191u) == 0u) {
+            for (uint16_t& x : freq_) x >>= 1;
+        }
+    }
+    uint16_t hit_freq(int key) const { return freq_.at((size_t)key); }
+    const std::vector<uint16_t>& freq_table() const { return freq_; }
+    // Frequency-aware victim selection:
+    //  1) Always prefers ANY unpinned/unheld free (unmapped) slot first (O(1) when evict_key pushes to head_).
+    //  2) Else inspects the oldest `scan_k` unpinned/unheld mapped LRU slots using `ext_freq` (or own `freq_`)
+    //     and evicts the lowest-frequency key (ties broken by oldest), provided its freq <= max_victim_freq.
+    int take_victim_lfu(uint64_t epoch, int scan_k = 8, int* out_evicted_key = nullptr,
+                        const std::vector<uint16_t>* ext_freq = nullptr, uint16_t max_victim_freq = 65535u) {
+        if (out_evicted_key) *out_evicted_key = -1;
+        if (resident_ < slots()) {
+            for (int s = head_; s >= 0; s = next_[s]) {
+                if (pin_[s] == epoch || hold_[s] > 0) continue;
+                if (key_of_slot_[s] < 0) return s;
+            }
+        }
+        const auto& ftab = ext_freq ? *ext_freq : freq_;
+        int best_s = -1;
+        uint16_t best_f = 65535u;
+        int seen = 0;
+        for (int s = head_; s >= 0; s = next_[s]) {
+            if (pin_[s] == epoch || hold_[s] > 0) continue;
+            const int k = key_of_slot_[s];
+            if (k < 0) return s;
+            const uint16_t f = ftab[(size_t)k];
+            if (best_s < 0 || f < best_f) {
+                best_s = s;
+                best_f = f;
+                if (best_f == 0u) break;
+            }
+            if (++seen >= scan_k) break;
+        }
+        if (best_s < 0 || best_f > max_victim_freq) return -1;
+        const int ek = key_of_slot_[best_s];
+        if (out_evicted_key) *out_evicted_key = ek;
+        slot_of_key_[ek] = -1;
+        key_of_slot_[best_s] = -1;
+        --resident_;
+        return best_s;
+    }
+    // Unmap a specific key currently resident in this tier (used for strict exclusive L1<->L2 swaps).
+    // Moves the newly free slot to head_ so future victim selection reuses holes in O(1) once unpinned.
+    int evict_key(int key) {
+        const int s = slot_of_key_.at(key);
+        if (s < 0) return -1;
+        slot_of_key_[key] = -1;
+        key_of_slot_[s] = -1;
+        --resident_;
+        unlink(s);
+        push_head(s);
+        return s;
     }
     int slots() const { return (int)key_of_slot_.size(); }
     int lookup(int key) const { return slot_of_key_.at(key); }
@@ -111,6 +171,35 @@ public:
             return s;
         }
         return -1;
+    }
+    // Exclusive-aware victim selection for an L2 host tier smaller than the L1 VRAM tier:
+    // 1. Free slot (unmapped) first.
+    // 2. If more than `keep_dup` host slots are redundant copies already resident in L1 (`in_l1(key)`),
+    //    evict the NEWEST redundant copy (tail -> head) so older L1 entries survive in L2 until L1 evicts them.
+    // 3. Otherwise fall back to standard LRU (head -> tail) so exclusive L2 entries age naturally.
+    template <class InL1Pred>
+    int take_victim_exclusive(uint64_t epoch, int keep_dup, InL1Pred&& in_l1) {
+        for (int s = head_; s >= 0; s = next_[s]) {
+            if (pin_[s] == epoch || hold_[s] > 0) continue;
+            if (key_of_slot_[s] < 0) return s;
+        }
+        int dup_count = 0;
+        int newest_dup = -1;
+        for (int s = tail_; s >= 0; s = prev_[s]) {
+            const int k = key_of_slot_[s];
+            if (k >= 0 && in_l1(k)) {
+                ++dup_count;
+                if (newest_dup < 0 && pin_[s] != epoch && hold_[s] == 0) newest_dup = s;
+            }
+        }
+        if (dup_count > keep_dup && newest_dup >= 0) {
+            const int k = key_of_slot_[newest_dup];
+            slot_of_key_[k] = -1;
+            key_of_slot_[newest_dup] = -1;
+            --resident_;
+            return newest_dup;
+        }
+        return take_victim(epoch);
     }
     void assign(int slot, int key) {
         if (key_of_slot_.at(slot) >= 0 || slot_of_key_.at(key) >= 0) throw std::logic_error("MoeHostTier::assign: slot or key already mapped");
@@ -150,12 +239,19 @@ private:
     std::vector<int> slot_of_key_, key_of_slot_, prev_, next_;
     std::vector<uint64_t> pin_;
     std::vector<uint32_t> hold_;
+    std::vector<uint16_t> freq_;
+    uint64_t freq_ops_ = 0;
     int resident_ = 0;
     int head_ = -1, tail_ = -1;
     void unlink(int s) {
         if (prev_[s] >= 0) next_[prev_[s]] = next_[s]; else head_ = next_[s];
         if (next_[s] >= 0) prev_[next_[s]] = prev_[s]; else tail_ = prev_[s];
         prev_[s] = next_[s] = -1;
+    }
+    void push_head(int s) {
+        prev_[s] = -1; next_[s] = head_;
+        if (head_ >= 0) prev_[head_] = s; else tail_ = s;
+        head_ = s;
     }
     void push_tail(int s) {
         prev_[s] = tail_; next_[s] = -1;

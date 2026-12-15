@@ -26,7 +26,7 @@ namespace {
 size_t dtype_itemsize(const std::string& dt) {
     if (dt == "F32" || dt == "I32" || dt == "U32") return 4;
     if (dt == "BF16" || dt == "F16" || dt == "I16" || dt == "U16") return 2;
-    if (dt == "I8" || dt == "U8" || dt == "F8_E4M3" || dt == "F8_E5M2" || dt == "BOOL") return 1;
+    if (dt == "I8" || dt == "U8" || dt == "F8_E4M3" || dt == "F8_E5M2" || dt == "F8_E8M0" || dt == "BOOL") return 1;
     if (dt == "F64" || dt == "I64" || dt == "U64") return 8;
     throw std::runtime_error("Unsupported safetensors dtype: " + dt);
 }

@@ -118,6 +118,8 @@ struct HttpServerConfig {
     int model_card_top_k = 0;
     bool default_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
+    bool default_effort_explicit = false;
+    bool default_effort_medium = false;
     int default_thinking_token_budget = -1;
     // Set by a serve path whose sessions apply GenerateRequest::thinking_budget. Off, a positive budget is
     // refused with HTTP 400 (xe2::thinking_budget_supported) instead of being ignored.
@@ -187,6 +189,8 @@ inline void check_default_thinking_budget(const HttpServerConfig& cfg, const Tok
     ChatTemplateOptions opt;
     opt.enable_thinking = cfg.default_thinking;
     opt.effort = cfg.default_reasoning_effort;
+    opt.effort_explicit = cfg.default_effort_explicit;
+    opt.is_medium_effort = cfg.default_effort_medium;
     xe2::ThinkingBudget probe;
     std::string err;
     if (!request_thinking_budget(tok, cfg.model_family, default_prompt_reasoning(tok, cfg.model_family, opt),

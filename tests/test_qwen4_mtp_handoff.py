@@ -50,12 +50,39 @@ def stagger(args, short, long_first):
     return result, other
 
 
+def check_prefix(args, refs):
+    # spec_batched_steps counts shared verification, even with serial drafts.
+    # Require the multi-row readback too, independently for each sampling mode.
+    os.environ.update(XE_EXL3_MTP_COLS="65536", XE_MTP_BATCH_K="3", XE_MTP_BATCH_DRAFT="1")
+    log = args.out / "prefix.log"
+    with serve(args, parse_cell("mtp/5/2"), 8192, log):
+        for top_k in (None, 0, 65):
+            start = log.stat().st_size
+            barrier = threading.Barrier(2)
+            with ThreadPoolExecutor(2) as pool:
+                jobs = [pool.submit(stream, args, text, True, False, barrier, sample_top_k=top_k)
+                        for text in (LONG, SHORT)]
+                replies = [job.result() for job in jobs]
+            for ref, reply in zip(refs, replies):
+                timings = reply["timings"]
+                if not reply["pieces"] or not timings.get("spec_batched_steps") or not timings.get("spec_drafted"):
+                    raise RuntimeError(f"no shared verification for top_k={top_k}")
+                if top_k is None and compare(ref, reply)["ndiff"] != 0:
+                    raise RuntimeError("greedy output differs from the serial target")
+            if top_k is not None and b"MTP draft readback rows=2 cols=65536" not in log.read_bytes()[start:]:
+                raise RuntimeError(f"missing packed readback for top_k={top_k}")
+            print(f"PASS EXL3 prefix, two streams, top_k={top_k} (None means greedy)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="build/xe-serve")
     parser.add_argument("--kernels", default="kernels")
     parser.add_argument("--model", required=True)
     parser.add_argument("--mtp-weights")
+    parser.add_argument("--ngram-table")
+    parser.add_argument("--exl3-prefix", action="store_true",
+                        help="check packed draft readback on single-GPU EXL3 instead of handoff counters")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--port", type=int, default=18976)
     parser.add_argument("--out", required=True, type=Path)
@@ -65,7 +92,7 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     short = copy(args)
-    short.max_tokens = 72
+    short.max_tokens = args.max_tokens if args.exl3_prefix else 72
     with serve(args, None, 8192, args.out / "serial.log"):
         ref = stream(args, LONG, True, False)
         ref_short = stream(short, SHORT, True, False)
@@ -74,6 +101,9 @@ def main():
             raise RuntimeError("incomplete serial reference")
     if args.mtp_weights:
         os.environ["XE_MTP_WEIGHTS"] = args.mtp_weights
+    if args.exl3_prefix:
+        check_prefix(args, (ref, ref_short))
+        return
     fixed_solo = None
     for adaptive in (False, True):
         os.environ["XE_MTP_ADAPTIVE_K"] = str(int(adaptive))

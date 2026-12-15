@@ -822,8 +822,8 @@ def run_stage_quantize(args) -> None:
         raise SystemExit("Pass --corpus-pt <tokens.pt> for GPTQ calibration, or --rtn-only for calibration-free RTN.")
 
     print(
-        f"=== [QUANTIZE] layers [{args.start_layer}..{args.end_layer}) | mode={GPTQ if use_gptq else RTN} "
-        f"| device={dev} | cpu_threads={torch.get_num_threads()} ===",
+        f"=== [QUANTIZE] layers [{args.start_layer}..{args.end_layer}) | mode={'GPTQ' if use_gptq else 'RTN'} "
+        f"| expert_chunks=gate_up:{args.expert_chunk_gate_up},down:{args.expert_chunk_down} | device={dev} | cpu_threads={torch.get_num_threads()} ===",
         flush=True,
     )
 
@@ -1179,10 +1179,12 @@ def run_stage_quantize(args) -> None:
 
         if use_gptq:
             r_gu = solve_experts_fast(
-                w_egu, h_exp_in_halves, eff_cnt_c, h_moe_in_c, signs_map[2048], 0.05, dev, (4, 3), chunk_size=64
+                w_egu, h_exp_in_halves, eff_cnt_c, h_moe_in_c, signs_map[2048], 0.05, dev, (4, 3),
+                chunk_size=args.expert_chunk_gate_up,
             )
             r_dn = solve_experts_fast(
-                w_edn, h_exp_dn_halves, eff_cnt_c, h_sh_dn_c, signs_map[512], 0.15, dev, (4, 3), chunk_size=256
+                w_edn, h_exp_dn_halves, eff_cnt_c, h_sh_dn_c, signs_map[512], 0.15, dev, (4, 3),
+                chunk_size=args.expert_chunk_down,
             )
         else:
             r_gu = solve_experts_rtn(w_egu, signs_map[2048], dev, (4, 3), chunk_size=32)
@@ -1565,6 +1567,13 @@ def assemble_base_xebit4(bf16_dir: Path, stage_dir: Path, out_dir: Path) -> None
     sr.close()
 
 
+def positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {text}")
+    return value
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Quantize Qwen4-35B-A3B BF16 into staged XeBit4/XeBit3 tensors and optionally assemble a base XeBit4 checkpoint."
@@ -1596,6 +1605,20 @@ def main() -> None:
     ap.add_argument("--device", default="auto", help="Compute device: auto (default: xpu/cuda/cpu), xpu:0, cuda:0, or cpu.")
     ap.add_argument("--cpu-threads", type=int, default=4, help="CPU threads for background reverse-Cholesky (default: 4).")
     ap.add_argument("--force", action="store_true", help="Re-solve and overwrite existing staged layer files.")
+    ap.add_argument(
+        "--expert-chunk-gate-up",
+        type=positive_int,
+        default=64,
+        help="Experts per GPTQ solve chunk for mlp.experts.gate_up_proj (default: 64). Chunking changes peak "
+        "device memory only, not the result; 16 GB cards need about 8.",
+    )
+    ap.add_argument(
+        "--expert-chunk-down",
+        type=positive_int,
+        default=256,
+        help="Experts per GPTQ solve chunk for mlp.experts.down_proj (default: 256). Chunking changes peak "
+        "device memory only, not the result; 16 GB cards need about 16.",
+    )
     ap.add_argument(
         "--assemble-out",
         type=Path,

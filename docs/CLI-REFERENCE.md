@@ -49,8 +49,9 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `k8v4` (alias `asym`; `--tp 1 --pp 1 --max-concurrent 1 --no-vision`). Hybrid and dense: `bf16`, `int8` |
 | `--moe-cache-slots <N\|auto\|off>` | `off` | Routed-expert cache: Qwen4 `5..512` (per-layer `64..512`), Gemma-4 `16..128`; excludes `--tp > 1` |
 | `--moe-cache-policy <global\|per-layer\|rrip>` | `global` | Qwen4 only |
-| `--moe-host-gb <GiB\|auto>` | `auto` | Pinned host expert tier; needs `--moe-cache-slots`. EXL3 `4.17` needs `16` for a full mirror |
+| `--moe-host-gb <GiB\|auto\|off>` | `auto` | Pinned host expert tier (`off` disables persistent host tier on DeepSeek-V4.1-Flash). EXL3 `4.17` Qwen4 needs `16` for a full mirror |
 | `--moe-hot-profile <file>` | auto-created | Persists your hottest experts across runs |
+| `--expert-vram-slots <N>`, `--engram-dir <dir>`, `--engram-format <auto\|fp8\|lm4>`, `--moe-cache-bias <0..1>` | auto, none, `auto`, `0.0` | DeepSeek-V4.1-Flash only: per-stage routed-expert VRAM slots, extra Engram directories (`ngram_embedding.safetensors` auto-discovered), Engram table format, and opt-in near-tie cache-conditional routing (`0.0` = off / exact `ndiff = 0`) |
 | `--ngram-table <file>` | in `--model` | Qwen4 PLE table (`LM4` `9.54 GiB`, `INT8` `19.37 GiB`, `BF16` `38.15 GiB`) |
 | `--ngram-residency <auto\|ram\|nvme\|mmap>`, `--ngram-cache-mb <N>` | `auto`, `256` | `auto` = RAM if table + `4 GiB` margin fits `MemAvailable`, else NVMe (`O_DIRECT`); row cache applies `16..16384` only |
 | `--prefix-cache` / `--no-prefix-cache` | on | Tier-2 RAM prefix cache (Gemma-4 COW cache on when no drafter) |
@@ -66,7 +67,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `--dflash-vocab-map <ids.i32\|auto>` | auto | Compact draft vocabulary |
 | `--dflash2 <dir>`, `--dflash2-lmhead <file>`, `--draft-k <1..15>` | off, `7` | Qwen3.5/3.8 hybrid DFlash-2 |
 | `--suffix-draft <N>` | `0` | Exact n-gram suffix drafting (Inkling `<= 13`, Qwen `<= 15`, others `<= 7`) |
-| `--dspark <1..7>` | `0` | Inkling-2-Mini DSpark |
+| `--dspark <0..7>` | auto (`5` on DeepSeek-V4.1, `0` else) | Built-in DSpark speculative drafter: DeepSeek-V4.1-Flash (`0..5`, `mtp.0..2` + Markov/Confidence head, lossless `ndiff = 0`) and Inkling-2-Mini (`1..7`) |
 | `--mtp-k <0..7>` | `0` | Native MTP depth. Excludes DFlash and `--pp > 1` |
 | `--mtp-weights <file\|dir>`, `--mtp-model <dir>`, `--no-mtp` | checkpoint, off | Sidecar MTP (Qwen4, Qwen3.5/3.8); Gemma-4 E4B assistant; `--no-mtp` drops MTP and saves its memory. Sidecars cannot combine with `--no-mtp` or `--dflash` |
 
@@ -81,7 +82,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `--greedy`, `--temp <T>` | model default | Use `--greedy` only for `ndiff = 0` parity, never for a published speed |
 | `--top-p <P>`, `--top-k <K>`, `--min-p <P>`, `--seed <S>` | model, `42` | Sampled Qwen4 DFlash needs `--top-k 1..64` without penalties |
 | `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `0`, `0`, `1` | `[-2,2]`, `[-2,2]`, `(0,10]` |
-| `--penalty-last-n <N>` | `0` | Use the last `N` generated tokens for presence and frequency penalties. `0` uses the full generated response. |
+| `--penalty-last-n <N>` | `64` | Use the last `N` generated tokens for presence and frequency penalties (default `64`, matching `llama.cpp`, preventing long-output penalty drift `#115`). `0` uses the full generated response. |
 | `--print-tokens`, `--stop-on-eos` | off | Raw IDs; EOS stop (on in chat) |
 
 OpenAI-compatible Chat Completions, Completions, and Responses accept
@@ -144,6 +145,8 @@ Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-h
 | `XE_EXL3_DENSE_I8` | `1` (default): unpack `>= 6 bpw` EXL3 spine to INT8 at load. `0`: keep native (makes `--tp 2` match 1 GPU token for token) |
 | `XE_EXL3_DENSE_STRIP` | `0` restores per-tile dense EXL3 prefill kernels (same-binary A/B) |
 | `XE_EXL3_MOE_PRE_TILE` | Qwen4 EXL3 MoE prefill tile: `auto`, `32`, `128` |
+| `XE_EXL3_MTP_COLS` | Qwen4 single-GPU EXL3 MTP opt-in draft vocabulary prefix (`0` off, or multiple of `128` up to `vocab/2`, e.g. `65536`; target verification keeps full vocabulary; fails closed with shadow head, LM-head LoRA, TP, or PP) |
+| `XE_MTP_BATCH_K` | Opt-in cap (`1..7`) on per-request MTP draft depth during multi-slot Qwen4 HTTP verification (`slots > 1`; never exceeds `--mtp-k`, leaves single-request depth unchanged) |
 | `XE_NO_TP_RS_FUSE`, `XE_TP_NO_P2P`, `XE_PP_NO_P2P` | Turn off fused INT8 reduce-scatter; force host-memory TP / PP traffic |
 | `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: Qwen4 recurrent state `60 → 30 MiB/slot` |
 | `XE_API_KEY`, `XE_SERVE_API_KEY`; `XE_NO_UPDATE_CHECK`, `XE_SERVE_NO_UPDATE_CHECK` | Auth key when `--api-key` is absent (`XE_API_KEY` wins); opt out of update checks (`DO_NOT_TRACK`, `CI` too) |

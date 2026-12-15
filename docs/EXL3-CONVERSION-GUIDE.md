@@ -18,7 +18,7 @@
 | Convert GPU | NVIDIA (CUDA `sm_75`+) or AMD (ROCm). exllamav3 does not run on Intel Arc: convert elsewhere, copy the folder to the Arc PC |
 | Disk | BF16 source + a work dir the size of the output + the output |
 | Time | ~0.9–1.3 h per Qwen4-35B-A3B encode on one A100 (projected from encoder throughput) |
-| Arc PC | `xe-serve` `v0.15.0`, kernel pack SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797` (`87` files) |
+| Arc PC | `xe-serve` `v0.15.0`, kernel pack SHA-256 `6feb15bfb04517fb58948f4c188fbc2c0a4e6d8fbf443de759d6c186c8e8240c` (`93` required files) |
 
 ## 2. Install exllamav3 (`v1.7.4`)
 

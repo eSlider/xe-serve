@@ -182,6 +182,14 @@ TARGETS = [
          "qwen4_moe_w3a8_dpas_tile64_bf16_r32", "qwen4_moe_w3a8_dpas_tile128_bf16_r32",
          "qwen4_moe_w3a8_dpas_tile128_bf16_r32_pk", "qwen4_moe_pack_a8_tiles_pk",
      )),
+    # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
+    # 30 kernels + Intel_Symbol_Table_Void_Program (IGC emits it for the .data.const of the math builtins).
+    ("deepseek_v41_ops", "deepseek_v41_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     36, True, None),
+    ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     36, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
@@ -214,10 +222,10 @@ TARGETS = [
     #     + 30 MoE 128M Zero-Bias i8 x u8 fast H128/fused-SiLU pre (t256/t256_silu/t256_silu_row/t512/t512_silu_row x b4..b10).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     118, True, None),
+     120, True, None),
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     38, False, (
+     39, False, (
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
      )),

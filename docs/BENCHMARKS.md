@@ -14,7 +14,7 @@ Native Level-Zero C++20 engine for Intel Arc Xe2. Every `tok/s` here uses **real
 - **Native B70:** `1×` / `2× Arc Pro B70` (`bmg_g31`, `30.30 GiB` usable, `608 GB/s`), one GPU locked per run, `n=3` median over seeds `42, 43, 44` (`256K` and single-shot rows are `n=1`).
 - **Sampling:** `T=1.0, P=0.95, K=20` (Qwen4, Gemma-4, Qwen3.8, Llama, Inkling-2); `K=0` on NemotronH.
 - **`VRAM-cap sim on B70`:** `--vram-cap` simulations, never native B580 / B50 / B60 receipts.
-- **Qwen4 EXL3** = `turboderp/Qwen4-35B-A3B-exl3` rev `4.17bpw_h5_ng8`. Kernel pack SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797` (`87` files).
+- **Qwen4 EXL3** = `turboderp/Qwen4-35B-A3B-exl3` rev `4.17bpw_h5_ng8`. Kernel pack SHA-256 `6feb15bfb04517fb58948f4c188fbc2c0a4e6d8fbf443de759d6c186c8e8240c` (`93` required files).
 
 ## 2. `1× B70`, Qwen4-35B-A3B, `--kv-quant int8`, prefill / decode `tok/s`
 
@@ -90,19 +90,25 @@ Gemma-4 stays on exact FP16 because its 48 layers with BF16 residual and logit s
 | `22.8 GiB` (Pro B60), 100% resident | EXL3 `4.17` / `3.65` / `3.17` | `18.32` / `15.33` / `13.40 GiB` (`3.48` / `5.35` / `7.29` KV) | `124.53` / `125.10` / **`125.31`** | `11,543.1` (`4.17`) | `175.21` / `181.47` / **`196.51`** | `0` |
 | `22.8 GiB` (Pro B60), 100% resident | XeBit4.9 | `18.83 GiB` (`2.97` KV) | `125.66` | `11,409.2` | `198.66` | `0` |
 
-EXL3 `4.17` routed experts are `15.15 GiB` (needing `--moe-host-gb 16` on Pro B50 to avoid `XEPK v1` NVMe spillover), while **`EXL3 3.65`** (`13.27 GiB` experts, `-40%` net coding error vs XeBit4.3) and **`EXL3 3.17`** (`11.40 GiB` experts, beating XeBit4.3 on B580 plain & MTP-K2) fit inside `--moe-host-gb 14` with `4,861` / `5,714` global GPU cache slots at `11.2 GiB`. On the B60 cap `EXL3 4.17` saves `0.51 GiB` (`+17.2%` KV) and `EXL3 3.65` unlocks `5.35 GiB` KV (`+54%`). B60 prefill at `32K` / `128K`: EXL3 `4.17` `10,463.6` / `9,566.6`, XeBit4.9 `10,438.6` / `9,494.5`. `--prefill-layer-slice 2` `p99` TBT: EXL3 `81.35 → 14.12 ms` (`5.76×`), XeBit4.9 `77.11 → 14.32 ms` (`5.38×`).
+EXL3 `4.17` routed experts are `15.15 GiB` (needing `--moe-host-gb 16` on Pro B50 to avoid `XEPK v1` NVMe spillover), while **`EXL3 3.65`** (`13.27 GiB` experts, `-40%` net coding error vs XeBit4.3) and **`EXL3 3.17`** (`11.40 GiB` experts, beating XeBit4.3 on the capped B580 plain & MTP-K2; a native B580 ties serial and is `6.5%` slower MTP-K2, `#148`) fit inside `--moe-host-gb 14` with `4,861` / `5,714` global GPU cache slots at `11.2 GiB`. On the B60 cap `EXL3 4.17` saves `0.51 GiB` (`+17.2%` KV) and `EXL3 3.65` unlocks `5.35 GiB` KV (`+54%`). B60 prefill at `32K` / `128K`: EXL3 `4.17` `10,463.6` / `9,566.6`, XeBit4.9 `10,438.6` / `9,494.5`. `--prefill-layer-slice 2` `p99` TBT: EXL3 `81.35 → 14.12 ms` (`5.76×`), XeBit4.9 `77.11 → 14.32 ms` (`5.38×`).
 
 ## 6. Community native receipts
 
 | Card | Issue, author, version | Result |
 |---|---|---|
+| **1× B70** | `#147`, `v0.14.1` | XeBit4.9: `135.16` serial · `188.93` MTP-K2 · `10,755.6` `9.5K` prefill (INT8 KV) · `10,161.1` (`k8v4`) |
 | **1× B70** | `#143` `@dtarkent2-sys`, `v0.14.1` | XeBit4.9: `131.80` serial · `179.44` MTP-K2 · `9,574.6` `9.5K` prefill (INT8 KV) · `9,638.8` (`k8v4`) |
 | **1× B70** | `#93` `@dtarkent2-sys`; `#77` `@jds1-ai`, `v0.14.0` | `502K` needles, ZFS `recordsize=4K` `165×` less PLE I/O; `1M` `k8v4` `3/3` needles |
+| **2× B70** | `#155` `@sneakyjoe-agent`, `v0.15.0-rc.3` | EXL3 `5.13`: `1×` `124.37` / `123.91` (`11,283–11,353` 4K prefill) → `--tp 2` **`159.28`** (`+28%`), **`16,648`** 4K prefill (`+47%`); dual-card live `356K` serve (INT4 KV, Vision, DFlash-7): `327.8` cold / `305.6` warm (`165.4` warm single card) |
 | **2× B70** | `#77` `@jds1-ai`, `v0.14.0` | DFlash-7 `275.7` median · `266.7` `C=4` |
+| **2× B70** | `#153`, `v0.14.1`, third-party `xenithium-bench` quick suite, thinking off, **sampling not stated** | Cards on separate PCIe root complexes (host-staged `--tp 2`). XeBit4.9 `--max-concurrent 16`: `187` `C=1` · `448` `C=8` total. XeBit8.6 + DFlash-2 `K=7` (one slot): `369` `C=1`, `252` at `32K` depth. Field figures; not comparable with `xe_release_bench.py` rows |
 | **1× B65** | `#106` `@timnevits`, `v0.14.0` | `1,048,320` live `k8v4`: `2,960` prefill, `78.2` decode, `27.70 GiB`; DFlash-7 `228.3` |
+| **1× B60** | `#157`, `v0.15.0-rc.3` | **First native B60 EXL3** `3.65` (100% resident): `92.61` serial · `126.35` MTP-K2 · `6,494.8` `9.5K` prefill (INT8 KV) · `6,087.9` (`k8v4`) |
 | **1× B60** | `#133` `@maxious`, `v0.14.1` | XeBit4.9: `105.1` serial · `141.5` MTP-K2 · `144.2` DFlash-7 · `348.3` `C=8`; `slice=2` `p99` TBT `130.9 → 15.9 ms` |
 | **2× B60** | `#132` `@maxious`, `v0.14.1` | XeBit6.1: `137.3` serial · `209.1` MTP-K2 · `217.0` DFlash-7 at `256K` · `359.2` `C=8` |
 | **1× Pro B50** | `#74` `@VisorDTE`, `v0.14.0`; `PR #58` | XeBit3 + DFlash-2 + `slice=2` `103.7` (`95.5%` cache hit); MTP-K2 + Vision `77.9` |
+| **1× B580** | `#148` `@vogeligor-oss`, `v0.15.0-rc.1/rc.2` | XeBit4.3: `85.23` serial · `114.17` MTP-K2 · `3,509.2` `9.5K` prefill; EXL3 `3.17`: `85.72` · `107.08` · `2,714.3`. `XE_HC_G32=0` lifts MTP-K2 to `119.19` / `114.75` |
+| **1× B580** | `#151` `@Pipshag`, `v0.15.0-rc.2` | **EXL3 `3.65`** (display attached, PCIe 4.0 x8): **`83.00`** serial (`79.4` @ `9.5K` INT8 KV, `2,198.5` prefill); daily serve (`--kv-quant int4 --max-seq 196608 --vision --vision-residency ram --moe-host-gb 14` + `1207` MTP `K=2/3`): **`108–120`** code/think · **`94–114`** at `66K` prompt (`~2,100` prefill) |
 | **1× B580** | `#43`, `#49` `@vogeligor-oss` | XeBit4.3 MTP `98–123` (`v0.8.1`); Gemma-4 12B `73.2` DFlash `K=4` (`v0.8.0`) |
 
 ## 7. Reference: earlier releases (kept for provenance)

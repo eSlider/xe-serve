@@ -849,6 +849,37 @@ bool parse_tools_and_choice(const JsonVal& jbody,
     return true;
 }
 
+// True when `s` is strict JSON text in the sense of RFC 8259 for what JsonParser accepts leniently: no unescaped
+// control characters inside strings, only the defined escapes (backslash-u with four hex digits) and no duplicate
+// object keys. Only such text is kept verbatim for the O11y-1 Flash renderer.
+static bool strict_json_text(const std::string& s) {
+    bool in_str = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = (unsigned char)s[i];
+        if (!in_str) {
+            if (c == '"') in_str = true;
+            continue;
+        }
+        if (c == '"') {
+            in_str = false;
+        } else if (c < 0x20) {
+            return false;
+        } else if (c == '\\') {
+            if (++i >= s.size()) return false;
+            const char e = s[i];
+            if (e == 'u') {
+                for (int k = 0; k < 4; ++k) {
+                    if (++i >= s.size() || !std::isxdigit((unsigned char)s[i])) return false;
+                }
+            } else if (std::string_view("\"\\/bfnrt").find(e) == std::string_view::npos) {
+                return false;
+            }
+        }
+    }
+    JsonVal unique;
+    return !in_str && JsonParser::try_parse_strict(s, unique, /*unique_fields=*/true);
+}
+
 bool parse_message_tool_calls(const JsonVal& jtc_arr, std::vector<ChatToolCall>& out, std::string& err) {
     if (jtc_arr.type != JsonVal::Array) {
         err = "tool_calls must be an array";
@@ -888,6 +919,28 @@ bool parse_message_tool_calls(const JsonVal& jtc_arr, std::vector<ChatToolCall>&
                     return false;
                 }
                 tc.arguments_json = json_stringify_ordered(parsed);
+                // The O11y-1 Flash template passes a string `arguments` through as text (numbers such as 1.0 or
+                // 1e2 and escapes stay as written), so keep the client text, compacted outside strings, for that
+                // renderer when it is strict JSON. Otherwise (control characters, invalid escapes, duplicate keys)
+                // it renders the re-serialized arguments_json above, like every other path.
+                const bool keep_raw = strict_json_text(astr);
+                std::string compact;
+                compact.reserve(astr.size());
+                bool in_s = false, esc = false;
+                for (char ch : astr) {
+                    if (in_s) {
+                        compact.push_back(ch);
+                        if (esc) esc = false;
+                        else if (ch == '\\') esc = true;
+                        else if (ch == '"') in_s = false;
+                    } else if (ch == '"') {
+                        compact.push_back(ch);
+                        in_s = true;
+                    } else if (ch != ' ' && ch != '\n' && ch != '\r' && ch != '\t') {
+                        compact.push_back(ch);
+                    }
+                }
+                if (keep_raw) tc.arguments_raw = std::move(compact);
             }
         } else {
             err = "tool_calls[" + std::to_string(i) + "].function.arguments must be a JSON string or object";
@@ -1010,7 +1063,8 @@ bool check_optional_number(const JsonVal& obj, const char* key, std::string& err
 //   effort source : reasoning_effort > reasoning.effort (OpenRouter style) > chat_template_kwargs.reasoning_effort
 //   switch source : enable_thinking > chat_template_kwargs.enable_thinking (JSON booleans only)
 bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEffort default_effort,
-                            ChatTemplateOptions& opt, std::string& err) {
+                            ChatTemplateOptions& opt, std::string& err,
+                            bool default_effort_explicit = false, bool default_effort_medium = false) {
     if (body.has("chat_template_kwargs") && body.at("chat_template_kwargs").type != JsonVal::Null &&
         body.at("chat_template_kwargs").type != JsonVal::Object) {
         err = "chat_template_kwargs must be an object";
@@ -1030,6 +1084,8 @@ bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 
     bool eff_off = false;
     bool eff_on = false;
+    bool is_explicit = default_effort_explicit;
+    bool is_medium = default_effort_medium;
     ThinkEffort level = (default_effort == ThinkEffort::Off) ? ThinkEffort::High : default_effort;
     if (eff) {
         if (eff->type == JsonVal::Bool) {
@@ -1040,10 +1096,11 @@ bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
             std::string k = to_lower_ascii(eff->str);
             size_t a = k.find_first_not_of(" \t\r\n"), b = k.find_last_not_of(" \t\r\n");
             k = (a == std::string::npos) ? "" : k.substr(a, b - a + 1);
-            if (k == "off" || k == "none" || k == "false" || k == "0" || k == "disabled") eff_off = true;
-            else if (k == "minimal" || k == "low") { eff_on = true; level = ThinkEffort::Low; }
-            else if (k == "medium" || k == "high") { eff_on = true; level = ThinkEffort::High; }
-            else if (k == "xhigh" || k == "max" || k == "ultra") { eff_on = true; level = ThinkEffort::XHigh; }
+            if (k == "off" || k == "none" || k == "false" || k == "0" || k == "disabled") { eff_off = true; is_explicit = true; is_medium = false; }
+            else if (k == "minimal" || k == "low") { eff_on = true; level = ThinkEffort::Low; is_explicit = true; is_medium = false; }
+            else if (k == "medium") { eff_on = true; level = ThinkEffort::High; is_explicit = true; is_medium = true; }
+            else if (k == "high") { eff_on = true; level = ThinkEffort::High; is_explicit = true; is_medium = false; }
+            else if (k == "xhigh" || k == "max" || k == "ultra") { eff_on = true; level = ThinkEffort::XHigh; is_explicit = true; is_medium = false; }
             // anything else ("auto", "default", unknown) carries no signal: the switch decides
         }
     }
@@ -1062,6 +1119,8 @@ bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
 
     opt.enable_thinking = thinking;
     opt.effort = thinking ? level : ThinkEffort::Off;
+    opt.effort_explicit = thinking && is_explicit;
+    opt.is_medium_effort = thinking && is_medium;
     if (ctk) {
         bool preserve = false, have_preserve = false;
         if (!read_optional_bool(*ctk, "preserve_thinking", preserve, have_preserve, err)) return false;
@@ -1423,7 +1482,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     }
 
     p.chat_opt.add_generation_prompt = true;
-    if (!parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt, e.message)) return false;
+    if (!parse_thinking_options(jbody, cfg.default_thinking, cfg.default_reasoning_effort, p.chat_opt, e.message,
+                                cfg.default_effort_explicit, cfg.default_effort_medium)) return false;
     int req_think_budget = -1;
     if (!xe2::parse_thinking_token_budget(jbody, cfg.default_thinking_token_budget, req_think_budget, e.message)) {
         return false;
@@ -1845,9 +1905,18 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     char idle[32];
     std::snprintf(idle, sizeof(idle), "%.0f", cfg.idle_exit_seconds > 0 ? cfg.idle_exit_seconds : 0.0);
     const bool is_qwen4 = (cfg.model_family == "qwen4_moe" || cfg.model_family == "qwen4_moe_text" || cfg.model_family == "qwen4_exp" || cfg.model_family == "qwen4_exp_text" || cfg.model_family == "qwen4");
+    // O11y-1 Flash: the template knows low, medium (its default) and xhigh; "high" renders as xhigh.
+    const bool is_o11y = tok.is_o11y_flash_template() &&
+                         (cfg.model_family == "qwen3_5" || cfg.model_family == "qwen3_5_text" || cfg.model_family == "qwen3_next");
     const std::string efforts_json = !reasoning ? "[]"
-        : (is_qwen4 ? "[\"off\",\"low\",\"high\",\"xhigh\"]" : "[\"off\",\"high\"]");
+        : is_qwen4 ? "[\"off\",\"low\",\"high\",\"xhigh\"]"
+        : is_o11y  ? "[\"off\",\"low\",\"medium\",\"high\",\"xhigh\"]"
+                   : "[\"off\",\"high\"]";
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
+    // Without an explicit --reasoning-effort the O11y template renders its medium default.
+    const std::string eff_def_name = (is_o11y && eff_def != ThinkEffort::Off &&
+                                      (!cfg.default_effort_explicit || cfg.default_effort_medium))
+                                         ? std::string("medium") : think_effort_name(eff_def);
     return std::string("{\"object\":\"capabilities\"") +
            ",\"schema_version\":" + std::to_string(XE_SERVE_CAPABILITIES_SCHEMA) +
            ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
@@ -1861,7 +1930,7 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"tools\":" + (tools ? "true" : "false") +
            ",\"reasoning\":" + (reasoning ? "true" : "false") +
            ",\"reasoning_efforts\":" + efforts_json +
-           ",\"default_reasoning_effort\":" + json_escape(think_effort_name(eff_def)) +
+           ",\"default_reasoning_effort\":" + json_escape(eff_def_name) +
            ",\"prefix_cache\":" + (cfg.prefix_cache ? "true" : "false") +
            ",\"vision\":" + (cfg.vision ? "true" : "false") +
            ",\"vision_vram_mib\":" + std::to_string(cfg.vision ? cfg.vision_vram_mib : 0) +

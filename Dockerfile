@@ -53,10 +53,7 @@ RUN set -eux; \
         ALLOW_MISSING_KERNELS="${ALLOW_MISSING_KERNELS}" bash kernels/build_all.sh; \
     fi; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
-    case ",${KERNEL_DEVS}," in \
-        *,acm_g10,*) test "${count}" -ge 1 ;; \
-        *)           test "${count}" -ge 87 ;; \
-    esac
+    test "${count}" -ge 93
 
 FROM ubuntu:26.04 AS runtime
 

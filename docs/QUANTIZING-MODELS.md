@@ -15,6 +15,8 @@ All conversion scripts live in [`tools/`](../tools/) and are standalone Python C
 | [`tools/xe_census.py`](../tools/xe_census.py) | Fail-closed effective bits-per-weight & multi-GPU context fit census | Human-readable & JSON (`--json`) audit report |
 | [`tools/repack_gptq_sym4_g64.py`](../tools/repack_gptq_sym4_g64.py) | Lossless repack of a symmetric GPTQ INT4 g64 NemotronH checkpoint (numpy only) | `gptq_sym4_g64` checkpoint (section 1.5) |
 | [`tools/quantize_nemotron_h_xebit4.py`](../tools/quantize_nemotron_h_xebit4.py) | Streaming, resumable BF16 NemotronH quantizer (XeBit4 experts, `int8_had128` dense) | `xebit4_mixed` checkpoint (section 1.7) |
+| [`tools/quantize_o11y_flash_xebit.py`](../tools/quantize_o11y_flash_xebit.py) | Multi-tier (`XeBit8.6` / `XeBit5.8` / `XeBit4`) BF16 quantizer for dense `qwen3_5` / `Qwen3.8-27B` / `o11y-1-flash` hybrids | `int8_had128_v1` / `xebit_mixed_v1` / `xe2_dpas_native_v1` checkpoint ([guide](O11Y-FLASH-2xB70-GUIDE.md)) |
+| [`tools/quantize_o11y_dflash2_xebit4.py`](../tools/quantize_o11y_dflash2_xebit4.py) | `XeBit4` converter for 5-layer `Qwen3.8-27B-DFlash2` drafter + 64K compact target `lm_head` | `--dflash2` + `--dflash2-lmhead` bundle ([guide](O11Y-FLASH-2xB70-GUIDE.md)) |
 
 ---
 
@@ -275,6 +277,8 @@ python3 tools/quantize_qwen4_xebit.py \
 ```
 
 *(On dual-GPU systems, you can split the 40 layers across two processes in parallel with `--start-layer 0 --end-layer 20 --skip-tail` and `--start-layer 20 --end-layer 40`, then run `--assemble-only --assemble-out ~/work/Qwen4-35B-A3B-Base-XeBit4`.)*
+
+*(On a 16 GB GPU, the default expert chunks (`64` for `gate_up_proj`, `256` for `down_proj`) run out of memory. Add `--expert-chunk-gate-up 8 --expert-chunk-down 16` and set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on CUDA. The chunk size changes peak memory only; the packed output is identical.)*
 
 **Option B — Fast Calibration-Free RTN + Hadamard-128 (No Corpus Required):**
 

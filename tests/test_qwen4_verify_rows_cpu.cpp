@@ -70,9 +70,37 @@ static void check_mtp_logits() {
           p.uses_gpu_topk() && proposal == reference.sample_one(logits.data(), count, p));
 }
 
+static void check_mtp_options() {
+    using namespace xe2;
+    constexpr int vocab = 248320;
+    check("unconfigured draft uses the entire head",
+          q4_exl3_mtp_cols(nullptr, vocab) == 0 && q4_exl3_mtp_cols("0", vocab) == 0);
+    check("aligned EXL3 prefix", q4_exl3_mtp_cols("32768", vocab) == 32768);
+    check("second row may abut its source", q4_exl3_mtp_cols("512", 1024) == 512);
+    for (const char* bad : {"", "x", "-128", " 128", "128 ", "128x", "64", "129", "124288", "99999999999"}) {
+        bool rejected = false;
+        try { (void)q4_exl3_mtp_cols(bad, vocab); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(std::string("reject malformed or overlapping draft width ") + bad, rejected);
+    }
+    check("batch K never raises the configured limit",
+          q4_mtp_batch_k(nullptr, 5) == 5 && q4_mtp_batch_k("3", 5) == 3 &&
+          q4_mtp_batch_k("7", 3) == 3 && q4_mtp_batch_k("3", 0) == 0);
+    check("adaptive K sees the effective two-slot depth",
+          q4_mtp_round_k(q4_mtp_batch_k("3", 5), 2, 2, true) == 2 &&
+          q4_mtp_round_k(q4_mtp_batch_k("3", 5), 2, 2, false) == 3);
+    for (const char* bad : {"", "0", "8", "3x", "-1"}) {
+        bool rejected = false;
+        try { (void)q4_mtp_batch_k(bad, 5); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(std::string("reject invalid batch K ") + bad, rejected);
+    }
+}
+
 int main() {
     using namespace xe2;
     check_mtp_logits();
+    check_mtp_options();
 
     bool exact_range = true;
     for (int rows = 1; rows <= 32; ++rows) {

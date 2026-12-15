@@ -18,6 +18,10 @@ struct ChatToolCall {
                                 // (the client's, or the stored response's with previous_response_id);
                                 // parse_message_tool_calls rejects anything else and maps a missing, null or blank
                                 // value to "{}".
+    std::string arguments_raw{};  // a string `arguments` as sent (chat messages, Responses input items), compacted
+                                  // outside strings; only the O11y-1 Flash renderer reads it (its template passes
+                                  // string arguments through as text). Empty for object arguments and for text that
+                                  // is not strict JSON (raw control characters, invalid escapes, duplicate keys).
 };
 
 struct ChatContentPart {
@@ -74,6 +78,7 @@ inline bool parse_think_effort_str(const std::string& raw, ThinkEffort& out) {
 // Templates, reasoning tags and engines know only these names.
 inline std::string canonical_model_family(const std::string& model_type) {
     if (model_type == "gemma4_text" || model_type == "gemma4_unified" || model_type == "gemma4_unified_text") return "gemma4";
+    if (model_type == "deepseek_v41_text") return "deepseek_v41";
     return model_type;
 }
 
@@ -90,7 +95,9 @@ struct ChatTemplateOptions {
     bool add_generation_prompt = true;
     bool enable_thinking = true;
     ThinkEffort effort = ThinkEffort::High; // only meaningful while enable_thinking is true
-    bool preserve_thinking = true;          // Qwen4: keep the reasoning of every assistant turn
+    bool effort_explicit = false;           // true when request/CLI explicitly set reasoning_effort
+    bool is_medium_effort = false;          // true when explicit reasoning_effort was "medium"
+    bool preserve_thinking = true;          // Qwen4 / O11y-1 Flash: keep reasoning of every assistant turn
     std::vector<std::string> tools_json;    // canonical compact JSON strings for each OpenAI tool spec
     std::string tool_choice_mode;           // "", "auto", "none", "required", "function"
     std::string tool_choice_name;           // required when tool_choice_mode == "function"
@@ -101,6 +108,7 @@ public:
     enum class Mode {
         ByteLevelQwen2,
         ByteLevelO200k,
+        ByteLevelDeepseek,
         MetaspaceFirst,
         ReplaceSpace,
     };
@@ -109,6 +117,16 @@ public:
     bool is_loaded() const { return loaded_; }
     size_t vocab_size() const { return id_to_token_.size(); }
     Mode mode() const { return mode_; }
+    // grafanalabs/o11y-1-flash chat_template.jinja (revision fa9d1604) that the C++ renderer reproduces.
+    static constexpr const char* kO11yFlashChatTemplateSha256 =
+        "3722d48a6c46eeafef1aeff9295620e5544325adb7d48b72dabedb0ca4f30ee9";
+    bool is_o11y_flash_template() const { return is_o11y_flash_; }
+    // Non-empty when the checkpoint's template carries the O11y-1 Flash markers but has another SHA-256.
+    const std::string& o11y_template_unknown_sha256() const { return o11y_template_unknown_sha256_; }
+    void set_o11y_flash_template(bool v) {
+        is_o11y_flash_ = v;
+        if (v) o11y_template_unknown_sha256_.clear();
+    }
 
     // Message roles a request may carry. Anything else is refused by the HTTP layer before it can
     // reach a template: the role name is spliced into control-token scaffolding.
@@ -232,6 +250,8 @@ private:
     bool strip_leading_space_ = false;
     bool gemma4_native_thinking_ = false;
     bool can_split_before_metaspace_ = false;
+    bool is_o11y_flash_ = false;
+    std::string o11y_template_unknown_sha256_;
     int32_t bos_id_ = -1;
 
     std::vector<std::string> id_to_token_;

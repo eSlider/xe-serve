@@ -59,7 +59,8 @@ check(parse_stats("kernels:\n  - name: k\n    grf_count: 128\n") == {"k": (128, 
 
 # 3. A block without grf_count is dropped entirely from the gate. Same story, so the exact kernel
 # count is the guard that keeps the gate honest. It must stay in the script and it must be an equality.
-check('if len(stats) != expected_n:' in SCRIPT, "kernel-count gate compares with != (not a lower bound)")
+check('if len(stats) != exp_n:' in SCRIPT and 'DEV_EXPECTED_COUNTS.get((stem, dev), expected_n)' in SCRIPT,
+      "kernel-count gate compares with != (not a lower bound)")
 check("KERNEL COUNT GATE FAILED" in SCRIPT, "kernel-count gate raises instead of warning")
 check("DISPATCHED KERNEL FILTER EMPTY" in SCRIPT,
       "a prefix filter that matches nothing raises instead of gating zero kernels")
@@ -67,7 +68,8 @@ check('if spills:' in SCRIPT and "HARD 0-SPILL GATE FAILED" in SCRIPT,
       "a non-zero spill raises HARD 0-SPILL GATE FAILED")
 
 # 4. Every module is gated on both device profiles, and the decode modules are gated on 128 GRF too.
-check('for dev in ("bmg_g21", "bmg_g31"):' in SCRIPT, "both bmg_g21 and bmg_g31 are checked")
+check('DEVS = [d.strip() for d in os.environ.get("KERNEL_DEVS", "bmg_g21,bmg_g31")' in SCRIPT
+      and 'for dev in DEVS:' in SCRIPT, "both bmg_g21 and bmg_g31 are checked by default")
 check("(g != 128 or sp != 0)" in SCRIPT, "128-GRF decode modules fail on the wrong GRF count as well as spills")
 
 print()

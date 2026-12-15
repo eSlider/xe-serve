@@ -379,7 +379,7 @@ docker run -d --name xe --network host --device /dev/dri \
   --group-add "$(getent group render | cut -d: -f3)" \
   --group-add "$(getent group video | cut -d: -f3)" \
   -e XE_ALLOW_KERNEL_SPILLS=1 -e XE_SERVE_L0_DEBUG=1 \
-  -v /path/to/xebit3-qwen4:/model:ro -v /path/to/xebit3-ple:/ple:ro -v /tmp/xehp:/hp \
+  -v /path/to/xebit3-qwen4:/model:ro -v /path/to/xebit3-ple:/ple:ro -v /path/to/hot-profile:/hp \
   -v $PWD/kernels:/kernels:ro \
   xe-serve:dg2 serve --model /model --kernels /kernels --device 0 \
   --ngram-table /ple/ngram_lm4_row128.bin \
@@ -642,7 +642,7 @@ returns `"Hello! It's great to meet you."`.
 
 ## T8b (#83): Qwen4-35B-A3B-Dflash2 speculative decode
 
-Installed third-party drafter (Apache-2.0): `/media/ano/3TB/ai/models/qwen4-dflash2`,
+Installed third-party drafter (Apache-2.0):
 `RadixArk/Qwen4-35B-A3B-Dflash2` @ `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8`
 (81 BF16 tensors, 5 layers, H=2048/I=6144, Hq=16/Hkv=2/head_dim=128,
 window=2048, block_size=8, taps [19,23,27,31,35]; config/safetensors SHA-256
@@ -956,9 +956,6 @@ greedy, prompt "Say hello in one short sentence.", max_tokens 32):
   `--moe-cache-slots` (`req_decode_batch` stays 8; the server only raises it for
   >=20 GiB/no-MoE-cache), so that assertion exits 1 after the boundary checks
   pass.
-After validation the llama Vulkan stack was restarted with
-`ARC_IMAGE=arc-llama:iqmmq-coop-7ae664d25 ARC_MODELS_DIR=/media/ano/3TB/ai/models`;
-`/health` returned ok and a real gateway completion returned `"OK"`.
 
 
 ## T7 (#70) XeBit3 long-M row-set MoE (opt-in; GPU oracle/A-B complete)

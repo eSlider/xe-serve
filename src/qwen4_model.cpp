@@ -3552,6 +3552,14 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                      adapter.param_count(), (double)adapter.param_count() * 4.0 / 1024.0);
     }
 
+    exl3_draft_cols_ = no_mtp ? 0 : q4_exl3_mtp_cols(std::getenv("XE_EXL3_MTP_COLS"), vocab_local_);
+    if (exl3_draft_cols_) {
+        if (!lm_head_exl3_.is_exl3 || has_shadow_lm_head_ || lm_lora_rank_ > 0 || tp_size_ != 1 || pp_stage())
+            throw std::invalid_argument("XE_EXL3_MTP_COLS requires a single-device EXL3 head without a shadow head or lm_head LoRA");
+        std::fprintf(stderr, "[Qwen4-MTP] EXL3 draft vocabulary %d of %d, target unchanged\n",
+                     exl3_draft_cols_, vocab_local_);
+    }
+
     // Native MTP layer (Rank 0 only in TP mode -> 0 exchanges during draft!)
     // MTP needs the embedding (first stage) and the pre-mixer residual (last stage): not supported across a pipeline.
     SafetensorsStore mtp_override_st;
@@ -5987,11 +5995,12 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
     }
 }
 
-void Qwen4Engine::launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M) {
+void Qwen4Engine::launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M, int draft_cols) {
     if (!exl3_loaded_ || !lm_head_exl3_.is_exl3 || lm_head_exl3_.exl3_parts.size() != 1) {
         throw std::runtime_error("Fail-closed: launch_exl3_lm_head_logits without loaded EXL3 lm_head");
     }
     const Q4Exl3Part& part = lm_head_exl3_.exl3_parts[0];
+    const int cols = draft_cols ? draft_cols : part.N;
     const int slot = exl3_bits2_index(part.bits2);
     if (slot < 0 || k_exl3_lmhead_dec_[(size_t)slot] == nullptr) {
         throw std::runtime_error("Fail-closed: EXL3 lm_head bits2=" + std::to_string(part.bits2) +
@@ -6004,8 +6013,16 @@ void Qwen4Engine::launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M)
         void* yr = static_cast<float*>(out_f32) + (size_t)r0 * (size_t)part.N;
         l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)rm, 1u, 16u, 1u, 1u,
                    xr, part.suh, d_exl3_a_f16_, rm, part.K);
-        l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+        l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((cols + 127) / 128), 1u, 1u, 512u, 1u, 1u,
                    d_exl3_a_f16_, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
+    }
+    // The grid shrinks, but the kernel still addresses weights and outputs
+    // with part.N. Pack only the initialized prefixes for top-k and readback.
+    // Copies are ordered by increasing row on the same in-order list.
+    if (draft_cols && M > 1) {
+        auto* logits = static_cast<float*>(out_f32);
+        for (int r = 1; r < M; ++r)
+            l0_.d2d(logits + (size_t)r * cols, logits + (size_t)r * part.N, (size_t)cols * sizeof(float));
     }
 }
 
@@ -11042,7 +11059,10 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
     } else if (lm_head_exl3_.is_exl3) {
-        launch_exl3_lm_head_logits(h_final, d_logits_, M);
+        // Only proposals can use a prefix. Verification always sees the full target.
+        const int draft_cols = use_shadow_draft ? exl3_draft_cols_ : 0;
+        if (draft_cols) eff_V = draft_cols;
+        launch_exl3_lm_head_logits(h_final, d_logits_, M, draft_cols);
         const int argmax_wg = argmax_stage1_groups(eff_V);
         l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, (uint32_t)M, 1, 256, 1, 1,
                    d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);

@@ -16,10 +16,10 @@
 
 **`xe-serve`** is a standalone C++20 LLM inference engine built directly on Intel **Level-Zero** with prebuilt, hard-gated **0-spill Xe2** kernels for **discrete Intel Arc Battlemage GPUs (`B570`, `B580`, `Pro B50`, `Pro B60`, `Pro B65`, `Pro B65 Super`, `Pro B70`) on Linux**.
 
-- **Standard Hugging Face weights — zero proprietary baking:** Run public **EXL3 (`mul1`)** checkpoints straight off Hugging Face across **all 6 model families** with zero offline conversion or 100+ GB prep step (every XeBit tier also stays supported).
-- **Zero Intel oneAPI, SYCL, Python, or PyTorch:** Ships as a small C++20 binary (`g++` + `libze1`) + SHA-256-verified 87-file AOT kernel pack (`bmg_g21` + `bmg_g31` + SPIR-V). Installs in seconds with no multi-GB compiler SDK.
-- **Built for every Battlemage card & `16 GB` RAM PCs — not only 32 GB workstation rigs:** Dynamic 3-tier `VRAM -> RAM -> O_DIRECT NVMe` MoE streaming, `9.54 GiB` `LM4` PLE tables, and NVMe prefix-cache spillover bring `Qwen4-35B-A3B` to `10–16 GB` Arc cards and modest host RAM.
-- **6 architectures + multimodal + agentic APIs:** Qwen4 (text + native vision + `--loop` + `--lora` + **Glimpse v1** / DFlash-2 / `1207` MTP), Qwen3.8/3.5 (dense, hybrid & `180B`), Gemma-4 (`E4B`/`12B`/`26B`/`31B`), NemotronH `30B-A3B`, Llama-3.1/3.3, and Inkling-2 — serving **OpenAI Chat**, **Anthropic Messages (`/v1/messages`)**, and **OpenAI Responses (`/v1/responses`)** with fast constrained JSON/tool output and `ndiff = 0` speculative parity.
+- **Standard Hugging Face weights — zero proprietary baking:** Run public **EXL3 (`mul1`)** checkpoints straight off Hugging Face across **all 7 model families** with zero offline conversion or 100+ GB prep step (every XeBit tier and native DeepSeek FP8/MXFP4 also stay supported).
+- **Zero Intel oneAPI, SYCL, Python, or PyTorch:** Ships as a small C++20 binary (`g++` + `libze1`) + SHA-256-verified 93-file AOT kernel pack (`bmg_g21` + `bmg_g31` + SPIR-V). Installs in seconds with no multi-GB compiler SDK.
+- **Built for every Battlemage card & `16 GB` RAM PCs — not only 32 GB workstation rigs:** Dynamic 3-tier `VRAM -> RAM -> O_DIRECT NVMe` MoE streaming, `9.54 GiB` `LM4` PLE tables, and NVMe prefix-cache spillover bring `Qwen4-35B-A3B` to `10–16 GB` Arc cards and modest host RAM (and `748B` DeepSeek-V4.1-Flash to `2× Pro B70`).
+- **7 architectures + multimodal + agentic APIs:** Qwen4 (text + native vision + `--loop` + `--lora` + **Glimpse v1** / DFlash-2 / `1207` MTP), **DeepSeek-V4.1-Flash (`748B`/`763B`, `1017` & `1214`, EXL3 + FP8/MXFP4 + DSpark + multi-GPU `--pp auto`)**, Qwen3.8/3.5 (dense, hybrid & `180B`), Gemma-4 (`E4B`/`12B`/`26B`/`31B`), NemotronH `30B-A3B`, Llama-3.1/3.3, and Inkling-2 — serving **OpenAI Chat**, **Anthropic Messages (`/v1/messages`)**, and **OpenAI Responses (`/v1/responses`)** with fast constrained JSON/tool output and `ndiff = 0` speculative parity.
 - **Verified honesty:** Every headline speed uses **real model-card sampling** across full `4K -> 256K+` context curves (never greedy `temp=0` cherry-picks), backed by a hard 0-spill compiler gate on both `bmg_g21` & `bmg_g31`, 15 static ABI/DMA gates, and 130+ CI suites.
 
 > **Not on Linux with a discrete Intel Arc Battlemage GPU?**
@@ -34,7 +34,7 @@
 # Prerequisites on Ubuntu/Debian (Intel Level-Zero GPU runtime + C++20 compiler; no oneAPI/SYCL/Python needed):
 sudo apt update && sudo apt install -y libze1 libze-dev libze-intel-gpu1 cmake g++
 
-# Linux Native (recommended — downloads the SHA-256-verified 87-file Xe2 kernel pack & builds xe-serve):
+# Linux Native (recommended — downloads the SHA-256-verified 93-file Xe2 kernel pack & builds xe-serve):
 git clone https://github.com/SergiioB/xe-serve.git && cd xe-serve
 ./install.sh --install-bin
 xe-serve --list-devices
@@ -51,7 +51,7 @@ pip3 install --user huggingface_hub
 
 # Pick ONE model (EXL3-first, no conversion; --exclude skips the duplicate 19.37 GiB ngram shard; XeBit4.3/4.9 still work):
 hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17   # 17.19 GiB (16–32 GB)
-hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.65bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-3.65   # 15.33 GiB (10–16 GB quality; or 3.17bpw_h4_ng8 for max speed)
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.65bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-3.65   # 15.33 GiB (10–16 GB quality; or 3.17bpw_h4_ng8 for the smallest 13.40 GiB)
 
 # Pick ONE PLE table + optional 1207 MTP sidecar (SergiioB/Qwen4-35B-A3B-PLE; 0 extra VRAM):
 hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_lm4_row128.bin qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE    # 9.54 GiB (16 GB RAM)
@@ -67,7 +67,7 @@ xe-serve addon install dflash
 ```bash
 PLE=~/models/Qwen4-35B-A3B-PLE; MTP=$PLE/qwen4_mtp_1207_xebit4.safetensors
 
-# 1x Arc B570 / B580 (10–12 GB VRAM): --moe-host-gb 4 (16 GB RAM) or 14 (32 GB RAM); exl3-3.65 (quality) or exl3-3.17 (speed)
+# 1x Arc B570 / B580 (10–12 GB VRAM): --moe-host-gb 4 (16 GB RAM) or 14 (32 GB RAM); exl3-3.65 (quality) or exl3-3.17 (smallest)
 xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 --ngram-table $PLE/ngram_lm4_row128.bin \
   --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 \
   --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
@@ -119,14 +119,14 @@ Real third-party community machines alongside our `1×` / `2×` Arc Pro B70 refe
 | Hardware | Source / Receipt | Model & Mode | Verified Result |
 |---|---|---|---|
 | **1× Arc Pro B65 (32 GB)** | Community [`#106`](https://github.com/SergiioB/xe-serve/issues/106) (`@timnevits`, `v0.14.0`) | `Qwen4-XeBit4.9`, `k8v4` & DFlash-7 | **`1,048,320` live tokens** (`78.2 tok/s`, `27.70 GiB` VRAM, `4/4` exact) · **`228.3 tok/s`** DFlash-7 sampled · `p99` SSE stall `119.5 -> 15.1 ms` |
-| **2× Arc Pro B70 (64 GB)** | Community [`#77`](https://github.com/SergiioB/xe-serve/issues/77) (`@jds1-ai`, `v0.14.0`) | `Qwen4-XeBit4.9`, `TP=2` DFlash-7 | **`275.7 tok/s`** 4-prompt median · `266.7 tok/s` `C=4` · `9,964 tok/s` 11K prefill *(author `2× B70`: `13.1–13.9K` INT8 TP prefill)* |
-| **1× & 2× Arc Pro B60 (24 GB)** | Community [`#133`](https://github.com/SergiioB/xe-serve/issues/133) / [`#132`](https://github.com/SergiioB/xe-serve/issues/132) (`@maxious`, `v0.14.1`) & [`#59`](https://github.com/SergiioB/xe-serve/issues/59) (`@jds1-ai`) | `XeBit4.9` (`1×`) & `XeBit6.1` (`2× TP=2`) | `1× B60` (`4.9` sampled): **`144.2`** DFlash-7 · **`348.3`** `C=8` · `slice=2` **`8.25×`** TBT · `2× B60` (`6.1`): **`217.0 tok/s` @ `256K`** DFlash-7 |
+| **2× Arc Pro B70 (64 GB)** | Community [`#155`](https://github.com/SergiioB/xe-serve/issues/155) (`@sneakyjoe-agent`, `v0.15.0-rc.3`) & [`#77`](https://github.com/SergiioB/xe-serve/issues/77) (`@jds1-ai`, `v0.14.0`) | `Qwen4` EXL3 `5.13` & `XeBit4.9`, `TP=2` | `#155` (EXL3 `5.13`): **`159.28`** `--tp 2` serial (`+28%` vs `124.37` `1×`) · **`16,648`** 4K prefill · `305.6–327.8` dual-card serve (`356K` live) · `#77`: **`275.7`** DFlash-7 · `266.7` `C=4` |
+| **1× & 2× Arc Pro B60 (24 GB)** | Community [`#157`](https://github.com/SergiioB/xe-serve/issues/157) (`v0.15.0-rc.3`), [`#133`](https://github.com/SergiioB/xe-serve/issues/133) / [`#132`](https://github.com/SergiioB/xe-serve/issues/132) (`@maxious`, `v0.14.1`) & [`#59`](https://github.com/SergiioB/xe-serve/issues/59) (`@jds1-ai`) | **EXL3 `3.65`** & `XeBit4.9` (`1×`), `XeBit6.1` (`2× TP=2`) | `#157` (**native EXL3 `3.65`**, 100% resident): **`92.6`** serial · **`126.4`** MTP-K2 · **`6,495`** 9.5K prefill · `1× B60` (`4.9` sampled): **`144.2`** DFlash-7 · **`348.3`** `C=8` · `slice=2` **`8.25×`** TBT · `2× B60` (`6.1`): **`217.0 tok/s` @ `256K`** DFlash-7 |
 | **1× Arc Pro B50 (16 GB, 70W)** | Community [`#74`](https://github.com/SergiioB/xe-serve/issues/74) / [`#40`](https://github.com/SergiioB/xe-serve/issues/40) (`@VisorDTE`, `v0.14.0`) & [`PR #58`](https://github.com/SergiioB/xe-serve/pull/58) | `Qwen4-XeBit3 / 4.3`, DFlash-2 / MTP-K2 | `v0.14.0` RAG (`XeBit3` + DFlash-2 + `slice=2`): **`103.7 tok/s`** (`95.5%` cache hit) · `512K` INT8 live · **`77.9 tok/s`** MTP-K2 + Vision (`PR #58`) |
-| **1× Arc B580 (12 GB)** | Community [`#43`](https://github.com/SergiioB/xe-serve/issues/43) / [`#49`](https://github.com/SergiioB/xe-serve/issues/49) (`@vogeligor-oss`) | `Qwen4-XeBit4.3` & `Gemma-4 12B` | Qwen4 MTP **`98–123 tok/s`** (`59.2` @ `119K`) · Gemma-4 12B **`73.2 tok/s`** DFlash `K=4` (`96.1` batched) |
-| **1× Arc Pro B70 (32 GB)** | Author `v0.15.0` (`T=1.0, P=0.95, K=20`), community [`#143`](https://github.com/SergiioB/xe-serve/issues/143) (`@dtarkent2-sys`, `v0.14.1`) & [`#93`](https://github.com/SergiioB/xe-serve/issues/93) | `Qwen4` EXL3 4.17 / XeBit4.9 & `180B` Flash-Next | EXL3 **`125.1`** serial · **`219.4`** MTP-K2 · **`298.2`** DFlash-7 · prefill **`11,570 -> 8,873`** (`4K -> 256K`) · XeBit4.9 **`604.3`** `C=32` · `#143` **`131.8` / `179.4`** serial / MTP-K2 · `#93` **`154.0 tok/s` @ `505K`** (`k8v4`) |
-| **2× Arc Pro B70 (64 GB)** | Author `v0.15.0` (EXL3 `--tp 2`, `T=1.0, P=0.95, K=20`) | `Qwen4` EXL3 4.17 | **`13,909 / 15,410 / 15,502`** P2P prefill (`4K / 16K / 32K`) · **`148.97`** decode · **`241.31`** MTP-K2 |
+| **1× Arc B580 (12 GB)** | Community [`#151`](https://github.com/SergiioB/xe-serve/issues/151) (`@Pipshag`, `v0.15.0-rc.2`) & [`#148`](https://github.com/SergiioB/xe-serve/issues/148) / [`#43`](https://github.com/SergiioB/xe-serve/issues/43) / [`#49`](https://github.com/SergiioB/xe-serve/issues/49) (`@vogeligor-oss`) | `Qwen4` **EXL3 `3.65` / `3.17`** & `XeBit4.3`, `Gemma-4 12B` | `#151` (**EXL3 `3.65`**, display attached): **`83.0`** serial · **`108–120`** MTP-K2/K3 + Vision (`192K` INT4 KV) · **`94–114` @ `66K`** · `#148` (`v0.15.0-rc.1/rc.2`): XeBit4.3 **`85.2`** / **`114.2`** MTP-K2, EXL3 `3.17` `85.7` / `107.1` · `#43/#49`: XeBit4.3 MTP **`98–123`** · Gemma-4 **`73.2`** DFlash `K=4` |
+| **1× Arc Pro B70 (32 GB)** | Author `v0.15.0` (`T=1.0, P=0.95, K=20`), community [`#143`](https://github.com/SergiioB/xe-serve/issues/143) (`@dtarkent2-sys`, `v0.14.1`), [`#147`](https://github.com/SergiioB/xe-serve/issues/147) (`v0.14.1`) & [`#93`](https://github.com/SergiioB/xe-serve/issues/93) | `Qwen4` EXL3 4.17 / XeBit4.9 & `180B` Flash-Next | EXL3 **`125.1`** serial · **`219.4`** MTP-K2 · **`298.2`** DFlash-7 · prefill **`11,570 -> 8,873`** (`4K -> 256K`) · XeBit4.9 **`604.3`** `C=32` · `#143` **`131.8` / `179.4`** & `#147` **`135.2` / `188.9`** serial / MTP-K2 · `#93` **`154.0 tok/s` @ `505K`** (`k8v4`) |
+| **2× Arc Pro B70 (64 GB)** | Author `v0.15.0` (EXL3 `--tp 2` & `--pp 2`, `T=1.0, P=0.95`) | `Qwen4` EXL3 4.17 & **`DeepSeek-V4.1-Flash 748B`** EXL3 `2.25` | Qwen4: **`13,909–15,502`** P2P prefill · **`148.97`** decode · **`241.31`** MTP-K2 · **`374.9`** Glimpse v1 · DeepSeek 748B (`60 GiB RAM`, `--dspark 5`, `ndiff = 0`): **`15.57–15.69`** sustained decode · **`252 → 271`** prefill (`8K → 32K`) |
 | **1× Arc B570 (10 GB) / 16 GB RAM** | `VRAM-cap sim on B70` *(not native B570)* | `Qwen4-XeBit4.3` + `LM4` NVMe | `66.6–93.1 tok/s` 3-tier NVMe (`9.2 GiB` cap, `ndiff = 0`) — *native B570 receipts welcome below* |
-| **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *(not native)*, `v0.15.0` | `Qwen4` EXL3 `4.17 / 3.65 / 3.17` | Pro B50 (`15.0 GiB`): `4.17` (`host 16`) **`92.97`/`123.49`**, `3.17` (`host 14`) **`95.03`/`125.24`** · Pro B60 (`22.8 GiB`): `4.17` **`124.53`/`175.21`** (`+0.51 GiB` KV), `3.65` **`125.10`/`181.47`** (`5.35 GiB` KV) · B580 (`11.2 GiB`): **`3.17` `94.32`/`122.13`** beats XeBit4.3 (`91.92`/`119.66`); **`3.65` `89.51`/`110.57`** (`-40%` coding KL vs XeBit4.3) |
+| **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *(not native)*, `v0.15.0` | `Qwen4` EXL3 `4.17 / 3.65 / 3.17` | Pro B50 (`15.0 GiB`): `4.17` (`host 16`) **`92.97`/`123.49`**, `3.17` (`host 14`) **`95.03`/`125.24`** · Pro B60 (`22.8 GiB`): `4.17` **`124.53`/`175.21`** (`+0.51 GiB` KV), `3.65` **`125.10`/`181.47`** (`5.35 GiB` KV; the sim keeps B70 bandwidth, native B60 `#157` is `~26%` lower) · B580 (`11.2 GiB`): **`3.17` `94.32`/`122.13`** beats XeBit4.3 (`91.92`/`119.66`) in the sim only (native `#148`: tie serial, `-6.5%` MTP-K2); **`3.65` `89.51`/`110.57`** (`-40%` coding KL vs XeBit4.3) |
 
 <p align="center">
   <img src="docs/assets/v015-release-overview.png" alt="xe-serve v0.15.0 native EXL3 release overview: 4K to 256K real-sampling scaling on 1x and 2x Arc Pro B70 plus all 6 supported architectures" width="100%" />
@@ -136,7 +136,7 @@ Real third-party community machines alongside our `1×` / `2×` Arc Pro B70 refe
 
 ## Supported Models & Requests
 
-- **6 supported EXL3 engines (`v0.15.0`, [conversion guide](docs/EXL3-CONVERSION-GUIDE.md)):** **Qwen4-35B-A3B** (also `XeBit4.3 / 4.9 / 6.1 / 8.6`), **Gemma-4 12B** (`8.82 GiB` + DFlash), **Qwen3.8-27B** hybrid (also `180B` Flash-Next to `256K` on 1× B70), **NemotronH 30B-A3B** (single-GPU CLI), **Llama-3.1 8B**, and **Inkling-2** (synthetic checkpoint verified).
+- **7 supported EXL3 engines (`v0.15.0`, [conversion guide](docs/EXL3-CONVERSION-GUIDE.md)):** **Qwen4-35B-A3B** (also `XeBit4.3 / 4.9 / 6.1 / 8.6`), **DeepSeek-V4.1-Flash (`748B`/`763B`, `1017` & `1214`, EXL3 + native FP8/MXFP4 + DSpark, multi-GPU `--pp auto`)**, **Gemma-4 12B** (`8.82 GiB` + DFlash), **Qwen3.8-27B** hybrid (also `180B` Flash-Next to `256K` on 1× B70), **NemotronH 30B-A3B** (single-GPU CLI), **Llama-3.1 8B**, and **Inkling-2** (synthetic checkpoint verified).
 - **Pre-quantized Hugging Face collections:** [Qwen4-35B-A3B Tiers + PLE + DFlash-2](https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f) · [Qwen3.8, Gemma-4 & Xe2 Models](https://huggingface.co/collections/SergiioB/xe-serve-qwen38-gemma-4-and-xe2-models-6b13db5e1608b0905bca833f).
 - **Don't see the model you want?** Open a **[Model Support Request](https://github.com/SergiioB/xe-serve/issues/new?template=model-request.yml)** with the exact Hugging Face repo ID + license, `config.json` `model_type`/`architectures`, and your Intel Arc card + host RAM.
 

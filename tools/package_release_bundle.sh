@@ -89,8 +89,8 @@ for stem in $KERNEL_STEMS; do
   expected_kernels+=("${stem}.spv" "${stem}_bmg_g21.bin" "${stem}_bmg_g31.bin")
 done
 total_expected_kernels="${#expected_kernels[@]}"
-if [ "$total_expected_kernels" -ne 87 ]; then
-  echo "Error: expected 87 kernel files (29 stems x 3), got ${total_expected_kernels}" >&2
+if [ "$total_expected_kernels" -ne 93 ]; then
+  echo "Error: expected 93 kernel files (31 stems x 3), got ${total_expected_kernels}" >&2
   exit 1
 fi
 

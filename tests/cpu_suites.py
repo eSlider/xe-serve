@@ -152,6 +152,8 @@ SUITES = [
     cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_inspect_and_templates", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
         flags=CPU_ONLY + GC + PTHREAD),
+    cpp("test_qwen3_i8_and_o11y_cpu", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
+        flags=CPU_ONLY + GC + PTHREAD),
     # Level Zero is fault-injected inside these tests; they link l0_runtime.cpp but never open a device.
     cpp("test_kv_pool_concurrency_cpu", srcs=["src/l0_runtime.cpp"], opt=["-O1", "-g", "-fsanitize=thread"],
         flags=GC + PTHREAD),
@@ -186,6 +188,14 @@ SUITES = [
     cpp("test_quickstart_and_mem_summary_cpu"),
     cpp("test_nemotron_h_dflash_cpu"),
     cpp("test_nemotron_h_cli_cpu"),
+    cpp("test_dsv41_pp_plan",
+        srcs=["src/deepseek_v41_model.cpp", "src/deepseek_v41_engram.cpp", "src/l0_runtime.cpp", "src/safetensors.cpp"],
+        flags=GC + ["-lze_loader", "-pthread"]),
+    cpp("test_dsv41_exl3_cpu",
+        srcs=["src/deepseek_v41_model.cpp", "src/deepseek_v41_engram.cpp", "src/l0_runtime.cpp", "src/safetensors.cpp"],
+        flags=GC + ["-lze_loader", "-pthread"]),
+    cpp("test_dsv41_cache_cpu"),
+    cpp("test_cpu_cache_info_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
@@ -202,7 +212,9 @@ SUITES = [
     py("test_quantize_nemotron_h_xebit4", "py-torch"),
     py("test_quantize_gemma4_12b_cpu", "py-torch"),
     py("test_quantize_qwen38_flashnext_cpu", "py-torch"),
+    py("test_quantize_qwen4_xebit_cpu", "py-torch"),  # startup log line, expert chunk flags, chunk-size invariance
     py("test_xedraft_trainer_cpu", "py-torch"),  # tools/xedraft drafter, trainer and exporter
+    py("test_quantize_o11y_flash_cpu", "py-torch"),
 ]
 
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
@@ -227,6 +239,7 @@ EXCLUDED = {
     "test_argmax_stage1_gpu": "needs a GPU (argmax launch geometry on Level Zero)",
     "test_qwen4_prompt_chunk_parity": "needs a Qwen4 model directory and a GPU",
     "test_gemma4_prompt_chunk_parity": "needs a Gemma-4 model directory and a GPU",
+    "test_qwen4_exl3_mtp_prefix_gpu": "needs an Intel GPU and compiled kernel modules",
     "test_qwen4_dflash_pair_parity": "needs a Qwen4 model, a DFlash-2 drafter and a GPU",
     "test_tp2_overlap_fault_recovery": "needs two GPUs, a model and a binary built with -DXE_SERVE_FAULT_INJECT=ON",
     "test_qwen4_multi_slot_graph_cache": "needs a GPU, kernels and a Qwen4 model directory",
@@ -247,6 +260,9 @@ EXCLUDED = {
     "test_tool_calling": "needs a live server URL (the server needs a model and a GPU)",
     "test_qwen3_verify_kernels_ocl": "needs pyopencl and an Intel OpenCL runtime; prints SKIP and exits 0 without one",
     "test_qwen4_qsa_g12_ocl": "needs pyopencl and an Intel Xe2 GPU (DPAS, 2D block reads); prints SKIP and exits 0 without one",
+    "test_deepseek_v41_gpu": "needs a GPU and DeepSeek-V4.1 fixture (full forward GPU parity vs FP32 reference)",
+    "test_dsv41_exl3_gpu": "needs a GPU (end-to-end synthetic DeepSeek-V4.1 EXL3 mul1 GPU parity + 3-tier + --pp 2)",
+    "test_dsv41_tokenizer": "needs a DeepSeek-V4.1 tokenizer.json and Python transformers (run standalone against 1214/1017 tokenizer)",
 }
 
 GROUPS = ("cpp", "py", "py-torch")

@@ -23,7 +23,7 @@ struct SamplingParams {
     float min_p = 0.0f;
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
-    int penalty_last_n = 0; // 0 uses the entire generated response for presence/frequency penalties
+    int penalty_last_n = 64; // default 64 (matches llama.cpp; 0 uses entire generated response for presence/frequency penalties)
     float repetition_penalty = 1.0f;
     int logprob_top = -1; // negative disables reporting, including for greedy decoding
     // Server-internal hard veto (not a client sampling knob): currently the reasoning close token

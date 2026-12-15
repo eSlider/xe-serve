@@ -51,9 +51,12 @@ void run(const char* model, const char* kernels, bool p2p, bool sp, bool bcs, Re
     setenv("XE_TP_NO_P2P", p2p ? "0" : "1", 1);
     setenv("XE_Q3_TP_SP", sp ? "1" : "0", 1);
     setenv("XE_Q3_TP_BCS", bcs ? "1" : "0", 1);
+    // A loaded MTP head forces all-reduce prefill, which would turn the RS/AG arms into a second AR run (#159).
+    setenv("XE_NO_MTP", "1", 1);
     xe2::Qwen3HybridTPGroup g({0, 1}, false, kernels, model, 8192, 2048);
     require(g.peer_p2p() == p2p, "requested P2P transport unavailable");
     auto& e = g.leader();
+    require(!e.cfg_.has_mtp && e.tp_.sp == sp, "requested prefill schedule (RS/AG or AR) is not the one that runs");
     require(!bcs || e.tp_.overlap, "test requested BCS but the copy engines were unavailable");
     e.use_dpas_m1_ = true;
     const bool baseline = ref.tokens.empty();

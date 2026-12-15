@@ -97,6 +97,8 @@ def server_cmd(args, cell, max_seq):
     cmd = [args.binary, 'serve', '--model', args.model, '--kernels', args.kernels, '--device', str(args.device),
            '--max-seq', str(max_seq), '--kv-quant', args.kv_quant, '--no-vision', '--no-update-check',
            '--host', '127.0.0.1', '--port', str(args.port), '--max-concurrent', str(cell['c'] if cell else 1)]
+    if getattr(args, 'ngram_table', None):
+        cmd += ['--ngram-table', args.ngram_table]
     if args.prefill_chunk:
         cmd += ['--prefill-chunk', str(args.prefill_chunk)]
     if not args.prefix_cache:
@@ -147,10 +149,12 @@ def serve(args, cell, max_seq, log_path):
                 proc.wait()
 
 
-def stream(args, prompt, think, json_mode, barrier=None, first_piece=None):
+def stream(args, prompt, think, json_mode, barrier=None, first_piece=None, *, sample_top_k=None):
     body = {'model': 'qwen4', 'messages': [{'role': 'user', 'content': prompt}], 'temperature': 0,
             'max_tokens': args.max_tokens, 'stream': True, 'stream_options': {'include_usage': True},
             'chat_template_kwargs': {'enable_thinking': think}}
+    if sample_top_k is not None:
+        body.update(temperature=1.0, top_p=0.95, top_k=sample_top_k, seed=42)
     if json_mode:
         body['response_format'] = {'type': 'json_object'}
     request = Request(f'http://127.0.0.1:{args.port}/v1/chat/completions', json.dumps(body).encode(),

@@ -138,6 +138,14 @@ inline std::vector<Q3Range> q3_gate_up_cols(const Q3Dims& g, const Q3Dims& l, co
     return {{i0, l.I}, {g.I + i0, l.I}};
 }
 
+// Global output width of each HF projection fused into one linear, in prefix order. load_fused_linear checks every
+// part against these, not only the sum.
+inline std::vector<int> q3_gdn_in_proj_parts(const Q3Dims& g) { return {g.c_qkv(), g.hv_d(), g.Hv, g.Hv}; } // qkv|z|a|b
+inline std::vector<int> q3_gdn_qkvz_parts(const Q3Dims& g) { return {g.c_qkv(), g.hv_d()}; }
+inline std::vector<int> q3_gdn_ab_parts(const Q3Dims& g) { return {g.Hv, g.Hv}; }
+inline std::vector<int> q3_qkv_gate_parts(const Q3Dims& g) { return {g.Hq * 2 * g.D, g.Hkv * g.D, g.Hkv * g.D}; }
+inline std::vector<int> q3_gate_up_parts(const Q3Dims& g) { return {g.I, g.I}; }
+
 // ---- speculative verify --------------------------------------------------------------------------------------------
 
 // Largest batch the decode-class kernels take in one pass: the committed token plus 15 drafts.
@@ -171,6 +179,21 @@ inline Q3LinearPlan q3_plan_linear(int M, int bits, int K, int decode_batch, boo
 // Narrow-N / tall-K split-K=8 WG_N=1 DPAS schedule for decode/verify tiles (m8/m16/m32):
 // bit-identical to sk4 (exact integer DPAS accumulation), doubling WG count and K-parallelism for N <= 6144.
 // XeBit4 loops over 64-K blocks (K >> 6 >= 8 => K >= 512); XeBit3 loops over 128-K blocks (K >> 7 >= 8 => K >= 1024).
+// Two 8-bit linear formats share bits == 8 and differ only in their input rotation:
+//   Vnni   (had_block 0):   unrotated INT8 VNNI (MTP layer loaded from BF16, EXL3 in_proj_a/b), activations
+//                           quantized per row;
+//   Had128 (had_block 128): int8_had128 checkpoint weights, activations go through sign flip + FWHT128 first.
+// Any other combination has no kernel path and is refused.
+enum class Q3I8Kind { None, Vnni, Had128 };
+
+inline Q3I8Kind q3_i8_kind(int bits, int had_block) {
+    if (bits != 8) return Q3I8Kind::None;
+    if (had_block == 0) return Q3I8Kind::Vnni;
+    if (had_block == 128) return Q3I8Kind::Had128;
+    throw std::runtime_error("Fail-closed: 8-bit linear with had_block=" + std::to_string(had_block) +
+                             " (require 0 for unrotated VNNI or 128 for int8_had128)");
+}
+
 inline bool q3_use_sk8_wgn1(int N, int K, int bits) {
     if (N <= 0 || N > 6144) return false;
     return (bits == 3) ? ((K >> 7) >= 8) : ((K >> 6) >= 8);
@@ -209,7 +232,8 @@ inline Q3QuantHeader q3_validate_quant_config(const JsonVal& root) {
             "', missing required 'layout' key — fail-closed). "
             "This appears to be a non-XeBit checkpoint (e.g. upstream FP8 / AWQ / GPTQ / compressed-tensors). "
             "xe-serve Qwen3Hybrid requires an XeBit4 (layout='xe2_dpas_native_v1'), "
-            "XeBit3 (layout='xebit3_g16_v1'), or XeBitMixed (layout='xebit_mixed_v1') checkpoint; "
+            "XeBit3 (layout='xebit3_g16_v1'), XeBitMixed (layout='xebit_mixed_v1'), "
+            "or XeBit8.6 (layout='int8_had128_v1') checkpoint; "
             "quantize to XeBit first or use vLLM / llama.cpp.");
     }
     const std::string layout = qc.at("layout").as_str();
@@ -229,14 +253,22 @@ inline Q3QuantHeader q3_validate_quant_config(const JsonVal& root) {
         out.xebit_tier = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBit3";
         out.require_sign_sha = true;
     } else if (layout == "xebit_mixed_v1" && qm == "xebit") {
-        out.default_bits = 0; // must come from quantized_modules[mod].bits
+        out.default_bits = 0; // must come from quantized_modules[mod].bits (3, 4, or 8)
         out.xebit_tier = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBitMixed";
+        out.require_sign_sha = true;
+    } else if (layout == "int8_had128_v1" && (qm == "int8_had128" || qm == "xebit")) {
+        out.default_bits = 8;
+        out.xebit_tier = qc.has("xebit_tier") ? qc.at("xebit_tier").as_str() : "XeBit8.6";
         out.require_sign_sha = true;
     } else {
         throw std::runtime_error("Unsupported quant_method/layout (fail-closed): " + qm + " / " + layout);
     }
-    if (!qc.has("group_size") || qc.at("group_size").type != JsonVal::Number || qc.at("group_size").as_int() != 16) {
-        throw std::runtime_error("Unsupported or missing group_size in quantization_config (require 16)");
+    const bool has_gs = qc.has("group_size") && qc.at("group_size").is_integral_number();
+    const int64_t qc_gs = has_gs ? qc.at("group_size").as_int() : -1;
+    const int64_t want_gs = (out.default_bits == 8) ? 0 : 16;
+    if (!has_gs || qc_gs != want_gs) {
+        throw std::runtime_error(
+            "Unsupported or missing group_size in quantization_config (require 0 for int8_had128_v1, 16 otherwise)");
     }
     if (!qc.has("rotation") || qc.at("rotation").type != JsonVal::String) {
         throw std::runtime_error("Missing rotation in quantization_config (require Had128NoPerm or HadAutoNoPerm)");

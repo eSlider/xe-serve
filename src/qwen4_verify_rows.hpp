@@ -2,7 +2,9 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include <charconv>
 #include <stdexcept>
+#include <string_view>
 
 // Row budget of one Qwen4 target verify batch (header-only, CPU-testable: tests/test_qwen4_verify_rows_cpu.cpp).
 //
@@ -17,6 +19,28 @@
 namespace xe2 {
 
 inline constexpr int kQ4ExactVerifyRows = 16;
+
+// A packed EXL3 head uses complete 128-column Hadamard tiles. Keep the
+// physical pitch unchanged. Compacting consecutive rows in place is safe
+// when even the second destination ends before the second source starts.
+inline int q4_exl3_mtp_cols(const char* raw, int vocab) {
+    if (!raw || std::string_view(raw) == "0") return 0;
+    const auto end = raw + std::string_view(raw).size();
+    int n = 0;
+    const auto result = std::from_chars(raw, end, n);
+    if (result.ec != std::errc{} || result.ptr != end || n < 128 || n % 128 || n > vocab / 2)
+        throw std::invalid_argument("XE_EXL3_MTP_COLS must be 0 or a positive multiple of 128 up to half the vocabulary");
+    return n;
+}
+
+// Leave the single-slot depth alone. Two K=3 requests fit the eight-row
+// fast path even when a lone stream is allowed a longer draft.
+inline int q4_mtp_batch_k(const char* raw, int configured) {
+    if (!raw) return configured;
+    if (raw[0] < '1' || raw[0] > '7' || raw[1] != '\0')
+        throw std::invalid_argument("XE_MTP_BATCH_K must be an integer in [1, 7]");
+    return configured < raw[0] - '0' ? configured : raw[0] - '0';
+}
 
 // Only the active draft head's output is initialized. A shadow head lives on rank 0
 // and can be wider than that rank's shard of the target vocabulary.

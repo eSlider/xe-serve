@@ -73,7 +73,7 @@ def check_kernel_abi():
             if m.group(1) not in k_sigs:
                 ln = txt_nc[: m.start()].count("\n") + 1
                 missing_literals.append((bn, ln, m.group(1)))
-        for m in re.finditer(r"l0_\.launch\s*\(", txt_nc):
+        for m in re.finditer(r"(?:l0_|rt_)\.launch\s*\(", txt_nc):
             pos, depth, cur, args = m.end(), 1, [], []
             while pos < len(txt_nc) and depth > 0:
                 ch = txt_nc[pos]
@@ -95,7 +95,8 @@ def check_kernel_abi():
             if len(args) >= 7:
                 kh = args[0].strip()
                 n_kargs = len(args) - 7
-                kname = k_map.get(kh)
+                km = re.fullmatch(r'K\("(\w+)"\)', kh)
+                kname = km.group(1) if km else k_map.get(kh)
                 if kname and kname in k_sigs:
                     checked += 1
                     kfn, exp_n = k_sigs[kname]
