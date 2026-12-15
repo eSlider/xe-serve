@@ -10383,11 +10383,19 @@ void Qwen4Engine::moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int 
     moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(t3 - t1).count();
 }
 
+bool Qwen4Engine::dflash_layer_major_prefill() const {
+    if (dflash_taps_ == nullptr || dflash_tap_slot_.empty()) return false;
+    if (!env_switch("XE_DFLASH_LAYER_MAJOR", false)) return false;
+    // Initial scope: full-res resident MoE, chunk-sized taps enlarged for one group of chunks.
+    return moe_slots_ == 0 && max_batch_ <= 1024 && dflash_tap_stride_ >= 2 * max_batch_;
+}
+
 bool Qwen4Engine::can_layer_major_prefill() const {
     const char* env = std::getenv("XE_NO_LAYER_MAJOR_PREFILL");
     if (env != nullptr && std::string(env) == "1") return false;
     const bool base = !is_exl3_ && tp_size_ == 1 && !pp_stage() && !loop_.enabled && !vision_ctx_.active() &&
-                      dflash_tap_slot_.empty() && !l0_.ts_enabled_ && moe_canary_base_ < 0;
+                      (dflash_tap_slot_.empty() || dflash_layer_major_prefill()) &&
+                      !l0_.ts_enabled_ && moe_canary_base_ < 0;
     if (!base) return false;
     if (moe_slots_ > 0) return true;
     // Stock all-resident MoE: allow layer-major grouping across --prefill-chunk chunks
@@ -10576,7 +10584,10 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             const bool ps = (sp >= 2) && (saved > 0) && (page_io * 2ULL < saved * cold_pass_bytes);
             return {ps ? sp : sr, ps};
         };
-        auto [sc_try, ps_try] = pick_group(rem_cand);
+        const int group_limit = (dflash_layer_major_prefill() && dflash_tap_stride_ >= 2 * chunk_size)
+            ? std::min(rem_cand, std::max(2, dflash_tap_stride_ / chunk_size))
+            : rem_cand;
+        auto [sc_try, ps_try] = pick_group(group_limit);
         (void)ps_try;
         if (sc_try < 2) break;
         int P_try = 0;
@@ -10784,6 +10795,12 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 void* rs = attn_hc_rot_signs(lw, Mc);
                 void* attn_xr = launch_hc(lw.attn_hc, hc_state, blk_out, hc_inj, has_prev, d_mixed_, hc_inj, Mc,
                                           false, rs ? d_dense_x_rot_ : nullptr, rs);
+                if (dflash_taps_ != nullptr && dflash_tap_slot_[(size_t)l] >= 0) {
+                    const size_t ts = (size_t)dflash_tap_slot_[(size_t)l];
+                    l0_.d2d(static_cast<uint16_t*>(dflash_taps_) +
+                                (ts * (size_t)dflash_tap_stride() + (size_t)c_off[(size_t)c]) * (size_t)H,
+                            d_mixed_, (size_t)Mc * (size_t)H * 2);
+                }
 
                 if (lw.is_linear) {
                     int Hk = gdn_hk_local_, Hv = gdn_hv_local_, ab_stride = 2 * Hv;
@@ -11327,6 +11344,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
         done += P_sc;
         chunk_pos += sc;
+        if (dflash_layer_major_prefill()) return done; // caller ingests this group's taps before the next group
     }
     return done;
 }
@@ -12201,7 +12219,7 @@ void Qwen4Engine::ensure_prefill_slice_stash() {
             if (ts >= 0) n_taps = std::max(n_taps, ts + 1);
         }
         if (n_taps > 0) {
-            const size_t tap_bytes = (size_t)n_taps * (size_t)max_batch_ * (size_t)cfg_.hidden_size * sizeof(uint16_t);
+            const size_t tap_bytes = (size_t)n_taps * (size_t)dflash_tap_stride() * (size_t)cfg_.hidden_size * sizeof(uint16_t);
             l0_.check_vram_budget(tap_bytes, "prefill layer-slice DFlash taps stash");
             d_slice_dflash_taps_stash_ = l0_.alloc_device(tap_bytes, 64);
             d_slice_dflash_taps_stash_bytes_ = tap_bytes;
@@ -12482,7 +12500,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
         pending_ar = false;
         if (allow_dflash_tap && !dflash_tap_slot_.empty() && dflash_tap_slot_[l] >= 0) {
             // DFlash-2 feature tap: full HC-mixed attention input rows of layer l (= target layer l-1, feat_tap=1).
-            l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + (size_t)dflash_tap_slot_[l] * max_batch_ * H,
+            l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + (size_t)dflash_tap_slot_[l] * (size_t)dflash_tap_stride() * H,
                     d_mixed_, (size_t)M * H * 2);
         }
 
@@ -12526,7 +12544,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             }
             prev = tp_overlap_->phase(*this, &lw.attn_hc, prev, [&](int off, void* x, void* y, const Q4RsFuse*) {
                 if (!dflash_tap_slot_.empty() && dflash_tap_slot_[(size_t)l] >= 0) {
-                    l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + ((size_t)dflash_tap_slot_[(size_t)l] * max_batch_ + off) * H,
+                    l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + ((size_t)dflash_tap_slot_[(size_t)l] * (size_t)dflash_tap_stride() + off) * H,
                             x, (size_t)(M / 2) * H * 2);
                 }
                 run_attention(lw, M / 2, x, y, nullptr, off);
@@ -12617,7 +12635,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
             for (int l = run_begin; l < run_end; ++l) {
                 const int ts = dflash_tap_slot_[(size_t)l];
                 if (ts >= 0) {
-                    const size_t off_elems = (size_t)ts * (size_t)max_batch_ * (size_t)H;
+                    const size_t off_elems = (size_t)ts * (size_t)dflash_tap_stride() * (size_t)H;
                     l0_.d2d(static_cast<uint16_t*>(d_slice_dflash_taps_stash_) + off_elems,
                             static_cast<uint16_t*>(dflash_taps_) + off_elems,
                             (size_t)M * (size_t)H * 2);
@@ -12631,7 +12649,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
         for (int l = layer_begin_; l < run_begin; ++l) {
             const int ts = dflash_tap_slot_[(size_t)l];
             if (ts >= 0) {
-                const size_t off_elems = (size_t)ts * (size_t)max_batch_ * (size_t)H;
+                const size_t off_elems = (size_t)ts * (size_t)dflash_tap_stride() * (size_t)H;
                 l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + off_elems,
                         static_cast<uint16_t*>(d_slice_dflash_taps_stash_) + off_elems,
                         (size_t)M * (size_t)H * 2);
@@ -12704,7 +12722,16 @@ void Qwen4Engine::enable_dflash_taps(const std::vector<int>& target_layer_ids) {
         }
         slot[(size_t)L + 1] = (int)j;
     }
-    const size_t bytes = target_layer_ids.size() * (size_t)max_batch_ * (size_t)cfg_.hidden_size * 2;
+    int group_chunks = 6;
+    if (const char* e = std::getenv("XE_DFLASH_LM_GROUP_CHUNKS")) {
+        const int v = std::atoi(e);
+        if (v >= 2 && v <= 8) group_chunks = v;
+    }
+    const bool lm = env_switch("XE_DFLASH_LAYER_MAJOR", false) && max_batch_ <= 1024;
+    dflash_tap_stride_ = lm ? (int)std::min<size_t>((size_t)max_batch_ * (size_t)group_chunks,
+                                                   (size_t)std::max(max_batch_, max_seq_))
+                            : max_batch_;
+    const size_t bytes = target_layer_ids.size() * (size_t)dflash_tap_stride_ * (size_t)cfg_.hidden_size * 2;
     l0_.check_vram_budget(bytes, "DFlash taps");
     dflash_taps_ = l0_.alloc_device(bytes, 64);
     l0_.memset_zero(dflash_taps_, bytes);
@@ -16123,7 +16150,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                pending_ar_ms && has_prev, rs_a ? d_dense_x_rot_ : nullptr, rs_a, exact_m1);
         pending_ar_ms = false;
         if (!dflash_tap_slot_.empty() && dflash_tap_slot_[l] >= 0) {
-            l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + (size_t)dflash_tap_slot_[l] * max_batch_ * H,
+            l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + (size_t)dflash_tap_slot_[l] * (size_t)dflash_tap_stride() * H,
                     d_mixed_, (size_t)M * H * 2);
         }
 

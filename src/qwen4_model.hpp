@@ -1729,8 +1729,11 @@ public:
     // target_layer_ids[j] (feat_tap=1). Must run before the first forward so every recorded graph copies taps.
     // d_mixed_ is identical on every TP rank, so each drafter GPU taps its own (no cross-GPU copy).
     void enable_dflash_taps(const std::vector<int>& target_layer_ids);
+    int dflash_tap_stride() const { return dflash_tap_stride_ > 0 ? dflash_tap_stride_ : max_batch_; }
+    bool dflash_layer_major_prefill() const;
     void* dflash_taps_ = nullptr;
     std::vector<int> dflash_tap_slot_; // [num_layers]: slot copied after layer l's attention HC, -1 = none
+    int dflash_tap_stride_ = 0;       // rows per tap slot (max_batch_; enlarged for DFlash layer-major groups)
 
 private:
     void load_kernels(const std::string& kernel_dir);
