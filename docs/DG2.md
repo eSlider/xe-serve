@@ -1225,3 +1225,95 @@ sequential low-reg variant regressed, 0-spill 128GRF still 2400 B spill);
 across vblocks/vgroups and fuse prep+recur tail; (3) HC down/up (71.8 ms):
 larger N/M tiles with SLM-bounded occupancy; (4) QSA sparse attention growth
 with context (avg ~55 ms/chunk at 4K).
+
+## T15 (#107): DG2 prefill >=1.5k — resident layer-major, packed-A MoE, 128-GRF HC/dense
+
+T15 targets the A770M plain full-res prefill goal (>=1500 t/s at M=4096) and
+the partial/131K path. All changes stay bit-exact with T14 greedy outputs.
+
+### Kernels and defaults
+
+- **Stock-resident layer-major prefill** (`vram_reserve_bytes()` margin,
+  `XE_RESIDENT_LAYER_MAJOR=1` default): full-res all-resident XeBit3 MoE
+  (`moe_slots_ == 0`, `moe_stock_resident_`) now enters
+  `forward_prefill_layer_major`, merging resident expert waves across the
+  `--prefill-chunk` chunks and avoiding mid-prompt prefix snapshots when the
+  request has no system split/ladder/tail; the final snapshot is still saved.
+- **GDN WY sub-range** (`launch_gdn_wy*`): default sub-range raised 256 -> 512
+  tokens on acm_g10 for `Hv > 16` (`XE_WY_SUB` override). Doubles WY prep grid
+  occupancy and halves GDN WY launches; GDN `wyout` phase dropped ~190 ms at
+  M=4096.
+- **Dense W4A8 m64n128_v2** (`dg2_sg8_ops.h`): 64x128 WG with 16 SG8
+  (Local=128, 128-GRF, 0 spill, 16 KiB SLM). Each SG owns 8 N columns and 8
+  M=8 blocks, halving W decode traffic vs m32n128 at equal registers/WG;
+  default via `XE_DENSE_M64_V2=1` (bit-exact with t32/m32n128).
+- **HC down m32n32_v2** (`dg2_hc_sg8.h`): Local=256, 128-GRF, 0 spill, 32 KiB
+  SLM. 32 SG8 = 8 K-splits x 4 N-blocks (`acc[4]`), same 32x32 tile/A staging
+  and ascending K reduction as m32n32; default via `XE_HC_DOWN_V2=1` (bit-exact).
+- **HC up v3_m16** (`dg2_hc_sg8.h`): 16-row tile (2 M=8 blocks per SG), 16 SG8,
+  128-GRF, 0 spill, 18 KiB SLM (vs 36 KiB v3); doubles grid and residency;
+  default via `XE_HC_UP_M16=1` (bit-exact with v3).
+- **MoE packed-A layer-major path** (`qwen4_moe_kernels.cl`, default via
+  `XE_MOE_APACK=1` when resident/fused/tile128/I=512):
+  - `qwen4_moe_pack_a8_tiles_pk`: SLM-staged row-major -> per-tile DPAS-A
+    block packer (`block_read8`); multi-rowblock SLM staging for K<=512.
+  - `qwen4_moe_w3a8_gu_silu_had128_actq8_i512_pk`: fused gate_up i512 reading
+    packed A; its epilogue writes the down packed-A layout directly into the
+    old gather scratch, so the down pack kernel is skipped.
+  - `qwen4_moe_w3a8_dpas_tile128_bf16_r32_pk`: down tile128_r32 reading packed A.
+  - `qwen4_moe_pack_a8_tiles_pk` also covers the down K=512 rowwise pad.
+- **Pack kernel/output plumbing** (`qwen4_model.hpp/.cpp`, `src/main.cpp`):
+  per-tile padded row offsets (`TileOff`) uploaded with tile metadata; scratch
+  accounting includes offsets and packed GU/down buffers; single-slot server
+  and scheduler paths both call the layer-major path.
+
+Module counts (`kernels/build_all.sh`): `qwen4_ops` / `qwen4_ops_decode128`
+164 -> 165 on acm_g10; `qwen4_moe_kernels` / `qwen4_moe_kernels_decode128`
+91 -> 94; `qwen4_i8_tiers` / `qwen4_i8_tiers_decode128` 47 -> 49. Xe2
+bmg_g21/bmg_g31 strict counts/gates unchanged; full build 31 modules, 0 SKIP.
+
+### GPU A/B (A770M pci 0x5690, 3-run medians, greedy gen=32)
+
+Full-res plain flags = `--no-mtp --no-vision --no-kv-unified --vram-reserve-mb
+512 --prefill-chunk 512 --max-seq 8192 --kv-quant int8 --moe-cache-slots auto
+--moe-host-gb 14`; partial/131K = `--no-mtp --no-vision --max-seq 131072
+--kv-quant int8 --moe-cache-slots auto --moe-host-gb 14`. Baseline is the
+T14 final image (`xe-serve:dg2-t14final`, T14 kernels); `T15` is the final
+T15 image with all new defaults on.
+
+| config | M=512 | M=1024 | M=4096 |
+|---|---:|---:|---:|
+| full-res T14 | 1297.18 | 1284.57 | 1229.83 |
+| full-res T15 | **1508.13** (+16.3%) | **1500.43** (+16.8%) | **1513.41** (+23.1%) |
+| partial/131K M=4096 T14 | - | - | 1202.25 |
+| partial/131K M=4096 T15 | - | - | **1530.67** (+27.3%) |
+
+Greedy parity: full-res M=29/512/4096 text hashes identical T14 vs T15
+(`3aed41688b8b` / `11de45f374f8` / `e30276de3d33`), partial/131K M=4096
+identical (`e30276de3d33`): `ndiff=0`. No DEVICE_LOST/OOM or Xe errors.
+
+### Verification
+
+- CPU: `test_dg2_t15_layout_cpu.py` (dense m64n128_v2 16-SG staging/N coverage/
+  64-row reuse/int32 dot, HC down v2 K-split/N-block/scale/reduction order, HC
+  up v3_m16 stream/H/rowblock and BF16 mix order, MoE pack/GU packed-output
+  layouts), plus T13/T14 layout suites, `test_moe_w3a8_fused_gu_cpu` and
+  `test_qwen4_dense_mlp_cpu` PASS (5/5).
+- GPU oracles (final source): `dg2_moe_dpas_oracle` 0/40 failed (packed-A
+  pack + fused GU direct packed output incl. multi-tile, down r32_pk),
+  `dg2_t6_sg8_oracle` PASS 0 failures (dense m64n128_v2 bit-exact vs t32),
+  `dg2_hc_dpas_oracle` PASS 0 failures (down m32n32_v2 and up v3_m16 bit-exact),
+  `dg2_qsa_gdn_oracle` PASS 0 failures.
+- Static: `audit_static.py` macro shadow 0, ABI 1026 launches/0 mismatches,
+  VER-019 decode128 spill gate, C++ warnings 0, install syntax PASS (privacy
+  git step unavailable in container, as in T13/T14). Full 31-module CPU build
+  0 SKIP; checked acm_g10 module spills 0.
+
+### Residual (post-T15)
+
+M=4096 full-res medians reached 1513.4 t/s; one 4096 prefill is ~2.71 s
+including tokenize/response overhead. Remaining dominant kernels are the
+int8 DPAS dense/MoE GEMMs (near observed ~13-15 TOP/s) and BF16 QSA/GDN-WY/HC
+work. Next step if more speed is needed: reduce BF16 QSA sparse-attention and
+GDN WY recurrence instruction/occupancy cost (the 128-GRF HC split delivered
++23% end-to-end here), and consider direct gather+pack fusion for MoE A.
