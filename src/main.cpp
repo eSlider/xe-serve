@@ -8711,6 +8711,21 @@ static int run_main(int argc, char** original_argv) {
                 }
             }
         }
+        {
+            // Plain Qwen4 full-res on a 16 GiB card: after phase-aliasing the transient HC scratch and gating the
+            // unused row-set scratch, a 1024-row chunk keeps all resident experts with generous headroom and is
+            // bit-exact with the T18 chunk-512 hashes at 29/512/4096/8000. 2048 is faster (~+2-3%) but changes a
+            // near-tie greedy token on a long prompt, so keep it opt-in (--prefill-chunk 2048).
+            const char* ac = std::getenv("XE_QWEN4_AUTO_CHUNK");
+            const bool auto_on = !(ac != nullptr && std::string(ac) == "0");
+            if (auto_on && dflash_dir.empty() && moe_cache.enabled && max_seq <= 8192 && no_vision &&
+                l0.total_vram_bytes_ >= (15ULL << 30) + (64ULL << 20) && l0.total_vram_bytes_ < (20ULL << 30) &&
+                (chunk == 512 || prefill_chunk == 0)) {
+                chunk = 1024;
+                std::fprintf(stderr, "[Qwen4] Plain full-res: raising prefill chunk %d -> 1024 (phase scratch savings)\n",
+                             prefill_chunk > 0 ? prefill_chunk : 1024);
+            }
+        }
         if (moe_cache.enabled) {
             // VRAM the slots must leave free for allocations made after the engine: Vision and the DFlash drafter.
             // vram keeps the historical 1 GiB for the resident weights; ram needs only one encode's transient.
