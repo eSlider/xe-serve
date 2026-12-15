@@ -3795,12 +3795,6 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     // d_hc_state_ / d_mixed_ are all-gather targets written by peer ranks under TP (setup_tp_peers).
     d_hc_state_    = (tp_size_ > 1 || pp_stage()) ? l0_.alloc_device_peer((size_t)M * hc_dim * 2, 64)
                                     : l0_.alloc_device((size_t)M * hc_dim * 2, 64);
-    d_hc_norm_     = l0_.alloc_device((size_t)M * hc_dim * 2, 64);
-    d_hc_inv_      = l0_.alloc_device((size_t)M * cfg_.hc_count * sizeof(float), 64);
-    d_hc_norm_i8_  = l0_.alloc_device((size_t)M * hc_dim, 64);
-    d_hc_norm_sx_  = l0_.alloc_device((size_t)M * cfg_.hc_count * sizeof(float), 64);
-    d_hc_lr_i8_    = l0_.alloc_device((size_t)M * hc_lr, 64);
-    d_hc_lr_sx_    = l0_.alloc_device((size_t)M * sizeof(float), 64);
     d_lm_xi8_      = l0_.alloc_device((size_t)max_decode_batch_ * H, 64);
     d_lm_sx_       = l0_.alloc_device((size_t)max_decode_batch_ * sizeof(float), 64);
     d_moe_x_rot_   = l0_.alloc_device((size_t)std::max(max_decode_batch_, kMaxSingleVerifyM) * H * 2, 64);
@@ -3808,9 +3802,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     d_moe_act_rot_ = l0_.alloc_device((size_t)std::max(max_decode_batch_, kMaxSingleVerifyM) * (cfg_.top_k + 1) * I_moe * 2, 64);
     // int8_had128 prefill rotation target ([max_batch_, 8192] BF16); absent for every other checkpoint.
     if (has_i8_had128_) d_i8_x_rot_ = l0_.alloc_device((size_t)M * max_lin_k * 2, 64);
-    d_hc_lr_       = l0_.alloc_device((size_t)M * hc_lr * 2, 64);
     d_hc_inj_      = l0_.alloc_device((size_t)M * cfg_.hc_count * sizeof(float), 64);
-    d_hc_partial_inj_ = l0_.alloc_device((size_t)M * cfg_.hc_count * 4 * sizeof(float), 64);
     if (hc_fast_ || use_w8a16_hc_) {
         const size_t n_dn = (size_t)cfg_.hc_lowrank / 16, n_up = (size_t)H / 128;
         d_hc_dn_part_ = l0_.alloc_device(n_dn * 16 * kMaxSingleVerifyM * 16 * sizeof(float), 64);
@@ -3859,6 +3851,14 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     ScratchPhase ph_ple, ph_hc, ph_gdn, ph_qsa, ph_moe;
 
     ph_hc.add(&d_hc_up_, (size_t)M * hc_dim * 2);
+    ph_hc.add(&d_hc_norm_,     (size_t)M * hc_dim * 2);
+    ph_hc.add(&d_hc_inv_,      (size_t)M * cfg_.hc_count * sizeof(float));
+    ph_hc.add(&d_hc_norm_i8_,  (size_t)M * hc_dim);
+    ph_hc.add(&d_hc_norm_sx_,  (size_t)M * cfg_.hc_count * sizeof(float));
+    ph_hc.add(&d_hc_lr_,       (size_t)M * hc_lr * 2);
+    ph_hc.add(&d_hc_lr_i8_,    (size_t)M * hc_lr);
+    ph_hc.add(&d_hc_lr_sx_,    (size_t)M * sizeof(float));
+    ph_hc.add(&d_hc_partial_inj_, (size_t)M * cfg_.hc_count * 4 * sizeof(float));
 
     ph_ple.add(&d_ple_key_, (size_t)M * hc_dim * 2);
     ph_ple.add(&d_ple_val_, (size_t)M * H * 2);
@@ -3945,7 +3945,12 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     ph_moe.add(&d_moe_sx_,   (size_t)P_max * sizeof(float));
     // T7 DG2 SG8 XeBit3 row-set long-M scratch. Sizes cover M = max_batch_ tokens and
     // P_max = max_batch_ * top_k routed pairs; unused (small residual) on other tiers/paths.
-    {
+    // Allocated only when the opt-in row-set path is requested: default prefill uses the fused
+    // W3A8 tile path, and freeing this ~56 MiB at M=1024 lets full-res DFlash fit all experts.
+    const char* rs_env = std::getenv("XE_MOE_ROWSET_MIN_M");
+    const bool rs_scratch = !env_flag_on("XE_NO_MOE_ROWSET") &&
+                            (env_flag_on("XE_MOE_ROWSET") || (rs_env != nullptr && std::atoi(rs_env) > 0));
+    if (rs_scratch) {
         const size_t h_rs = (size_t)std::max(1, H);
         const size_t i_rs = (size_t)std::max(1, I_moe);
         const size_t p_rs = (size_t)std::max(1, P_max);
