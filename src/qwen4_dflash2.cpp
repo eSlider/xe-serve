@@ -2619,7 +2619,11 @@ void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
         const bool has_w8a8_pre = use_ingest_i8_ && target_.k_i8_row_w8a8_pre_ != nullptr &&
                                   ((fc_k & 63) == 0) && ((cfg_.hidden_size & 63) == 0);
         const bool slice_i8_fallback = use_ingest_i8_ && !has_w8a8_pre;
-        const int step = slice_i8_fallback ? kDraftSliceRows : kIngestChunkRows;
+        // The DG2 fallback runs the 8-row row-sliced kernels. enqueue_ingest_slice() already lays all B rows
+        // out in one command list (launch_i8_dpas slices B internally), and the prefill scratch is sized for
+        // kIngestChunkRows rows, so a 256-row slice avoids the per-8-row host sync without changing math.
+        static const bool batch_ingest = env_switch_default("XE_DFLASH_INGEST_BATCH", true);
+        const int step = (slice_i8_fallback && !batch_ingest) ? kDraftSliceRows : kIngestChunkRows;
         const bool uses_args = use_ingest_i8_ || kv_i8_;
         if (uses_args) {
             for (auto& rk : ranks_) rk->l0_.wait_submission(rk->ingest_seq_);
