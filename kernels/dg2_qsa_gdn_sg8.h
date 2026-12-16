@@ -18,7 +18,7 @@
 //   A lane l word m = half2(A[row m, k=2l], A[row m, k=2l+1])
 //   B lane c word w = half2(B[k=2w, col c], B[k=2w+1, col c])
 //   C lane c comp m = sum_k A[m,k]*B[k,c]  -> dpas.8x8 (8|M0)
-// SLM: qsa_prefill 49344 B; indexer 0 B; wy_prep 51744 B; wy_recur 12288 B.
+// SLM: qsa_prefill 49344 B; indexer nb4 0 B (exact decode 2048 B); wy_prep 51744 B; wy_recur 12288 B.
 // All five kernels compile with grf=256, simd=8, spill=0 on dg2-g10-a0.
 
 #if defined(XE_TARGET_DG2)
@@ -1738,7 +1738,13 @@ kernel void qwen4_gdn_wy_prep_c64(
 // The SG16 qwen4_qsa_indexer_score_xmx_bf16 kernel uses the DG2 FMA shim and spills on
 // acm_g10. This SIMT kernel reproduces its FP32 FMA chain exactly (dims 0..127 ascending,
 // then ReLU and heads 0..3 summed in order), so scores are bit-identical while running
-// without the SG16 shim. Grid: (score_stride, M, 1), Local: (64,1,1) or (128,1,1).
+// without the SG16 shim. Grid: (ceil(score_stride/64), M, 1), Local: (64,1,1).
+// One workgroup covers 64 consecutive K groups of one query row. Q (4 heads x 128 BF16 =
+// 1 KiB per row) is the same for every thread in the group, so the group expands it to FP32
+// once into SLM (2 KiB) instead of re-expanding the same BF16 pairs in every group thread.
+// Every FMA below uses the same operands in the same per-head ascending-dim order.
+// The early exits before the barrier depend only on group-uniform values (m, group id, positions[m], score_stride).
+__attribute__((reqd_work_group_size(64, 1, 1)))
 kernel void qwen4_qsa_indexer_score_exact_bf16(
     global const ushort* restrict iq_in,
     global const ushort* restrict k_pool,
@@ -1747,15 +1753,34 @@ kernel void qwen4_qsa_indexer_score_exact_bf16(
     const int M,
     const int score_stride
 ) {
-    const int g = (int)get_global_id(0);
-    const int m = (int)get_global_id(1);
-    if (m >= M || g >= score_stride) return;
+    local uint q_slm[4 * 128];
+    const int lid = (int)get_local_id(0);
+    const int m = (int)get_group_id(1);
+    if (m >= M) return;
+    const int g_base = (int)get_group_id(0) * 64;
     const int comp = (positions[m] + 1) >> 2;
-    if (g >= comp) return;
-    global const uint* q0p = (global const uint*)(iq_in + (long)m * 512 + 0 * 128);
-    global const uint* q1p = (global const uint*)(iq_in + (long)m * 512 + 1 * 128);
-    global const uint* q2p = (global const uint*)(iq_in + (long)m * 512 + 2 * 128);
-    global const uint* q3p = (global const uint*)(iq_in + (long)m * 512 + 3 * 128);
+    const int lim = min(comp, score_stride);
+    if (g_base >= lim) return;
+
+    // 64 lanes x one uint4 (4 BF16 pairs = 8 dims) cover the [4,128] BF16 query row exactly.
+    // Store the expanded FP32 bit patterns as uint so the transfer is bit-exact for any payload.
+    const uint4 qv = ((global const uint4*)(iq_in + (long)m * 512))[lid];
+    q_slm[lid * 8 + 0] = (qv.x & 0xffffu) << 16;
+    q_slm[lid * 8 + 1] = qv.x & 0xffff0000u;
+    q_slm[lid * 8 + 2] = (qv.y & 0xffffu) << 16;
+    q_slm[lid * 8 + 3] = qv.y & 0xffff0000u;
+    q_slm[lid * 8 + 4] = (qv.z & 0xffffu) << 16;
+    q_slm[lid * 8 + 5] = qv.z & 0xffff0000u;
+    q_slm[lid * 8 + 6] = (qv.w & 0xffffu) << 16;
+    q_slm[lid * 8 + 7] = qv.w & 0xffff0000u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int g = g_base + lid;
+    if (g >= lim) return;
+    local const uint* q0u = q_slm + 0 * 128;
+    local const uint* q1u = q_slm + 1 * 128;
+    local const uint* q2u = q_slm + 2 * 128;
+    local const uint* q3u = q_slm + 3 * 128;
     global const uint* kp  = (global const uint*)(k_pool + (long)g * 128);
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     #pragma unroll 8
@@ -1763,15 +1788,19 @@ kernel void qwen4_qsa_indexer_score_exact_bf16(
         const uint kw = kp[w];
         const float k0 = as_float((kw & 0xffffu) << 16);
         const float k1 = as_float(kw & 0xffff0000u);
-        const uint q0 = q0p[w], q1 = q1p[w], q2 = q2p[w], q3 = q3p[w];
-        a0 = fma(k0, as_float((q0 & 0xffffu) << 16), a0);
-        a1 = fma(k0, as_float((q1 & 0xffffu) << 16), a1);
-        a2 = fma(k0, as_float((q2 & 0xffffu) << 16), a2);
-        a3 = fma(k0, as_float((q3 & 0xffffu) << 16), a3);
-        a0 = fma(k1, as_float(q0 & 0xffff0000u), a0);
-        a1 = fma(k1, as_float(q1 & 0xffff0000u), a1);
-        a2 = fma(k1, as_float(q2 & 0xffff0000u), a2);
-        a3 = fma(k1, as_float(q3 & 0xffff0000u), a3);
+        const int d = w * 2;
+        const float q00 = as_float(q0u[d]), q01 = as_float(q0u[d + 1]);
+        const float q10 = as_float(q1u[d]), q11 = as_float(q1u[d + 1]);
+        const float q20 = as_float(q2u[d]), q21 = as_float(q2u[d + 1]);
+        const float q30 = as_float(q3u[d]), q31 = as_float(q3u[d + 1]);
+        a0 = fma(k0, q00, a0);
+        a1 = fma(k0, q10, a1);
+        a2 = fma(k0, q20, a2);
+        a3 = fma(k0, q30, a3);
+        a0 = fma(k1, q01, a0);
+        a1 = fma(k1, q11, a1);
+        a2 = fma(k1, q21, a2);
+        a3 = fma(k1, q31, a3);
     }
     float sum = fmax(a0, 0.0f);
     sum += fmax(a1, 0.0f);
