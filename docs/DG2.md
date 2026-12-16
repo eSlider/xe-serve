@@ -1783,6 +1783,28 @@ keeping 131K adaptive K7; optional plain resident 65K when sessions stay under 6
   `33.9 s`); warm TTFT `1.00 s`. Other arms: k8v4 `20.96`, DFlash K7 int4 `41.20` / k8v4 `37.63`.
   29/512/4096 parity matches, but opencode greedy output differs because int4 KV is lossy.
   Therefore opt-in recipe only for warm-prefix agentic sessions; default remains int8 DFlash K7.
+- **T21-7 IGC #503 in-place 8x8 DPAS stress audit (no code change):** toolchain `intel-ocloc
+  26.05.37020.3-1` / `libigc2 2.28.4-4`; T18 `qwen4_dg2_sg8_acm_g10.bin` is byte-identical to a
+  fresh `-device acm-g10` build, and the dummy DPAS `Wa_18023229625` appears in the native
+  acm-g10 pack (QSA PV, GDN WY, indexer, hf_dpas, xebit3, MoE tile128, q4df i8). Minimal 10 SG8
+  kernels x 100000 launches each with host readback+compare: 10/10 PASS, 0 mismatches for
+  `0x5690.bin` / native acm-g10 / `.spv`; native-pack QSA/GDN 200 stress repeats 0/199 diff,
+  xebit3 0/22 fail, dflash 26/26 pass. Not reproduced on local A770M with this IGC/driver; no
+  broad workaround applied.
+- **T21-8 quick probes (measurement-only, rejected):** `XE_IDX_KPACK=1` on 128K plain prefill
+  (n=2) gave `1285.30 -> 1296.85 tok/s` (+0.90%), TTFT `101.958 -> 101.049 s`, hashes exact ->
+  neutral/reject (<1.5-2% threshold). `XE_L0_SPIN_SYNC=1` on opencode 45K DFlash K7 gave
+  +0.14-0.19% tok/s with step -0.18-0.21% -> reject. Step profile @131K: target verify 94.1%
+  (~68.0 ms), drafter propose 5.7% (~4.1 ms), post 0.2%; host decode sync 61.8 ms/round
+  (85.2%), host submit/enqueue 10.6 ms/round (14.6%), rest <0.2% -> remaining big lever is
+  verify partial/no-graph (per-layer split graphs), not draft/K.
+- **T21-9 probes:** DFlash adaptive K7 `max_seq` 65536 vs 131072 on opencode 45K (n=3): sample
+  `43.62 vs 43.65 tok/s` (-0.07%), step `72.97 vs 72.91 ms`; greedy `43.24 vs 43.19 tok/s`
+  (+0.12%), step `72.18 vs 72.21 ms`; prefill/TTFT -2.4-2.8% (K245 vs K231, H2D 16.8 vs
+  28.5 GiB), greedy output/parity identical -> lossless opt-in for sessions <60K, decode neutral.
+  `XE_ADAPTIVE_K_U=1` @131K greedy step `72.21 -> 73.04 ms` (+1.15%), tok/s `43.19 -> 42.74`
+  (-1.04%) -> reject. Plain int8 65536 auto chunk 1024 confirmed 58.77 tok/s decode / 1279.6
+  prefill / TTFT 50.81 s / resident 256/256 graph on.
 
 ### External scan / follow-up check
 
@@ -1790,4 +1812,4 @@ keeping 131K adaptive K7; optional plain resident 65K when sessions stay under 6
 - `#33836` sparse QSA prompt is already active above 2051 tokens.
 - `#33946` layer-major host MoE is already the plain path; still a candidate for DFlash host-MoE.
 - `#146` tree verify is too heavy for DG2.
-- IGC `#503` in-place DPAS audit is noted as a follow-up (no code change in this commit).
+- IGC `#503` in-place DPAS audit is covered by T21-7 (no code change).
