@@ -417,6 +417,7 @@ public:
     // attention, and the host services LRU/BCS fetches between events; eager host readback remains the
     // fallback when graph replay is disabled (--no-graph / XE_SERVE_PROFILE=1).
     bool slab_enabled_ = false;
+    bool slab_long_context_ = false;   // max_seq > 8192: 131K snapshot-handoff mode, no linear device KV allocation
     int  slab_tokens_ = 0;             // parsed XE_KV_SLAB_TOKENS (0 = off)
     int  slab_slots_ = 0;              // slab blocks per QSA layer = slab_tokens_ / 4
     int  slab_num_groups_ = 0;         // cold-store blocks per layer = ceil(max_seq / 4)
@@ -461,6 +462,7 @@ public:
     void slab_ensure_copy_engine();
     void slab_refresh_bcs_list();
     void slab_activate_from_full_kv(int valid_tokens);
+    void slab_activate_from_snapshot(const Q4RankSnapshot& snap);
     void slab_export_to_linear();
     int slab_prepare_tail(int layer_id);
     void slab_enqueue_copy_ops(int layer_id, const std::vector<Q4SlabCopyOp>& ops, ze_event_handle_t final_signal = nullptr);

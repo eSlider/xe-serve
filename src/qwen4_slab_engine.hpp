@@ -48,11 +48,15 @@ inline int q4_slab_parse_tokens_env(const char* raw) {
     return static_cast<int>(v);
 }
 
-// Short-context prototype guards. The sparse stage1 slab kernel receives 512
-// selected full groups plus a tail block slot in one launch; all of them must
-// be resident simultaneously, so the slab needs at least 513 blocks (2052
-// tokens) even though the block layout is valid from 4 tokens. This function
-// returns an empty string when the pair is acceptable, else a clear reason.
+// Prototype guards. The sparse stage1 slab kernel receives 512 selected full
+// groups plus a tail block slot in one launch; all of them must be resident
+// simultaneously, so the slab needs at least 513 blocks (2052 tokens) even
+// though the block layout is valid from 4 tokens. Two modes are supported:
+//   - short context: max_seq <= 8192, full linear KV + slab coexist in VRAM;
+//   - controlled 131K snapshot handoff: exactly max_seq=131072 and
+//     slab tokens=32768 (no linear device KV; prefill in baseline process,
+//     load snapshot and decode in slab process).
+// Every other pair fails closed. Returns an empty string when acceptable.
 inline std::string q4_slab_validate_config(int tokens, int max_seq) {
     if (tokens <= 0) return {};
     if (tokens % kQ4SlabBlockTokens != 0) {
@@ -66,8 +70,12 @@ inline std::string q4_slab_validate_config(int tokens, int max_seq) {
                std::to_string(tokens) + " tokens (" + std::to_string(tokens / kQ4SlabBlockTokens) + " blocks)";
     }
     if (max_seq > 8192) {
-        return "short-context prototype guard requires max_seq <= 8192 (got " + std::to_string(max_seq) +
-               "); full KV and slab coexist in VRAM only for short contexts";
+        if (max_seq != 131072 || tokens != 32768) {
+            return "131K snapshot-handoff prototype guard requires max_seq=131072 and XE_KV_SLAB_TOKENS=32768 "
+                   "(got max_seq=" + std::to_string(max_seq) + ", tokens=" + std::to_string(tokens) +
+                   "); short-context mode is max_seq <= 8192";
+        }
+        return {};
     }
     if (tokens > max_seq) {
         return "slab tokens (" + std::to_string(tokens) + ") must be <= max_seq (" + std::to_string(max_seq) + ")";
