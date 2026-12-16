@@ -712,6 +712,9 @@ public:
     bool use_xmx_dense_ = true; // XE_QWEN4_XMX_DENSE (default 1; =0 disables): native BF16 XMX DPAS on pre-rotated XeBit4 dense projections (M=1..16)
     ze_kernel_handle_t k_x4_bf16_dpas_m1_sk16_  = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m1_sk4_   = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1c2_sk16_ = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1c2_sk4_  = nullptr;
+    ze_kernel_handle_t k_x4_bf16_dpas_m1c4_sk16_ = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m4_sk16_  = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m4_sk4_   = nullptr;
     ze_kernel_handle_t k_x4_bf16_dpas_m8_sk16_  = nullptr;

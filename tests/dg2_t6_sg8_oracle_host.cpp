@@ -6,7 +6,8 @@
 // Checks W8A16 LM head (M=1/8 direct + M=29 packed ms), BF16 pack+GEMM (t32/t64,
 // including partial-subgroup N=257), BF16 lm_head + softcap, W8A8 legacy LM head,
 // XeBit4 dense prefill (pack+xq), and XeBit4 dense decode m1/m4/m8/m16 SG8
-// overrides against CPU models. M-invariance: compares row 0 across M=1/8/29
+// overrides plus the M=1 C2/C4 adjacent-column variants against CPU models.
+// M-invariance: compares row 0 across M=1/8/29
 // (tolerance) and reports bitwise.
 // Docker only, discrete Arc A770/A770M only.
 
@@ -701,6 +702,109 @@ int main(int argc, char** argv) {
         }
     }
 
+
+    // ---- 6c. XeBit4 dense decode M=1 adjacent-column C2/C4 kernels ----
+    // Same packed layout and exact per-column arithmetic as 6b; checks
+    // bitwise equality with the C=1 M=1 kernel, row-0 M-invariance vs the m4
+    // kernel, and bitwise equality with a CPU model using the kernel's exact
+    // kb=ks;kb+=KSPLIT / g / DPAS / fma / SLM-sum order.
+    {
+        struct Case { const char* old_kn; const char* new_kn; int N; int K; int ksplit; int C; bool sk16; };
+        const Case cases[] = {
+            {"qwen4_x4_bf16_dpas_m1_sk4_n2",  "qwen4_x4_bf16_dpas_m1c2_sk4_n2",   8,  384,  4, 2, false},
+            {"qwen4_x4_bf16_dpas_m1_sk4_n2",  "qwen4_x4_bf16_dpas_m1c2_sk4_n2",  24,  384,  4, 2, false},
+            {"qwen4_x4_bf16_dpas_m1_sk4_n2",  "qwen4_x4_bf16_dpas_m1c2_sk4_n2",  32,  512,  4, 2, false},
+            {"qwen4_x4_bf16_dpas_m1_sk4_n2",  "qwen4_x4_bf16_dpas_m1c2_sk4_n2", 256, 2048,  4, 2, false},
+            {"qwen4_x4_bf16_dpas_m1_sk16_n1", "qwen4_x4_bf16_dpas_m1c2_sk16_n1",  8, 2048, 16, 2, true},
+            {"qwen4_x4_bf16_dpas_m1_sk16_n1", "qwen4_x4_bf16_dpas_m1c2_sk16_n1", 16, 2048, 16, 2, true},
+            {"qwen4_x4_bf16_dpas_m1_sk16_n1", "qwen4_x4_bf16_dpas_m1c2_sk16_n1", 24, 2176, 16, 2, true},
+            {"qwen4_x4_bf16_dpas_m1_sk16_n1", "qwen4_x4_bf16_dpas_m1c2_sk16_n1", 1024, 2048, 16, 2, true},
+            {"qwen4_x4_bf16_dpas_m1_sk16_n1", "qwen4_x4_bf16_dpas_m1c4_sk16_n1",  8, 2048, 16, 4, true},
+            {"qwen4_x4_bf16_dpas_m1_sk16_n1", "qwen4_x4_bf16_dpas_m1c4_sk16_n1", 16, 2048, 16, 4, true},
+            {"qwen4_x4_bf16_dpas_m1_sk16_n1", "qwen4_x4_bf16_dpas_m1c4_sk16_n1", 24, 2176, 16, 4, true},
+            {"qwen4_x4_bf16_dpas_m1_sk16_n1", "qwen4_x4_bf16_dpas_m1c4_sk16_n1", 512, 4096, 16, 4, true},
+        };
+        for (const auto& tc : cases) {
+            const int N = tc.N, K = tc.K, M = 4;
+            const int ksplit = tc.ksplit;
+            std::vector<uint32_t> q((size_t)(K / 8) * N);
+            std::vector<uint16_t> u((size_t)(K / 64) * N);
+            for (auto& v : q) v = rnd();
+            for (auto& v : u) v = (uint16_t)rnd();
+            std::vector<float> dr((size_t)N), bias((size_t)N);
+            for (auto& v : dr) v = 0.01f + 0.05f * (rnd() & 0xFF) / 255.0f;
+            for (auto& v : bias) v = rnd_sym() * 0.1f;
+            std::vector<uint16_t> X((size_t)M * K), Yref((size_t)M * N);
+            for (auto& v : X) v = f32_to_bf16(rnd_sym());
+            for (int n = 0; n < N; ++n) {
+                for (int m = 0; m < M; ++m) {
+                    float part[16];
+                    for (int ks = 0; ks < ksplit; ++ks) {
+                        float acc = 0.0f;
+                        for (int kb = ks; kb < K / 64; kb += ksplit) {
+                            const uint16_t u16 = u[(size_t)kb * N + n];
+                            for (int g = 0; g < 4; ++g) {
+                                const uint32_t wa = q[(size_t)(8 * kb + 2 * g) * N + n];
+                                const uint32_t wb = q[(size_t)(8 * kb + 2 * g + 1) * N + n];
+                                uint16_t bw[16]; x4_unpack16(wa, wb, bw);
+                                float d = 0.0f;
+                                for (int k = 0; k < 16; ++k) {
+                                    const float av = bf16_to_f32(X[(size_t)m * K + kb * 64 + g * 16 + k]);
+                                    d = std::fma(av, bf16_to_f32(bw[k]) - 24.0f, d);
+                                }
+                                const float sc = (float)(((u16 >> (4 * g)) & 0xF) + 1);
+                                acc = std::fma(sc, d, acc);
+                            }
+                        }
+                        part[ks] = acc;
+                    }
+                    float sum = 0.0f;
+                    for (int k = 0; k < ksplit; ++k) sum += part[k];
+                    const float fv = std::fma(sum, dr[(size_t)n], bias[(size_t)n]);
+                    Yref[(size_t)m * N + n] = f32_to_bf16(fv);
+                }
+            }
+            void* dQ = D.alloc(q.size() * 4); void* dU = D.alloc(u.size() * 2);
+            void* dDr = D.alloc(dr.size() * 4); void* dB = D.alloc(bias.size() * 4);
+            void* dX = D.alloc(X.size() * 2); void* dY = D.alloc((size_t)M * N * 2);
+            D.copy(dQ, q.data(), q.size() * 4); D.copy(dU, u.data(), u.size() * 2);
+            D.copy(dDr, dr.data(), dr.size() * 4); D.copy(dB, bias.data(), bias.size() * 4);
+            D.copy(dX, X.data(), X.size() * 2);
+            auto run_case = [&](const char* kn, int Mtest, uint32_t gx) {
+                int m = Mtest, n = N, kk = K;
+                void *p0=dX,*p1=dQ,*p2=dU,*p3=dDr,*p4=dB,*p5=dY;
+                auto k = get_kernel(m_ops, kn,
+                    {{&p0,8},{&p1,8},{&p2,8},{&p3,8},{&p4,8},{&p5,8},{&m,4},{&n,4},{&kk,4}},
+                    128,1,1);
+                ze_group_count_t gc{gx, 1, 1};
+                check(zeCommandListAppendLaunchKernel(D.list, k, &gc, nullptr, 0, nullptr), kn);
+                D.exec();
+                std::vector<uint16_t> Ygot((size_t)Mtest * N);
+                D.copy(Ygot.data(), dY, Ygot.size() * 2);
+                zeKernelDestroy(k);
+                return Ygot;
+            };
+            const uint32_t old_gx = tc.sk16 ? (uint32_t)((N + 7) / 8) : (uint32_t)((N + 31) / 32);
+            const uint32_t new_gx = tc.sk16 ? (uint32_t)((N + 8 * tc.C - 1) / (8 * tc.C))
+                                            : (uint32_t)((N + 8 * 4 * tc.C - 1) / (8 * 4 * tc.C));
+            const std::vector<uint16_t> old1 = run_case(tc.old_kn, 1, old_gx);
+            const std::vector<uint16_t> new1 = run_case(tc.new_kn, 1, new_gx);
+            const char* m4kn = tc.sk16 ? "qwen4_x4_bf16_dpas_m4_sk16_n1"
+                                       : "qwen4_x4_bf16_dpas_m4_sk4_n2";
+            const std::vector<uint16_t> old4 = run_case(m4kn, 4, old_gx);
+            int diff_old = 0, diff_cpu = 0, diff_m4 = 0;
+            for (int n = 0; n < N; ++n) {
+                if (new1[n] != old1[n]) ++diff_old;
+                if (new1[n] != Yref[n]) ++diff_cpu;
+                if (old4[n] != new1[n]) ++diff_m4;
+            }
+            std::printf("  x4 M=1 %s N=%d K=%d: new_vs_old=%d/%d diff_cpu=%d/%d "
+                        "%s row0_vs_m1=%d/%d\n",
+                        tc.new_kn, N, K, diff_old, N, diff_cpu, N,
+                        m4kn, diff_m4, N);
+            failures += (diff_old || diff_cpu || diff_m4) ? 1 : 0;
+        }
+    }
 
     // ---- 7. BF16 partial last subgroup (router N=257) t32/t64 ----
     for (int tc = 0; tc < 2; ++tc) {

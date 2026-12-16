@@ -250,9 +250,182 @@ def check_x4_decode_sg8():
                     assert lo == (X[row][k] | (X[row][k + 1] << 16))
     print("[x4_decode_sg8] A-lane pair mapping OK (numeric identity covered by GPU oracle)")
 
+
+# ---- M=1 C2/C4 adjacent-column GEMV CPU model ---------------------------
+# Models the exact per-column arithmetic of DEFINE_T6O_X4_M1 and of the
+# adjacent-column variants DEFINE_T6O_X4_M1C2/_M1C4 (lane l owns C contiguous
+# columns; uint2/uint4 q_pack loads, uint/uint2 u_pack loads, one shared X pair
+# per g, same kb=ks;kb+=KSPLIT order, same g/DPAS/fma order, same SLM sum).
+import ctypes
+
+try:
+    _libm = ctypes.CDLL("libm.so.6")
+except OSError:
+    _libm = ctypes.CDLL("libm.so")
+_libm.fmaf.argtypes = [ctypes.c_float, ctypes.c_float, ctypes.c_float]
+_libm.fmaf.restype = ctypes.c_float
+
+
+def _fmaf(a, b, c):
+    return _libm.fmaf(a, b, c)
+
+
+def _f32(x):
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def _f32_to_bf16(x):
+    u = struct.unpack("<I", struct.pack("<f", x))[0]
+    if (u & 0x7FFFFFFF) > 0x7F800000:
+        return ((u >> 16) | 0x40) & 0xFFFF
+    u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFFFFFF
+    return (u >> 16) & 0xFFFF
+
+
+def _bf16f(h):
+    return struct.unpack("<f", struct.pack("<I", (h & 0xFFFF) << 16))[0]
+
+
+def _unpack16_bf16(wa, wb):
+    c, mlo, mhi = 0x41804180, 0x00000078, 0x00780000
+    M = 0xFFFFFFFF
+
+    def bs(a, b, m):
+        return ((a & (~m & M)) | (b & m)) & M
+
+    words = [
+        bs(bs(c, (wa << 3) & M, mlo), (wa << 11) & M, mhi),
+        bs(bs(c, wa >> 13, mlo), wa >> 5, mhi),
+        bs(bs(c, (wa << 1) & M, mlo), (wa << 7) & M, mhi),
+        bs(bs(c, wa >> 17, mlo), wa >> 9, mhi),
+        bs(bs(c, (wb << 3) & M, mlo), (wb << 11) & M, mhi),
+        bs(bs(c, wb >> 13, mlo), wb >> 5, mhi),
+        bs(bs(c, (wb << 1) & M, mlo), (wb << 7) & M, mhi),
+        bs(bs(c, wb >> 17, mlo), wb >> 9, mhi),
+    ]
+    out = []
+    for w in words:
+        out.append(_bf16f(w & 0xFFFF))
+        out.append(_bf16f(w >> 16))
+    return out
+
+
+def _dpas_m1(a_vals, b_vals, acc):
+    for av, bv in zip(a_vals, b_vals):
+        acc = _fmaf(av, bv, acc)
+    return acc
+
+
+_D25 = [-24.0] * 16
+
+
+def _x4_m1_model(N, K, ksplit, wgn, C, q, u, X, dr, bias):
+    """C=1 is DEFINE_T6O_X4_M1; C=2/4 are the adjacent-column variants."""
+    n_kb = K // 64
+    cols_per_wn = 8 * C
+    grid_x = (N + wgn * cols_per_wn - 1) // (wgn * cols_per_wn)
+    out = [None] * N
+    X32 = [0] * (K // 2)
+    for widx in range(K // 2):
+        X32[widx] = X[2 * widx] | (X[2 * widx + 1] << 16)
+    for gid in range(grid_x):
+        slm = [[[[0.0] * 8 for _ in range(C)] for _ in range(wgn)] for _ in range(ksplit)]
+        for sg in range(16):
+            ks = sg % ksplit
+            wn = sg // ksplit
+            col_base = (gid * wgn + wn) * cols_per_wn
+            for lane in range(8):
+                col = col_base + lane * C
+                acc = [0.0] * C
+                active = col < N
+                if active:
+                    assert col + C <= N
+                    w_off = (ks * 8) * N + col
+                    w_kb_step = 8 * ksplit * N
+                    u_off = ks * N + col
+                    u_kb_step = ksplit * N
+                    x_off = ks * 32 + lane
+                    x_kb_step = ksplit * 32
+                    for kb in range(ks, n_kb, ksplit):
+                        # C adjacent uint words per q_pack row (uint2/uint4 load).
+                        w = [[0] * 8 for _ in range(C)]
+                        for r in range(8):
+                            off = w_off + r * N
+                            for j in range(C):
+                                assert off + j == (kb * 8 + r) * N + col + j
+                                w[j][r] = q[off + j]
+                        # C adjacent ushorts per u_pack row (uint/uint2 load).
+                        us = [u[u_off + j] for j in range(C)]
+                        for j in range(C):
+                            assert u_off + j == kb * N + col + j
+                        kbase = kb << 6
+                        for g in range(4):
+                            # One X pair per lane reused across all C columns.
+                            aw = X32[x_off + g * 8]
+                            assert aw == (X[kbase + g * 16 + 2 * lane] |
+                                          (X[kbase + g * 16 + 2 * lane + 1] << 16))
+                            a_vals = [_bf16f(v) for v in X[kbase + g * 16:kbase + g * 16 + 16]]
+                            d0 = _dpas_m1(a_vals, _D25, 0.0)
+                            for j in range(C):
+                                bv = _unpack16_bf16(w[j][2 * g], w[j][2 * g + 1])
+                                d = _dpas_m1(a_vals, bv, d0)
+                                sc = float(((us[j] >> (4 * g)) & 0xF) + 1)
+                                acc[j] = _fmaf(sc, d, acc[j])
+                        w_off += w_kb_step
+                        u_off += u_kb_step
+                        x_off += x_kb_step
+                for j in range(C):
+                    slm[ks][wn][j][lane] = acc[j] if active else 0.0
+        # barrier; ks==0 SGs reduce k=0..KSPLIT-1 per column in order.
+        for wn in range(wgn):
+            col_base = (gid * wgn + wn) * cols_per_wn
+            for lane in range(8):
+                col = col_base + lane * C
+                if col >= N:
+                    continue
+                for j in range(C):
+                    c = col + j
+                    s = 0.0
+                    for kk in range(ksplit):
+                        s = _f32(s + slm[kk][wn][j][lane])
+                    out[c] = _f32_to_bf16(_fmaf(s, dr[c], bias[c]))
+    assert all(v is not None for v in out)
+    return out
+
+
+def check_x4_m1c_columns():
+    rng = random.Random(6)
+    cases = [
+        # (N, K, ksplit, wgn, C)
+        (24, 256, 4, 4, 1), (24, 256, 4, 4, 2),
+        (8, 384, 4, 4, 1), (8, 384, 4, 4, 2),
+        (64, 512, 4, 4, 1), (64, 512, 4, 4, 2),
+        (24, 1024, 16, 1, 1), (24, 1024, 16, 1, 2), (24, 1024, 16, 1, 4),
+        (16, 2048, 16, 1, 1), (16, 2048, 16, 1, 2), (16, 2048, 16, 1, 4),
+        (8, 2048, 16, 1, 1), (8, 2048, 16, 1, 2), (8, 2048, 16, 1, 4),
+    ]
+    grouped = {}
+    for N, K, ksplit, wgn, C in cases:
+        grouped.setdefault((N, K, ksplit, wgn), set()).add(C)
+    for (N, K, ksplit, wgn), Cs in grouped.items():
+        q = [rng.getrandbits(32) for _ in range((K // 8) * N)]
+        u = [rng.getrandbits(16) for _ in range((K // 64) * N)]
+        dr = [0.01 + 0.05 * (rng.getrandbits(8) / 255.0) for _ in range(N)]
+        bias = [0.1 * (rng.getrandbits(8) / 255.0 * 2.0 - 1.0) for _ in range(N)]
+        X = [_f32_to_bf16(rng.uniform(-2.0, 2.0)) for _ in range(K)]
+        base = _x4_m1_model(N, K, ksplit, wgn, 1, q, u, X, dr, bias)
+        for C in sorted(Cs):
+            got = _x4_m1_model(N, K, ksplit, wgn, C, q, u, X, dr, bias)
+            diff = sum(1 for a, b in zip(base, got) if a != b)
+            assert diff == 0, (N, K, ksplit, wgn, C, diff)
+        print(f"[x4_m1_c{max(Cs)}] N={N} K={K} ksplit={ksplit} wgn={wgn}: "
+              f"bit-exact vs C=1 columns ({len(base)})")
+    print("[x4_m1c] C=2/C=4 adjacent-column load/SLM mapping bit-exact OK")
+
 if __name__ == "__main__":
     check_bf16_pack()
     check_w8a16()
     check_w8a8()
     check_dense4()
     check_x4_decode_sg8()
+    check_x4_m1c_columns()

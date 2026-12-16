@@ -294,8 +294,8 @@ import concurrent.futures
 # Per-device kernel count overrides for modules whose DG2 build has a different count
 # (DG2-only headers replace some Xe2 kernels and add T6 SG8 prefill kernels).
 DEV_EXPECTED_COUNTS = {
-    ("qwen4_ops", "acm_g10"): 165,
-    ("qwen4_ops_decode128", "acm_g10"): 165,
+    ("qwen4_ops", "acm_g10"): 168,
+    ("qwen4_ops_decode128", "acm_g10"): 168,
     # T13/T15 DG2 W3A8 tile/pack variants (both GRF builds).
     ("qwen4_moe_kernels", "acm_g10"): 94,
     ("qwen4_moe_kernels_decode128", "acm_g10"): 94,

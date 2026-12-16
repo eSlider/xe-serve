@@ -887,6 +887,195 @@ T6O_SG8 kernel void NAME(                                                       
     }                                                                                     \
 }
 
+// M=1, C adjacent columns per lane (C=2 / C=4). Bit-exact with
+// DEFINE_T6O_X4_M1: each lane loads C adjacent q_pack words per row with one
+// 64-bit/128-bit global load (8 lanes = 64 B / 128 B contiguous per send),
+// C u_pack nibbles with one 32-bit/64-bit load, and reuses each X_rot pair
+// across all C DPAS chains (the common b_m24 DPAS is identical for every
+// column and may be CSE'd). Row/U/X offsets are hoisted and incremented in
+// 32-bit elements per K block. Host dispatch requires N % 4 == 0 so every
+// lane column group is either fully in bounds or out, and shapes are bounded
+// so the 32-bit element offsets cannot overflow.
+#define DEFINE_T6O_X4_M1C2(NAME, KSPLIT, WGN)                                             \
+T6O_SG8 kernel void NAME(                                                                 \
+    global const ushort* X_rot,                                                           \
+    global const uint*   W_base,                                                          \
+    global const ushort* U_base,                                                          \
+    global const float*  D_base,                                                          \
+    global const float*  B_base,                                                          \
+    global ushort*       C_base,                                                          \
+    const int M, const int N, const int K                                                 \
+) {                                                                                       \
+    (void)M;                                                                              \
+    local float slm[(KSPLIT)][(WGN)][2][8];                                               \
+    const int lane = (int)get_sub_group_local_id();                                       \
+    const int sg = (int)get_sub_group_id();                                               \
+    const int ks = sg % (KSPLIT);                                                         \
+    const int wn = sg / (KSPLIT);                                                         \
+    const int col_base = ((int)get_group_id(0) * (WGN) + wn) * 16;                        \
+    const int col = col_base + lane * 2;                                                  \
+    const int n_kb = K >> 6;                                                              \
+    const int8 b_m24 = (int8)(0xC1C0C1C0);                                                \
+    float acc0 = 0.0f;                                                                    \
+    float acc1 = 0.0f;                                                                    \
+    if (col < N) {                                                                        \
+        const int w_row = N;                                                              \
+        int w_off = (ks * 8) * N + col;                                                   \
+        const int w_kb_step = 8 * (KSPLIT) * N;                                           \
+        int u_off = ks * N + col;                                                         \
+        const int u_kb_step = (KSPLIT) * N;                                               \
+        global const uint* X32 = (global const uint*)X_rot;                               \
+        int x_off = ks * 32 + lane;                                                       \
+        const int x_kb_step = (KSPLIT) * 32;                                              \
+        __attribute__((opencl_unroll_hint(1)))                                            \
+        for (int kb = ks; kb < n_kb; kb += (KSPLIT)) {                                    \
+            uint w0[8], w1[8];                                                            \
+            int off = w_off;                                                              \
+            _Pragma("unroll")                                                             \
+            for (int r = 0; r < 8; ++r) {                                                 \
+                const uint2 v = *((global const uint2*)(W_base + off));                   \
+                w0[r] = v.x;                                                              \
+                w1[r] = v.y;                                                              \
+                off += w_row;                                                             \
+            }                                                                             \
+            const uint u2w = *((global const uint*)(U_base + u_off));                     \
+            const uint u0 = u2w & 0xFFFFu;                                                \
+            const uint u1 = u2w >> 16;                                                    \
+            _Pragma("unroll")                                                             \
+            for (int g = 0; g < 4; ++g) {                                                 \
+                const int a = as_int(X32[x_off + g * 8]);                                 \
+                const float sc0 = (float)(((u0 >> (4 * g)) & 0xFu) + 1u);                 \
+                const int8 b0 = q4o_unpack_k16_bf16_plus16(w0[2 * g], w0[2 * g + 1]);     \
+                float d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b_m24, 0.0f);      \
+                d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b0, d0);                 \
+                acc0 = fma(sc0, d0, acc0);                                                \
+                const float sc1 = (float)(((u1 >> (4 * g)) & 0xFu) + 1u);                 \
+                const int8 b1 = q4o_unpack_k16_bf16_plus16(w1[2 * g], w1[2 * g + 1]);     \
+                float d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b_m24, 0.0f);      \
+                d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1, d1);                 \
+                acc1 = fma(sc1, d1, acc1);                                                \
+            }                                                                             \
+            w_off += w_kb_step;                                                           \
+            u_off += u_kb_step;                                                           \
+            x_off += x_kb_step;                                                           \
+        }                                                                                 \
+    }                                                                                     \
+    slm[ks][wn][0][lane] = acc0;                                                          \
+    slm[ks][wn][1][lane] = acc1;                                                          \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                         \
+    if (ks == 0 && col < N) {                                                             \
+        _Pragma("unroll")                                                                 \
+        for (int j = 0; j < 2; ++j) {                                                     \
+            float sum = 0.0f;                                                             \
+            _Pragma("unroll")                                                             \
+            for (int k = 0; k < (KSPLIT); ++k) sum += slm[k][wn][j][lane];                \
+            const int c = col + j;                                                        \
+            const float dc = D_base[c];                                                   \
+            const float bc = (B_base != 0) ? B_base[c] : 0.0f;                            \
+            C_base[c] = intel_convert_bfloat16_as_ushort(fma(sum, dc, bc));              \
+        }                                                                                 \
+    }                                                                                     \
+}
+
+#define DEFINE_T6O_X4_M1C4(NAME, KSPLIT, WGN)                                             \
+T6O_SG8 kernel void NAME(                                                                 \
+    global const ushort* X_rot,                                                           \
+    global const uint*   W_base,                                                          \
+    global const ushort* U_base,                                                          \
+    global const float*  D_base,                                                          \
+    global const float*  B_base,                                                          \
+    global ushort*       C_base,                                                          \
+    const int M, const int N, const int K                                                 \
+) {                                                                                       \
+    (void)M;                                                                              \
+    local float slm[(KSPLIT)][(WGN)][4][8];                                               \
+    const int lane = (int)get_sub_group_local_id();                                       \
+    const int sg = (int)get_sub_group_id();                                               \
+    const int ks = sg % (KSPLIT);                                                         \
+    const int wn = sg / (KSPLIT);                                                         \
+    const int col_base = ((int)get_group_id(0) * (WGN) + wn) * 32;                        \
+    const int col = col_base + lane * 4;                                                  \
+    const int n_kb = K >> 6;                                                              \
+    const int8 b_m24 = (int8)(0xC1C0C1C0);                                                \
+    float acc0 = 0.0f;                                                                    \
+    float acc1 = 0.0f;                                                                    \
+    float acc2 = 0.0f;                                                                    \
+    float acc3 = 0.0f;                                                                    \
+    if (col < N) {                                                                        \
+        const int w_row = N;                                                              \
+        int w_off = (ks * 8) * N + col;                                                   \
+        const int w_kb_step = 8 * (KSPLIT) * N;                                           \
+        int u_off = ks * N + col;                                                         \
+        const int u_kb_step = (KSPLIT) * N;                                               \
+        global const uint* X32 = (global const uint*)X_rot;                               \
+        int x_off = ks * 32 + lane;                                                       \
+        const int x_kb_step = (KSPLIT) * 32;                                              \
+        __attribute__((opencl_unroll_hint(1)))                                            \
+        for (int kb = ks; kb < n_kb; kb += (KSPLIT)) {                                    \
+            uint w0[8], w1[8], w2[8], w3[8];                                              \
+            int off = w_off;                                                              \
+            _Pragma("unroll")                                                             \
+            for (int r = 0; r < 8; ++r) {                                                 \
+                const uint4 v = *((global const uint4*)(W_base + off));                   \
+                w0[r] = v.x;                                                              \
+                w1[r] = v.y;                                                              \
+                w2[r] = v.z;                                                              \
+                w3[r] = v.w;                                                              \
+                off += w_row;                                                             \
+            }                                                                             \
+            const uint2 u2w = *((global const uint2*)(U_base + u_off));                   \
+            const uint u0 = u2w.x & 0xFFFFu;                                              \
+            const uint u1 = u2w.x >> 16;                                                  \
+            const uint u2 = u2w.y & 0xFFFFu;                                              \
+            const uint u3 = u2w.y >> 16;                                                  \
+            _Pragma("unroll")                                                             \
+            for (int g = 0; g < 4; ++g) {                                                 \
+                const int a = as_int(X32[x_off + g * 8]);                                 \
+                const float sc0 = (float)(((u0 >> (4 * g)) & 0xFu) + 1u);                 \
+                const int8 b0 = q4o_unpack_k16_bf16_plus16(w0[2 * g], w0[2 * g + 1]);     \
+                float d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b_m24, 0.0f);      \
+                d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b0, d0);                 \
+                acc0 = fma(sc0, d0, acc0);                                                \
+                const float sc1 = (float)(((u1 >> (4 * g)) & 0xFu) + 1u);                 \
+                const int8 b1 = q4o_unpack_k16_bf16_plus16(w1[2 * g], w1[2 * g + 1]);     \
+                float d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b_m24, 0.0f);      \
+                d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1, d1);                 \
+                acc1 = fma(sc1, d1, acc1);                                                \
+                const float sc2 = (float)(((u2 >> (4 * g)) & 0xFu) + 1u);                 \
+                const int8 b2 = q4o_unpack_k16_bf16_plus16(w2[2 * g], w2[2 * g + 1]);     \
+                float d2 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b_m24, 0.0f);      \
+                d2 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b2, d2);                 \
+                acc2 = fma(sc2, d2, acc2);                                                \
+                const float sc3 = (float)(((u3 >> (4 * g)) & 0xFu) + 1u);                 \
+                const int8 b3 = q4o_unpack_k16_bf16_plus16(w3[2 * g], w3[2 * g + 1]);     \
+                float d3 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b_m24, 0.0f);      \
+                d3 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b3, d3);                 \
+                acc3 = fma(sc3, d3, acc3);                                                \
+            }                                                                             \
+            w_off += w_kb_step;                                                           \
+            u_off += u_kb_step;                                                           \
+            x_off += x_kb_step;                                                           \
+        }                                                                                 \
+    }                                                                                     \
+    slm[ks][wn][0][lane] = acc0;                                                          \
+    slm[ks][wn][1][lane] = acc1;                                                          \
+    slm[ks][wn][2][lane] = acc2;                                                          \
+    slm[ks][wn][3][lane] = acc3;                                                          \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                         \
+    if (ks == 0 && col < N) {                                                             \
+        _Pragma("unroll")                                                                 \
+        for (int j = 0; j < 4; ++j) {                                                     \
+            float sum = 0.0f;                                                             \
+            _Pragma("unroll")                                                             \
+            for (int k = 0; k < (KSPLIT); ++k) sum += slm[k][wn][j][lane];                \
+            const int c = col + j;                                                        \
+            const float dc = D_base[c];                                                   \
+            const float bc = (B_base != 0) ? B_base[c] : 0.0f;                            \
+            C_base[c] = intel_convert_bfloat16_as_ushort(fma(sum, dc, bc));              \
+        }                                                                                 \
+    }                                                                                     \
+}
+
 #define DEFINE_T6O_X4_M8(NAME, KSPLIT, WGN)                                               \
 T6O_SG8 kernel void NAME(                                                                 \
     global const ushort* X_rot,                                                           \
@@ -1022,6 +1211,9 @@ T6O_SG8 kernel void NAME(                                                       
 
 DEFINE_T6O_X4_M1(qwen4_x4_bf16_dpas_m1_sk16_n1, 16, 1)
 DEFINE_T6O_X4_M1(qwen4_x4_bf16_dpas_m1_sk4_n2,   4, 4)
+DEFINE_T6O_X4_M1C2(qwen4_x4_bf16_dpas_m1c2_sk16_n1, 16, 1)
+DEFINE_T6O_X4_M1C2(qwen4_x4_bf16_dpas_m1c2_sk4_n2,   4, 4)
+DEFINE_T6O_X4_M1C4(qwen4_x4_bf16_dpas_m1c4_sk16_n1, 16, 1)
 DEFINE_T6O_X4_M8(qwen4_x4_bf16_dpas_m4_sk16_n1, 16, 1)
 DEFINE_T6O_X4_M8(qwen4_x4_bf16_dpas_m4_sk4_n2,   4, 4)
 DEFINE_T6O_X4_M8(qwen4_x4_bf16_dpas_m8_sk16_n1, 16, 1)

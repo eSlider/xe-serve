@@ -2338,6 +2338,9 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     use_xmx_dense_  = env_switch("XE_QWEN4_XMX_DENSE", true);
     k_x4_bf16_dpas_m1_sk16_  = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m1_sk16_n1");
     k_x4_bf16_dpas_m1_sk4_   = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m1_sk4_n2");
+    k_x4_bf16_dpas_m1c2_sk16_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m1c2_sk16_n1");
+    k_x4_bf16_dpas_m1c2_sk4_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m1c2_sk4_n2");
+    k_x4_bf16_dpas_m1c4_sk16_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m1c4_sk16_n1");
     k_x4_bf16_dpas_m4_sk16_  = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m4_sk16_n1");
     k_x4_bf16_dpas_m4_sk4_   = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m4_sk4_n2");
     k_x4_bf16_dpas_m8_sk16_  = l0_.get_kernel(mod_q4_128_, "qwen4_x4_bf16_dpas_m8_sk16_n1");
@@ -5504,6 +5507,37 @@ void Qwen4Engine::launch_linear(const Q4Linear& lin, void* x, void* out, int M, 
             // Grid/local match the SG8 prototypes: 128 threads = 16 SG8; 8-col tiles (sk16)
             // or 32-col 4-way K-split tiles (sk4).
             const uint32_t gx = use_sk16 ? (uint32_t)((lin.N + 7) / 8) : (uint32_t)((lin.N + 31) / 32);
+            if (M == 1) {
+                // M=1 adjacent-column load variants (bit-exact, 32-bit hoisted row/U/X offsets):
+                // each lane loads C=2/4 adjacent columns with one 64/128-bit q_pack word pair per row
+                // (C2 sk4/sk16; C4 sk16 opt-in for out_proj/o_proj) and one shared X pair per g.
+                // Grid halves/quarters per C because WG_N and KSPLIT (and thus the exact
+                // kb/g/DPAS/fma order and SLM sum) are unchanged. Deterministic shape whitelist
+                // keeps qkv_gate/sh_down/lm_head on the old kernels.
+                static const bool no_x4_m1c2 = env_flag_on("XE_NO_X4_M1C2");
+                static const bool force_x4_m1c4 = env_flag_on("XE_X4_M1C4");
+                const bool m1c2_shape = (lin.N == 2048 && lin.K == 4096) ||
+                                        (lin.N == 1024 && lin.K == 2048) ||
+                                        (lin.N == 12288 && lin.K == 2048);
+                if (force_x4_m1c4 && lin.N == 2048 && lin.K == 4096 &&
+                    k_x4_bf16_dpas_m1c4_sk16_ != nullptr) {
+                    l0_.launch(k_x4_bf16_dpas_m1c4_sk16_, (uint32_t)((lin.N + 31) / 32), 1u, 1u, 128u, 1u, 1u,
+                               xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+                    return;
+                }
+                if (!no_x4_m1c2 && m1c2_shape) {
+                    if (use_sk16 && k_x4_bf16_dpas_m1c2_sk16_ != nullptr) {
+                        l0_.launch(k_x4_bf16_dpas_m1c2_sk16_, (uint32_t)((lin.N + 15) / 16), 1u, 1u, 128u, 1u, 1u,
+                                   xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+                        return;
+                    }
+                    if (!use_sk16 && k_x4_bf16_dpas_m1c2_sk4_ != nullptr && (lin.N & 3) == 0) {
+                        l0_.launch(k_x4_bf16_dpas_m1c2_sk4_, (uint32_t)((lin.N + 63) / 64), 1u, 1u, 128u, 1u, 1u,
+                                   xr, lin.q_pack, lin.u_pack, lin.d_row, lin.bias_corr, out, M, lin.N, lin.K);
+                        return;
+                    }
+                }
+            }
             ze_kernel_handle_t k;
             if (M == 1)        k = use_sk16 ? k_x4_bf16_dpas_m1_sk16_ : k_x4_bf16_dpas_m1_sk4_;
             else if (M <= 4)   k = use_sk16 ? k_x4_bf16_dpas_m4_sk16_ : k_x4_bf16_dpas_m4_sk4_;
