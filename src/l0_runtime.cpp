@@ -850,6 +850,19 @@ void L0Runtime::event_host_sync(ze_event_handle_t ev) {
     ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
 }
 
+bool L0Runtime::event_host_wait(ze_event_handle_t ev, uint64_t timeout_ns) {
+    const HostScope prof(HostPhase::Sync);
+    const ze_result_t r = zeEventHostSynchronize(ev, timeout_ns);
+    if (r == ZE_RESULT_SUCCESS) return true;
+    if (r == ZE_RESULT_NOT_READY) return false;
+    ze_check(r, "zeEventHostSynchronize(timeout)");
+    return false;
+}
+
+void L0Runtime::event_host_signal(ze_event_handle_t ev) {
+    ze_check(zeEventHostSignal(ev), "zeEventHostSignal");
+}
+
 void L0Runtime::copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
                          uint32_t wait_count, ze_event_handle_t* waits) {
     if (bytes == 0) throw std::runtime_error("copy_bcs of zero bytes cannot signal its event");
@@ -867,6 +880,33 @@ void L0Runtime::d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_ev
     if (bytes == 0) return;
     if (!copy_cl_) throw std::runtime_error("d2h_bcs without a copy engine (call init_copy_engine first)");
     ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_host, src_dev, bytes, signal_or_null, 0, nullptr), "d2h_bcs");
+}
+
+ze_command_list_handle_t L0Runtime::create_bcs_immediate_list() const {
+    if (copy_ord_ == UINT32_MAX)
+        throw std::runtime_error("create_bcs_immediate_list without a copy engine (call init_copy_engine first)");
+    ze_command_queue_desc_t qd{};
+    qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    qd.ordinal = copy_ord_;
+    qd.index = 0;
+    qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    qd.flags = ZE_COMMAND_QUEUE_FLAG_IN_ORDER;
+    ze_command_list_handle_t cl = nullptr;
+    ze_check(zeCommandListCreateImmediate(context_, device_, &qd, &cl), "zeCommandListCreateImmediate(bcs)");
+    return cl;
+}
+
+void L0Runtime::destroy_bcs_immediate_list(ze_command_list_handle_t cl) const {
+    if (cl == nullptr) return;
+    ze_check(zeCommandListDestroy(cl), "zeCommandListDestroy(bcs)");
+}
+
+void L0Runtime::copy_bcs_list(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
+                              ze_event_handle_t signal) {
+    if (bytes == 0) throw std::runtime_error("copy_bcs_list of zero bytes");
+    if (cl == nullptr) throw std::runtime_error("copy_bcs_list with null list");
+    ze_check(zeCommandListAppendMemoryCopy(cl, dst, src, bytes, signal, 0, nullptr), "copy_bcs_list");
 }
 
 bool L0Runtime::create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) {
@@ -919,6 +959,12 @@ void L0Runtime::d2h(void* dst_host, const void* src_dev, size_t bytes) {
     if (bytes == 0) return;
     drain_before_imm_append();
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_host, src_dev, bytes, nullptr, 0, nullptr), "d2h");
+}
+
+void L0Runtime::d2h_signal(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal) {
+    if (bytes == 0) throw std::runtime_error("d2h_signal of zero bytes cannot signal its event");
+    drain_before_imm_append();
+    ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_host, src_dev, bytes, signal, 0, nullptr), "d2h_signal");
 }
 
 void L0Runtime::d2d(void* dst_dev, const void* src_dev, size_t bytes) {

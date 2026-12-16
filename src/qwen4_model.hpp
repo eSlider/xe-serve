@@ -412,13 +412,17 @@ public:
     // Decode-only cold-KV slab prototype (XE_KV_SLAB_TOKENS, default off). Temporary short-context guards
     // keep the full linear KV allocated alongside the packed slab. Per-layer slab device storage uses the
     // packed [layer][slot][2080*Hkv B] layout in qwen4_slab_layout.hpp; the pinned host cold store uses
-    // [layer][group][2080*Hkv B]. Recorded graph replay is disabled in this prototype (eager host readback).
+    // [layer][group][2080*Hkv B]. Decode M=1 uses event-gated recorded graphs: each QSA layer's selector
+    // D2H copy signals a host-visible request event, a recorded wait on the ready event gates the slab
+    // attention, and the host services LRU/BCS fetches between events; eager host readback remains the
+    // fallback when graph replay is disabled (--no-graph / XE_SERVE_PROFILE=1).
     bool slab_enabled_ = false;
     int  slab_tokens_ = 0;             // parsed XE_KV_SLAB_TOKENS (0 = off)
     int  slab_slots_ = 0;              // slab blocks per QSA layer = slab_tokens_ / 4
     int  slab_num_groups_ = 0;         // cold-store blocks per layer = ceil(max_seq / 4)
     int  slab_block_bytes_ = 0;        // q4_slab_block_bytes(Hkv) = 4160 for Hkv=2
     std::vector<int> slab_qsa_layers_;
+    std::vector<int> slab_layer_index_; // [cfg_.num_layers] -> 0..Q-1 QSA order (graph event/tail-slot index), -1 otherwise
     std::vector<void*> slab_dev_;      // [cfg_.num_layers] per-QSA-layer device slab, nullptr otherwise
     std::vector<uint8_t*> slab_cold_;  // [cfg_.num_layers] per-QSA-layer pinned host cold store
     Q4SlabBlockCache slab_cache_;
@@ -427,11 +431,21 @@ public:
     int  slab_valid_tokens_ = 0;
     bool slab_decode_step_ = false;    // current enqueued step is a slab decode step
     int  slab_step_pos_ = -1;          // host position of the current slab decode step (M=1)
-    void* d_slab_tail_slot_ = nullptr; // [1] I32 device staging for the store kernel
+    void* d_slab_tail_slot_ = nullptr; // [1] I32 device staging for the eager store kernel
     void* d_slab_sel_slots_ = nullptr; // [1, 513] I32 device args for the slab attention kernel
+    void* d_slab_tail_slots_ = nullptr; // [Q] I32 per-QSA-layer tail slots for the recorded graph store kernels
     int* h_slab_tail_slot_ = nullptr;
+    int* h_slab_tail_slots_ = nullptr; // pinned [Q]
     int* h_slab_sel_slots_ = nullptr;
     int* h_slab_sel_groups_ = nullptr; // pinned readback of d_idx_sel_ (512 I32)
+    ze_event_pool_handle_t slab_event_pool_ = nullptr;
+    std::vector<ze_event_handle_t> slab_ev_req_;   // [Q] selector D2H request events
+    std::vector<ze_event_handle_t> slab_ev_ready_; // [Q] BCS ready events waited by recorded slab attention
+    ze_event_handle_t slab_ev_tail_ready_ = nullptr;
+    ze_command_list_handle_t slab_bcs_cl_ = nullptr; // engine-owned BCS immediate list refreshed at activation
+    bool slab_recording_ = false;      // enqueue_step_body is recording a slab M=1 graph (no cache/BCS side effects)
+    bool slab_graph_poisoned_ = false; // event-gated replay failed/timed out; fail closed until process restart
+    int  slab_graph_records_ = 0;      // event-gated M=1 graph lists recorded (should stay 1-2 per engine)
     uint8_t* h_slab_lin_k_ = nullptr;  // pinned linear-KV staging for spill/export
     uint8_t* h_slab_lin_v_ = nullptr;
     float* h_slab_lin_ks_ = nullptr;
@@ -445,11 +459,14 @@ public:
     void slab_alloc();
     void slab_reset_working_state();
     void slab_ensure_copy_engine();
+    void slab_refresh_bcs_list();
     void slab_activate_from_full_kv(int valid_tokens);
     void slab_export_to_linear();
     int slab_prepare_tail(int layer_id);
-    void slab_enqueue_copy_ops(int layer_id, const std::vector<Q4SlabCopyOp>& ops);
+    void slab_enqueue_copy_ops(int layer_id, const std::vector<Q4SlabCopyOp>& ops, ze_event_handle_t final_signal = nullptr);
     std::vector<int> slab_map_selected_and_copy(int layer_id, const int* sel_groups, int tail_slot);
+    ze_command_list_handle_t get_or_record_slab_m1_graph(int bucket, bool compute_topk);
+    void slab_run_recorded_m1_graph(ze_command_list_handle_t cl, int pos, bool topk);
     size_t mid_slots_ = 0;             // capacity of d_mid_o_ / d_mid_ml_ in (row, head, split) slots
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
@@ -1313,6 +1330,7 @@ public:
     // [slot][M][bucket][compute_topk]: greedy steps replay a graph without the top-64 pass.
     static constexpr int kMaxSingleVerifyM = kQ4ExactVerifyRows;
     ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
+    ze_command_list_handle_t graph_slab_m1_[kGraphSlots][6][2]{}; // event-gated slab M=1 decode graphs (bucket 2)
     ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
     ze_command_list_handle_t graph_commit_batch_[kMsRows + 1]{}; // batched commit_verify_batch graph per n_slots (1..32)

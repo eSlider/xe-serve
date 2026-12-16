@@ -122,9 +122,12 @@ struct Q4SlabLayerState {
     std::vector<int32_t> group_slot;  // [num_groups] -> slot, -1 = not resident
     std::vector<int32_t> slot_group;  // [num_slots] -> group, -1 = free
     std::vector<uint8_t> dirty;       // [num_slots] 1 = device slot is newer than cold store
-    std::list<int32_t> lru;           // front = most recently used, back = oldest
-    std::vector<std::list<int32_t>::iterator> lru_it;
+    // Intrusive doubly-linked LRU over slot indices (head = MRU, tail = LRU); no node allocations in the hot path.
+    std::vector<int32_t> lru_prev;    // [num_slots] toward MRU (more recent), -1 = head
+    std::vector<int32_t> lru_next;    // [num_slots] toward LRU (older), -1 = tail
     std::vector<uint8_t> in_lru;
+    int lru_head = -1;
+    int lru_tail = -1;
     std::vector<int32_t> free_slots;
     int tail_slot = -1;
     int tail_group = -1;
@@ -144,9 +147,11 @@ public:
             st.group_slot.assign((size_t)num_groups, -1);
             st.slot_group.assign((size_t)num_slots, -1);
             st.dirty.assign((size_t)num_slots, 0);
-            st.lru_it.resize((size_t)num_slots);
+            st.lru_prev.assign((size_t)num_slots, -1);
+            st.lru_next.assign((size_t)num_slots, -1);
             st.in_lru.assign((size_t)num_slots, 0);
-            for (auto& it : st.lru_it) it = st.lru.end();
+            st.lru_head = -1;
+            st.lru_tail = -1;
             st.free_slots.clear();
             st.free_slots.reserve((size_t)num_slots);
             for (int s = num_slots - 1; s >= 0; --s) st.free_slots.push_back(s);
@@ -161,9 +166,11 @@ public:
         std::fill(st.group_slot.begin(), st.group_slot.end(), -1);
         std::fill(st.slot_group.begin(), st.slot_group.end(), -1);
         std::fill(st.dirty.begin(), st.dirty.end(), 0);
-        st.lru.clear();
-        for (auto& it : st.lru_it) it = st.lru.end();
+        std::fill(st.lru_prev.begin(), st.lru_prev.end(), -1);
+        std::fill(st.lru_next.begin(), st.lru_next.end(), -1);
         std::fill(st.in_lru.begin(), st.in_lru.end(), 0);
+        st.lru_head = -1;
+        st.lru_tail = -1;
         st.free_slots.clear();
         st.free_slots.reserve((size_t)num_slots_);
         for (int s = num_slots_ - 1; s >= 0; --s) st.free_slots.push_back(s);
@@ -352,9 +359,19 @@ private:
         auto& st = layers_[(size_t)layer];
         check_slot(slot);
         if (st.slot_group[(size_t)slot] < 0) return;
-        if (st.in_lru[(size_t)slot]) st.lru.erase(st.lru_it[(size_t)slot]);
-        st.lru.push_front(slot);
-        st.lru_it[(size_t)slot] = st.lru.begin();
+        if (st.in_lru[(size_t)slot]) {
+            const int prev = st.lru_prev[(size_t)slot];
+            const int next = st.lru_next[(size_t)slot];
+            if (prev >= 0) st.lru_next[(size_t)prev] = next;
+            else st.lru_head = next;
+            if (next >= 0) st.lru_prev[(size_t)next] = prev;
+            else st.lru_tail = prev;
+        }
+        st.lru_prev[(size_t)slot] = -1;
+        st.lru_next[(size_t)slot] = st.lru_head;
+        if (st.lru_head >= 0) st.lru_prev[(size_t)st.lru_head] = slot;
+        else st.lru_tail = slot;
+        st.lru_head = slot;
         st.in_lru[(size_t)slot] = 1;
     }
 
@@ -366,20 +383,23 @@ private:
             return slot;
         }
         // Evict the least recently used slot that is not pinned.
-        int victim = -1;
-        for (auto it = st.lru.rbegin(); it != st.lru.rend(); ++it) {
-            if (*it != pinned_slot) {
-                victim = *it;
-                st.lru.erase(std::next(it).base());
-                break;
-            }
-        }
+        int victim = st.lru_tail;
+        while (victim >= 0 && victim == pinned_slot) victim = st.lru_prev[(size_t)victim];
         if (victim < 0) {
             throw std::runtime_error("Fail-closed: KV slab cache has no evictable slot (capacity " +
                                      std::to_string(num_slots_) + " blocks); sparse decode needs >= 513 slots");
         }
-        st.in_lru[(size_t)victim] = 0;
-        st.lru_it[(size_t)victim] = st.lru.end();
+        {
+            const int prev = st.lru_prev[(size_t)victim];
+            const int next = st.lru_next[(size_t)victim];
+            if (prev >= 0) st.lru_next[(size_t)prev] = next;
+            else st.lru_head = next;
+            if (next >= 0) st.lru_prev[(size_t)next] = prev;
+            else st.lru_tail = prev;
+            st.lru_prev[(size_t)victim] = -1;
+            st.lru_next[(size_t)victim] = -1;
+            st.in_lru[(size_t)victim] = 0;
+        }
         const int old_group = st.slot_group[(size_t)victim];
         if (old_group < 0) throw std::logic_error("Q4SlabBlockCache: LRU contains a free slot");
         if (st.group_slot[(size_t)old_group] != victim)

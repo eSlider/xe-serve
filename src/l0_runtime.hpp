@@ -315,10 +315,18 @@ public:
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
+    bool event_host_wait(ze_event_handle_t ev, uint64_t timeout_ns); // true on signal, false on timeout; throws on other L0 errors
+    void event_host_signal(ze_event_handle_t ev);
     void copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
                   uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);
     void d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null);
+    // Additional BCS immediate list on the same copy-only queue group (engine-owned, e.g. slab fetches), so a
+    // long-lived list can be replaced without disturbing the runtime's shared copy list / snapshot users.
+    ze_command_list_handle_t create_bcs_immediate_list() const;
+    void destroy_bcs_immediate_list(ze_command_list_handle_t cl) const;
+    void copy_bcs_list(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
+                       ze_event_handle_t signal = nullptr);
     bool create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1);
     void bcs_wait(ze_event_handle_t ev);
     void ccs_wait(ze_event_handle_t ev);
@@ -327,6 +335,8 @@ public:
 
     void h2d(void* dst_dev, const void* src_host, size_t bytes);
     void d2h(void* dst_host, const void* src_dev, size_t bytes);
+    // Same as d2h() but signals `signal` (host-visible event) when the copy completes; used by event-gated recorded graphs.
+    void d2h_signal(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal);
     void d2d(void* dst_dev, const void* src_dev, size_t bytes);
     // 2D device-to-device copy (works on both immediate and recorded command lists).
     void d2d_2d(void* dst_dev, size_t dst_pitch_bytes, size_t dst_col_bytes,

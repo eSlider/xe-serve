@@ -27,8 +27,23 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/resource.h>
+#include <atomic>
+#if defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+#endif
 
 namespace xe2 {
+
+namespace {
+// Host writes to pinned staging memory consumed by a BCS DMA copy (Gate 0 pattern).
+inline void slab_host_dma_fence() {
+#if defined(__x86_64__) || defined(__i386__)
+    _mm_sfence();
+#else
+    std::atomic_thread_fence(std::memory_order_release);
+#endif
+}
+}  // namespace
 
 namespace {
 
@@ -2148,6 +2163,32 @@ Qwen4Engine::~Qwen4Engine() {
         if (d_snap_mutable_) { l0_.free_device(d_snap_mutable_, d_snap_mutable_cap_); d_snap_mutable_ = nullptr; d_snap_mutable_cap_ = 0; }
         if (h_snap_pinned_) { l0_.free_host(h_snap_pinned_); h_snap_pinned_ = nullptr; h_snap_pinned_cap_ = 0; }
     } catch (...) {}
+    if (slab_enabled_) {
+        bool drained = true;
+        try {
+            l0_.drain_deferred();
+            l0_.sync();
+            l0_.sync_bcs();
+            l0_.sync_queue();
+        } catch (...) { drained = false; }
+        if (drained) {
+            if (slab_bcs_cl_) {
+                try { ze_check(zeCommandListHostSynchronize(slab_bcs_cl_, UINT64_MAX), "slab bcs teardown sync"); } catch (...) {}
+                try { l0_.destroy_bcs_immediate_list(slab_bcs_cl_); } catch (...) {}
+                slab_bcs_cl_ = nullptr;
+            }
+            for (auto& slot : graph_slab_m1_)
+                for (auto& bucket : slot)
+                    for (auto*& cl : bucket)
+                        if (cl) { try { l0_.destroy_recorded(cl); } catch (...) {} cl = nullptr; }
+            for (auto ev : slab_ev_req_) if (ev) zeEventDestroy(ev);
+            for (auto ev : slab_ev_ready_) if (ev) zeEventDestroy(ev);
+            slab_ev_req_.clear();
+            slab_ev_ready_.clear();
+            if (slab_ev_tail_ready_) { zeEventDestroy(slab_ev_tail_ready_); slab_ev_tail_ready_ = nullptr; }
+            if (slab_event_pool_) { zeEventPoolDestroy(slab_event_pool_); slab_event_pool_ = nullptr; }
+        }
+    }
     if (lm_router_ready_ev_) { zeEventDestroy(lm_router_ready_ev_); lm_router_ready_ev_ = nullptr; }
     if (lm_topk_d2h_ev_) { zeEventDestroy(lm_topk_d2h_ev_); lm_topk_d2h_ev_ = nullptr; }
     if (lm_route_ev_pool_) { zeEventPoolDestroy(lm_route_ev_pool_); lm_route_ev_pool_ = nullptr; }
@@ -6918,12 +6959,10 @@ void Qwen4Engine::slab_validate_config() {
              "qwen4_qsa_sparse_attn_stage1_i8_slab (rebuild qwen4_ops with kernels/build_all.sh)");
     }
     slab_enabled_ = true;
-    // Host readback of sel_groups and block fetches between topk and attention cannot replay in a recorded graph.
-    use_graph_replay_ = false;
-    partial_commit_graph_ = false;
     std::fprintf(stderr,
                  "[kv-slab] enabled XE_KV_SLAB_TOKENS=%d: packed block=%d B (Hkv=%d), slots/layer=%d, cold blocks/layer=%d, "
-                 "max_seq=%d | eager host-readback prototype, graph replay OFF, short-context guard max_seq<=8192\n",
+                 "max_seq=%d | event-gated M=1 recorded decode graph (eager host-readback fallback when graph replay is off), "
+                 "short-context guard max_seq<=8192\n",
                  slab_tokens_, (int)q4_slab_block_bytes(qsa_hkv_local_), qsa_hkv_local_,
                  slab_tokens_ / kQ4SlabBlockTokens, (max_seq_ + kQ4SlabBlockTokens - 1) / kQ4SlabBlockTokens, max_seq_);
 }
@@ -6939,8 +6978,12 @@ void Qwen4Engine::slab_alloc() {
     if (slab_block_bytes_ % 64 != 0)
         throw std::runtime_error("Fail-closed: KV slab block stride " + std::to_string(slab_block_bytes_) + " is not 64-byte aligned");
     slab_qsa_layers_.clear();
+    slab_layer_index_.assign((size_t)cfg_.num_layers, -1);
     for (int l = layer_begin_; l < layer_end_; ++l) {
-        if (!layers_[(size_t)l].is_linear) slab_qsa_layers_.push_back(l);
+        if (!layers_[(size_t)l].is_linear) {
+            slab_layer_index_[(size_t)l] = (int)slab_qsa_layers_.size();
+            slab_qsa_layers_.push_back(l);
+        }
     }
     if (slab_qsa_layers_.empty()) throw std::runtime_error("Fail-closed: KV slab found no QSA layers");
     const size_t Q = slab_qsa_layers_.size();
@@ -6951,7 +6994,8 @@ void Qwen4Engine::slab_alloc() {
     const size_t v_lin_bytes = (size_t)max_seq_ * (size_t)hkv * (size_t)v_row().data;
     const size_t ks_bytes = (size_t)max_seq_ * (size_t)hkv * (size_t)kv_scale_row();
     const size_t vs_bytes = ks_bytes;
-    const size_t small_host = 64 + (size_t)kQ4SlabSelSlots * sizeof(int) + (size_t)kQ4SlabSelGroups * sizeof(int);
+    const size_t small_host = 64 + (size_t)Q * sizeof(int) +
+                              (size_t)kQ4SlabSelSlots * sizeof(int) + (size_t)kQ4SlabSelGroups * sizeof(int);
     const size_t pinned_need = cold_bytes + k_lin_bytes + v_lin_bytes + ks_bytes + vs_bytes + block + small_host + 4096;
     struct rlimit rl{};
     if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY &&
@@ -6972,7 +7016,7 @@ void Qwen4Engine::slab_alloc() {
             throw std::runtime_error("Fail-closed: KV slab device allocation is not 64-byte aligned for layer " + std::to_string(l));
         slab_dev_[(size_t)l] = dev;
         slab_device_bytes_ += (size_t)slab_slots_ * block;
-        uint8_t* cold = static_cast<uint8_t*>(l0_.alloc_host_cached((size_t)slab_num_groups_ * block, 64));
+        uint8_t* cold = static_cast<uint8_t*>(l0_.alloc_host((size_t)slab_num_groups_ * block, 64));
         if (cold == nullptr || (reinterpret_cast<uintptr_t>(cold) & 63u) != 0)
             throw std::runtime_error("Fail-closed: KV slab cold store is not 64-byte aligned for layer " + std::to_string(l));
         std::memset(cold, 0, (size_t)slab_num_groups_ * block);
@@ -6981,7 +7025,9 @@ void Qwen4Engine::slab_alloc() {
     }
     d_slab_tail_slot_ = l0_.alloc_device(64, 64);
     d_slab_sel_slots_ = l0_.alloc_device((size_t)kQ4SlabSelSlots * sizeof(int), 64);
+    d_slab_tail_slots_ = l0_.alloc_device(Q * sizeof(int), 64);
     h_slab_tail_slot_ = static_cast<int*>(l0_.alloc_host_cached(64, 64));
+    h_slab_tail_slots_ = static_cast<int*>(l0_.alloc_host_cached(Q * sizeof(int), 64));
     h_slab_sel_slots_ = static_cast<int*>(l0_.alloc_host_cached((size_t)kQ4SlabSelSlots * sizeof(int), 64));
     h_slab_sel_groups_ = static_cast<int*>(l0_.alloc_host_cached((size_t)kQ4SlabSelGroups * sizeof(int), 64));
     h_slab_lin_k_ = static_cast<uint8_t*>(l0_.alloc_host_cached(k_lin_bytes, 64));
@@ -6989,25 +7035,63 @@ void Qwen4Engine::slab_alloc() {
     h_slab_lin_ks_ = static_cast<float*>(l0_.alloc_host_cached(ks_bytes, 64));
     h_slab_lin_vs_ = static_cast<float*>(l0_.alloc_host_cached(vs_bytes, 64));
     h_slab_verify_ = static_cast<uint8_t*>(l0_.alloc_host_cached(block, 64));
-    slab_pinned_bytes_ += 64 + (size_t)kQ4SlabSelSlots * sizeof(int) + (size_t)kQ4SlabSelGroups * sizeof(int) +
+    slab_pinned_bytes_ += 64 + (size_t)Q * sizeof(int) +
+                          (size_t)kQ4SlabSelSlots * sizeof(int) + (size_t)kQ4SlabSelGroups * sizeof(int) +
                           k_lin_bytes + v_lin_bytes + ks_bytes + vs_bytes + block;
     std::memset(h_slab_tail_slot_, 0, 64);
+    std::memset(h_slab_tail_slots_, 0, Q * sizeof(int));
     std::memset(h_slab_sel_slots_, 0, (size_t)kQ4SlabSelSlots * sizeof(int));
     std::memset(h_slab_sel_groups_, 0, (size_t)kQ4SlabSelGroups * sizeof(int));
     std::memset(h_slab_verify_, 0, block);
-    for (void* p : {static_cast<void*>(h_slab_tail_slot_), static_cast<void*>(h_slab_sel_slots_),
-                    static_cast<void*>(h_slab_sel_groups_), static_cast<void*>(h_slab_lin_k_),
-                    static_cast<void*>(h_slab_lin_v_), static_cast<void*>(h_slab_lin_ks_),
-                    static_cast<void*>(h_slab_lin_vs_), static_cast<void*>(h_slab_verify_)}) {
+    for (void* p : {static_cast<void*>(h_slab_tail_slot_), static_cast<void*>(h_slab_tail_slots_),
+                    static_cast<void*>(h_slab_sel_slots_), static_cast<void*>(h_slab_sel_groups_),
+                    static_cast<void*>(h_slab_lin_k_), static_cast<void*>(h_slab_lin_v_),
+                    static_cast<void*>(h_slab_lin_ks_), static_cast<void*>(h_slab_lin_vs_),
+                    static_cast<void*>(h_slab_verify_)}) {
         if (p == nullptr || (reinterpret_cast<uintptr_t>(p) & 63u) != 0)
             throw std::runtime_error("Fail-closed: KV slab pinned host allocation is not 64-byte aligned");
     }
+    // Host-visible events with HOST|DEVICE signal/wait scope (Gate 0 event-gated recorded-graph pattern):
+    // per QSA layer one selector-D2H request event and one BCS ready event, plus tail-slot upload ready.
+    {
+        const uint32_t n_ev = (uint32_t)(2 * Q + 1);
+        ze_event_pool_desc_t epd{};
+        epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+        epd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+        epd.count = n_ev;
+        if (zeEventPoolCreate(l0_.context_, &epd, 1, &l0_.device_, &slab_event_pool_) != ZE_RESULT_SUCCESS)
+            throw std::runtime_error("Fail-closed: KV slab could not create host-visible event pool");
+        slab_ev_req_.assign(Q, nullptr);
+        slab_ev_ready_.assign(Q, nullptr);
+        std::vector<ze_event_handle_t> created;
+        created.reserve(n_ev);
+        for (uint32_t i = 0; i < n_ev; ++i) {
+            ze_event_desc_t ed{};
+            ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+            ed.index = i;
+            ed.signal = ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE;
+            ed.wait = ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE;
+            ze_event_handle_t ev = nullptr;
+            if (zeEventCreate(slab_event_pool_, &ed, &ev) != ZE_RESULT_SUCCESS) {
+                for (auto e : created) zeEventDestroy(e);
+                zeEventPoolDestroy(slab_event_pool_);
+                slab_event_pool_ = nullptr;
+                throw std::runtime_error("Fail-closed: KV slab could not create host-visible events");
+            }
+            created.push_back(ev);
+            if (i < (uint32_t)Q) slab_ev_req_[i] = ev;
+            else if (i < (uint32_t)(2 * Q)) slab_ev_ready_[(size_t)i - Q] = ev;
+            else slab_ev_tail_ready_ = ev;
+        }
+    }
     std::fprintf(stderr,
                  "[kv-slab] allocated %zu QSA layers: device slab=%.1f MiB (%d slots x %d B/layer, 64 B aligned), "
-                 "pinned cold store=%.1f MiB (%d blocks x %d B/layer) + pinned staging=%.1f MiB | total device=%.1f MiB\n",
+                 "pinned cold store=%.1f MiB (%d blocks x %d B/layer) + pinned staging=%.1f MiB | total device=%.1f MiB | "
+                 "events=%zu (host-visible HOST|DEVICE)\n",
                  Q, (double)slab_device_bytes_ / 1048576.0, slab_slots_, slab_block_bytes_,
                  (double)(cold_bytes) / 1048576.0, slab_num_groups_, slab_block_bytes_,
-                 (double)(slab_pinned_bytes_ - cold_bytes) / 1048576.0, (double)slab_device_bytes_ / 1048576.0);
+                 (double)(slab_pinned_bytes_ - cold_bytes) / 1048576.0, (double)slab_device_bytes_ / 1048576.0,
+                 (size_t)(2 * Q + 1));
 }
 
 void Qwen4Engine::slab_reset_working_state() {
@@ -7023,21 +7107,41 @@ void Qwen4Engine::slab_ensure_copy_engine() {
     if (!l0_.has_copy_engine() && !l0_.init_copy_engine(1)) {
         throw std::runtime_error("Fail-closed: XE_KV_SLAB_TOKENS requires a Level-Zero copy engine (BCS) for block fetch/flush");
     }
+    if (slab_bcs_cl_ == nullptr) slab_bcs_cl_ = l0_.create_bcs_immediate_list();
 }
 
-void Qwen4Engine::slab_enqueue_copy_ops(int layer_id, const std::vector<Q4SlabCopyOp>& ops) {
+void Qwen4Engine::slab_refresh_bcs_list() {
+    slab_ensure_copy_engine();
+    if (slab_bcs_cl_ != nullptr) {
+        // Engines are idle here (activation/request boundary); drain the old list before replacing it. A fresh
+        // BCS immediate list per activation avoids the steady append slowdown the driver develops on a list whose
+        // commands have been serviced alongside CCS prefill activity for several requests.
+        try { ze_check(zeCommandListHostSynchronize(slab_bcs_cl_, UINT64_MAX), "slab bcs refresh sync"); } catch (...) {}
+        l0_.destroy_bcs_immediate_list(slab_bcs_cl_);
+        slab_bcs_cl_ = nullptr;
+    }
+    slab_bcs_cl_ = l0_.create_bcs_immediate_list();
+}
+
+void Qwen4Engine::slab_enqueue_copy_ops(int layer_id, const std::vector<Q4SlabCopyOp>& ops, ze_event_handle_t final_signal) {
     if (layer_id < 0 || layer_id >= cfg_.num_layers || slab_dev_[(size_t)layer_id] == nullptr)
         throw std::runtime_error("Fail-closed: KV slab copy on non-QSA layer " + std::to_string(layer_id));
+    if (slab_bcs_cl_ == nullptr)
+        throw std::runtime_error("Fail-closed: KV slab copy issued without a slab BCS list");
     uint8_t* dev = static_cast<uint8_t*>(slab_dev_[(size_t)layer_id]);
     uint8_t* cold = slab_cold_[(size_t)layer_id];
     const size_t block = (size_t)slab_block_bytes_;
-    for (const auto& op : ops) {
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const auto& op = ops[i];
         if (op.slot < 0 || op.slot >= slab_slots_ || op.group < 0 || op.group >= slab_num_groups_)
             throw std::runtime_error("Fail-closed: KV slab copy op out of bounds");
+        const ze_event_handle_t sig = (i + 1 == ops.size()) ? final_signal : nullptr;
         if (op.flush) {
-            l0_.d2h_bcs(cold + (size_t)op.group * block, dev + (size_t)op.slot * block, block, nullptr);
+            l0_.copy_bcs_list(slab_bcs_cl_, cold + (size_t)op.group * block,
+                              dev + (size_t)op.slot * block, block, sig);
         } else {
-            l0_.h2d_bcs(dev + (size_t)op.slot * block, cold + (size_t)op.group * block, block, nullptr);
+            l0_.copy_bcs_list(slab_bcs_cl_, dev + (size_t)op.slot * block,
+                              cold + (size_t)op.group * block, block, sig);
         }
     }
 }
@@ -7054,8 +7158,11 @@ int Qwen4Engine::slab_prepare_tail(int layer_id) {
     std::vector<Q4SlabCopyOp> ops;
     const int slot = slab_cache_.prepare_tail(layer_id, group, (pos & 3) == 0, ops, slab_stats_);
     if (!ops.empty()) {
-        slab_enqueue_copy_ops(layer_id, ops);
-        l0_.sync_bcs();
+        l0_.event_host_reset(slab_ev_tail_ready_);
+        slab_enqueue_copy_ops(layer_id, ops, slab_ev_tail_ready_);
+        if (!l0_.event_host_wait(slab_ev_tail_ready_, 10ULL * 1000ULL * 1000ULL * 1000ULL))
+            throw std::runtime_error("Fail-closed: KV slab eager tail-prep BCS timeout");
+        l0_.event_host_reset(slab_ev_tail_ready_);
     }
     h_slab_tail_slot_[0] = slot;
     l0_.h2d(d_slab_tail_slot_, h_slab_tail_slot_, sizeof(int));
@@ -7069,13 +7176,165 @@ std::vector<int> Qwen4Engine::slab_map_selected_and_copy(int layer_id, const int
     std::vector<int> sel_slots((size_t)kQ4SlabSelSlots, -1);
     slab_cache_.map_selected(layer_id, sel_groups, kQ4SlabSelGroups, tail_slot, ops, sel_slots.data(), slab_stats_);
     if (!ops.empty()) {
-        slab_enqueue_copy_ops(layer_id, ops);
-        l0_.sync_bcs();
+        l0_.event_host_reset(slab_ev_tail_ready_);
+        slab_enqueue_copy_ops(layer_id, ops, slab_ev_tail_ready_);
+        if (!l0_.event_host_wait(slab_ev_tail_ready_, 10ULL * 1000ULL * 1000ULL * 1000ULL))
+            throw std::runtime_error("Fail-closed: KV slab eager fetch BCS timeout");
+        l0_.event_host_reset(slab_ev_tail_ready_);
     }
     return sel_slots;
 }
 
+ze_command_list_handle_t Qwen4Engine::get_or_record_slab_m1_graph(int bucket, bool compute_topk) {
+    if (!slab_enabled_)
+        throw std::runtime_error("Fail-closed: slab graph recording requested with slab mode disabled");
+    if (bucket < 2)
+        throw std::runtime_error("Fail-closed: KV slab event-gated graph supports sparse decode bucket >= 2 only (got bucket " +
+                                 std::to_string(bucket) + ")");
+    if (slab_ev_req_.size() != slab_qsa_layers_.size() || slab_ev_ready_.size() != slab_qsa_layers_.size() ||
+        slab_ev_tail_ready_ == nullptr || d_slab_tail_slots_ == nullptr) {
+        throw std::runtime_error("Fail-closed: KV slab events/tail-slot staging are not initialized");
+    }
+    if (slab_graph_poisoned_)
+        throw std::runtime_error("Fail-closed: KV slab event-gated replay is poisoned after a previous failure; restart process");
+    const int s = active_slot_;
+    if (s < 0 || s >= kGraphSlots)
+        throw std::runtime_error("Fail-closed: KV slab graph slot out of range");
+    auto& g = graph_slab_m1_[s][bucket][compute_topk ? 1 : 0];
+    if (g != nullptr) return g;
+    const bool prev_recording = slab_recording_;
+    const bool prev_decode_step = slab_decode_step_;
+    const int prev_step_pos = slab_step_pos_;
+    slab_recording_ = true;
+    slab_decode_step_ = true;
+    ze_command_list_handle_t cl = nullptr;
+    try {
+        cl = l0_.begin_record();
+        enqueue_step_body(1, bucket, /*compute_lm_head=*/true, /*is_verify=*/false, compute_topk);
+        l0_.end_record(cl);
+    } catch (...) {
+        l0_.abort_record();
+        if (cl != nullptr) {
+            try { l0_.destroy_recorded(cl); } catch (...) {}
+        }
+        slab_recording_ = prev_recording;
+        slab_decode_step_ = prev_decode_step;
+        slab_step_pos_ = prev_step_pos;
+        throw;
+    }
+    slab_recording_ = prev_recording;
+    slab_decode_step_ = prev_decode_step;
+    slab_step_pos_ = prev_step_pos;
+    g = cl;
+    ++slab_graph_records_;
+    std::fprintf(stderr,
+                 "[kv-slab] recorded event-gated M=1 decode graph (slot=%d bucket=%d topk=%d) total_records=%d\n",
+                 s, bucket, compute_topk ? 1 : 0, slab_graph_records_);
+    return cl;
+}
+
+void Qwen4Engine::slab_run_recorded_m1_graph(ze_command_list_handle_t cl, int pos, bool topk) {
+    (void)topk;
+    if (!slab_enabled_ || !slab_active_ || !slab_decode_step_ || cl == nullptr)
+        throw std::runtime_error("Fail-closed: KV slab recorded graph executed in invalid state");
+    if (slab_graph_poisoned_)
+        throw std::runtime_error("Fail-closed: KV slab event-gated replay is poisoned after a previous failure; restart process");
+    if (!l0_.has_copy_engine())
+        throw std::runtime_error("Fail-closed: KV slab recorded graph requires a BCS copy engine");
+    const size_t Q = slab_qsa_layers_.size();
+    if (slab_ev_req_.size() != Q || slab_ev_ready_.size() != Q || slab_ev_tail_ready_ == nullptr)
+        throw std::runtime_error("Fail-closed: KV slab event state is incomplete");
+    if (pos < 0 || pos >= max_seq_ || (pos >> 2) >= slab_num_groups_)
+        throw std::runtime_error("Fail-closed: KV slab recorded decode position out of range");
+
+    constexpr uint64_t kSlabEventTimeoutNs = 10ULL * 1000ULL * 1000ULL * 1000ULL; // 10 s deadlock guard per layer
+    if (slab_bcs_cl_ == nullptr)
+        throw std::runtime_error("Fail-closed: KV slab recorded graph has no slab BCS list");
+    std::vector<int> tail_slots(Q, -1);
+    std::vector<Q4SlabCopyOp> ops;
+    ops.reserve(1024);
+    std::vector<int> sel_slots((size_t)kQ4SlabSelSlots, -1);
+    try {
+        l0_.drain_deferred();
+        // Both engines are idle after the previous token's final queue sync (the last BCS copy signalled
+        // the last ready event the graph waited on), so all events can be reset safely before resubmission.
+        for (size_t q = 0; q < Q; ++q) {
+            l0_.event_host_reset(slab_ev_req_[q]);
+            l0_.event_host_reset(slab_ev_ready_[q]);
+        }
+        l0_.event_host_reset(slab_ev_tail_ready_);
+
+        // Tail slots for every QSA layer are prepared by the host before graph submission. BCS ops for
+        // evicted dirty victims / missing partial blocks run first, then one tail-slot array H2D copy
+        // signals tail_ready; the recorded graph waits on tail_ready before its first QSA store kernel.
+        const int group = pos >> 2;
+        const bool fresh_group = (pos & 3) == 0;
+        for (size_t q = 0; q < Q; ++q) {
+            const int layer = slab_qsa_layers_[q];
+            ops.clear();
+            const int slot = slab_cache_.prepare_tail(layer, group, fresh_group, ops, slab_stats_);
+            if (!ops.empty()) slab_enqueue_copy_ops(layer, ops);
+            tail_slots[q] = slot;
+            h_slab_tail_slots_[q] = slot;
+        }
+        slab_host_dma_fence();
+        l0_.copy_bcs_list(slab_bcs_cl_, d_slab_tail_slots_, h_slab_tail_slots_, Q * sizeof(int),
+                          slab_ev_tail_ready_);
+
+        l0_.submit_recorded(cl);
+
+        const int complete_groups = (pos + 1) >> 2;
+        for (size_t q = 0; q < Q; ++q) {
+            if (!l0_.event_host_wait(slab_ev_req_[q], kSlabEventTimeoutNs)) {
+                throw std::runtime_error("Fail-closed: KV slab graph request-event timeout at layer " +
+                                         std::to_string(slab_qsa_layers_[q]) + " pos=" + std::to_string(pos));
+            }
+            for (int i = 0; i < kQ4SlabSelGroups; ++i) {
+                const int g = h_slab_sel_groups_[i];
+                if (g != -1 && (g < 0 || g >= complete_groups || g >= slab_num_groups_)) {
+                    throw std::runtime_error("Fail-closed: KV slab sel_groups out of range at layer " +
+                                             std::to_string(slab_qsa_layers_[q]) + " index " + std::to_string(i) +
+                                             " (group " + std::to_string(g) + ", complete " +
+                                             std::to_string(complete_groups) + ")");
+                }
+            }
+            const int layer = slab_qsa_layers_[q];
+            const int tail_slot = tail_slots[q];
+            ops.clear();
+            std::fill(sel_slots.begin(), sel_slots.end(), -1);
+            slab_cache_.map_selected(layer, h_slab_sel_groups_, kQ4SlabSelGroups, tail_slot, ops,
+                                     sel_slots.data(), slab_stats_);
+            std::memcpy(h_slab_sel_slots_, sel_slots.data(), (size_t)kQ4SlabSelSlots * sizeof(int));
+            slab_host_dma_fence();
+            if (!ops.empty()) slab_enqueue_copy_ops(layer, ops);
+            // Last BCS copy for this layer signals ready; the recorded graph waits on ready before attention.
+            l0_.copy_bcs_list(slab_bcs_cl_, d_slab_sel_slots_, h_slab_sel_slots_,
+                              (size_t)kQ4SlabSelSlots * sizeof(int), slab_ev_ready_[q]);
+        }
+        l0_.sync_queue();
+    } catch (...) {
+        slab_graph_poisoned_ = true;
+        // Unblock any recorded wait still pending so the replay queue can drain before failing closed.
+        for (auto ev : slab_ev_ready_) {
+            if (ev) zeEventHostSignal(ev);
+        }
+        try { l0_.sync_queue(); } catch (...) { l0_.dma_fault_poisoned_ = true; }
+        try { if (slab_bcs_cl_) ze_check(zeCommandListHostSynchronize(slab_bcs_cl_, UINT64_MAX), "slab bcs drain"); }
+        catch (...) { l0_.dma_fault_poisoned_ = true; }
+        throw;
+    }
+
+    for (size_t q = 0; q < Q; ++q) {
+        slab_cache_.mark_tail_written(slab_qsa_layers_[q], tail_slots[q], slab_stats_);
+    }
+    slab_valid_tokens_ = std::max(slab_valid_tokens_, pos + 1);
+    ++slab_stats_.decode_tokens;
+    std::fprintf(stderr, "[kv-slab] tok pos=%d graph=1 records=%d %s\n",
+                 pos, slab_graph_records_, slab_stats_.summary().c_str());
+}
+
 void Qwen4Engine::slab_activate_from_full_kv(int valid_tokens) {
+    const auto t_activate0 = std::chrono::steady_clock::now();
     if (!slab_enabled_ || slab_active_)
         throw std::runtime_error("Fail-closed: KV slab activation in invalid state");
     if (valid_tokens <= 0 || valid_tokens > max_seq_)
@@ -7083,6 +7342,14 @@ void Qwen4Engine::slab_activate_from_full_kv(int valid_tokens) {
     slab_ensure_copy_engine();
     l0_.drain_deferred();
     l0_.sync();
+    if (slab_ev_tail_ready_ != nullptr) {
+        for (size_t q = 0; q < slab_qsa_layers_.size(); ++q) {
+            l0_.event_host_reset(slab_ev_req_[q]);
+            l0_.event_host_reset(slab_ev_ready_[q]);
+        }
+        l0_.event_host_reset(slab_ev_tail_ready_);
+    }
+    slab_refresh_bcs_list();
     const int hkv = qsa_hkv_local_;
     const size_t block = (size_t)slab_block_bytes_;
     const int ng = (valid_tokens + kQ4SlabBlockTokens - 1) / kQ4SlabBlockTokens;
@@ -7090,6 +7357,8 @@ void Qwen4Engine::slab_activate_from_full_kv(int valid_tokens) {
         throw std::runtime_error("Fail-closed: KV slab spill group count exceeds cold store");
     slab_cache_.reset_all();
     uint64_t pack_blocks = 0;
+    std::vector<Q4SlabCopyOp> ops;
+    ops.reserve(1024);
     for (int l : slab_qsa_layers_) {
         auto& lw = layers_[(size_t)l];
         const size_t kbytes = (size_t)valid_tokens * (size_t)hkv * k_row().data;
@@ -7110,14 +7379,21 @@ void Qwen4Engine::slab_activate_from_full_kv(int valid_tokens) {
                                h_slab_lin_ks_, h_slab_lin_vs_, (size_t)max_seq_);
             ++pack_blocks;
         }
-        std::vector<Q4SlabCopyOp> ops;
+        ops.clear();
         const int first = std::max(0, ng - slab_slots_);
         slab_cache_.load_hot(l, first, ng, ops, slab_stats_);
-        for (const auto& op : ops) {
-            l0_.h2d_bcs(static_cast<uint8_t*>(slab_dev_[(size_t)l]) + (size_t)op.slot * block,
-                        cold + (size_t)op.group * block, block, nullptr);
+        if (ops.empty()) throw std::runtime_error("Fail-closed: KV slab activation loaded no hot blocks");
+        for (size_t oi = 0; oi < ops.size(); ++oi) {
+            const auto& op = ops[oi];
+            const bool last_copy = (oi + 1 == ops.size());
+            l0_.copy_bcs_list(slab_bcs_cl_,
+                              static_cast<uint8_t*>(slab_dev_[(size_t)l]) + (size_t)op.slot * block,
+                              cold + (size_t)op.group * block, block,
+                              last_copy ? slab_ev_tail_ready_ : nullptr);
         }
-        l0_.sync_bcs();
+        if (!l0_.event_host_wait(slab_ev_tail_ready_, 10ULL * 1000ULL * 1000ULL * 1000ULL))
+            throw std::runtime_error("Fail-closed: KV slab activation fetch timeout");
+        l0_.event_host_reset(slab_ev_tail_ready_);
         // Byte-exact fetch/spill self-check on the tail block of every layer.
         const int vg = ng - 1;
         const int vslot = slab_cache_.slot_for_group(l, vg);
@@ -7135,12 +7411,14 @@ void Qwen4Engine::slab_activate_from_full_kv(int valid_tokens) {
     slab_active_ = true;
     slab_valid_tokens_ = valid_tokens;
     ++slab_stats_.activations;
+    const double act_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_activate0).count();
     std::fprintf(stderr,
                  "[kv-slab] activated: spilled full KV tokens=%d (%llu blocks x %zu layers) into packed cold store, "
-                 "loaded hottest tail blocks per layer, fetch byte-exact check PASS (%llu checks, %llu failures) | %s\n",
+                 "loaded hottest tail blocks per layer, fetch byte-exact check PASS (%llu checks, %llu failures) "
+                 "activation_ms=%.2f fresh_bcs_list | %s\n",
                  valid_tokens, (unsigned long long)pack_blocks, slab_qsa_layers_.size(),
                  (unsigned long long)slab_stats_.fetch_exact_checks,
-                 (unsigned long long)slab_stats_.fetch_exact_failures, slab_stats_.summary().c_str());
+                 (unsigned long long)slab_stats_.fetch_exact_failures, act_ms, slab_stats_.summary().c_str());
 }
 
 void Qwen4Engine::slab_export_to_linear() {
@@ -7164,7 +7442,11 @@ void Qwen4Engine::slab_export_to_linear() {
             any_ops = true;
         }
     }
-    if (any_ops) l0_.sync_bcs();
+    if (any_ops) {
+        if (slab_bcs_cl_ == nullptr)
+            throw std::runtime_error("Fail-closed: KV slab export has no slab BCS list");
+        ze_check(zeCommandListHostSynchronize(slab_bcs_cl_, UINT64_MAX), "slab export bcs sync");
+    }
     uint64_t export_blocks = 0;
     for (int l : slab_qsa_layers_) {
         auto& lw = layers_[(size_t)l];
@@ -7233,7 +7515,7 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                                  std::to_string(layer_id) + ", M=" + std::to_string(M) + ", bucket=" + std::to_string(bucket) + ")");
     }
     int slab_tail_slot = -1;
-    if (slab_call) slab_tail_slot = slab_prepare_tail(layer_id);
+    if (slab_call && !slab_recording_) slab_tail_slot = slab_prepare_tail(layer_id);
     const float scale = 1.0f / std::sqrt((float)D);
     const bool qsa_qhoist = env_flag_default_on("XE_QSA_QHOIST") && l0_.arch_tag_ == "acm_g10" &&
                             k_qsa_xmx_pre_v2_i8_qh_ != nullptr;
@@ -7340,10 +7622,20 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         } else if (kv_sym(Q4KvQuant::Int8)) {
             static const bool no_qkv_i8_v2 = env_flag_on("XE_NO_QKV_I8_V2");
             if (slab_call) {
-                l0_.launch(k_qkv_gate_rope_i8_v2_slab_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 16, 1, 1,
-                           d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
-                           d_q_, d_gate_, slab_dev_[(size_t)layer_id], d_slab_tail_slot_, Hq, Hkv, cfg_.rms_norm_eps);
-                slab_cache_.mark_tail_written(layer_id, slab_tail_slot, slab_stats_);
+                if (slab_recording_) {
+                    const int qidx = slab_layer_index_[(size_t)layer_id];
+                    if (qidx < 0 || qidx >= (int)slab_qsa_layers_.size())
+                        throw std::runtime_error("Fail-closed: KV slab layer index missing during graph recording");
+                    l0_.launch(k_qkv_gate_rope_i8_v2_slab_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 16, 1, 1,
+                               d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
+                               d_q_, d_gate_, slab_dev_[(size_t)layer_id],
+                               static_cast<int*>(d_slab_tail_slots_) + qidx, Hq, Hkv, cfg_.rms_norm_eps);
+                } else {
+                    l0_.launch(k_qkv_gate_rope_i8_v2_slab_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 16, 1, 1,
+                               d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
+                               d_q_, d_gate_, slab_dev_[(size_t)layer_id], d_slab_tail_slot_, Hq, Hkv, cfg_.rms_norm_eps);
+                    slab_cache_.mark_tail_written(layer_id, slab_tail_slot, slab_stats_);
+                }
             } else if (k_qkv_gate_rope_i8_v2_ != nullptr && !no_qkv_i8_v2) {
                 l0_.launch(k_qkv_gate_rope_i8_v2_, (uint32_t)(M >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)M, 1,
                            M >= 16 ? 128 : 16, 1, 1,
@@ -7589,28 +7881,47 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         } else {
             int sp_splits = std::min(num_splits, 64);
             if (slab_call) {
-                // Naive eager slab path: read the top-512 group selections back after the selector kernel
-                // (one host sync per QSA layer), map groups -> slab slots, fetch misses / flush dirty victims
-                // once on BCS, upload sel_slots[513], then launch the slab sparse attention kernel.
-                l0_.drain_deferred();
-                l0_.d2h(h_slab_sel_groups_, d_idx_sel_, (size_t)kQ4SlabSelGroups * sizeof(int));
-                l0_.sync();
-                const int complete_groups = (slab_step_pos_ + 1) >> 2;
-                for (int i = 0; i < kQ4SlabSelGroups; ++i) {
-                    const int g = h_slab_sel_groups_[i];
-                    if (g != -1 && (g < 0 || g >= complete_groups || g >= slab_num_groups_)) {
-                        throw std::runtime_error("Fail-closed: KV slab sel_groups out of range at index " +
-                                                 std::to_string(i) + " (group " + std::to_string(g) +
-                                                 ", complete " + std::to_string(complete_groups) + ")");
+                if (slab_recording_) {
+                    const int qidx = slab_layer_index_[(size_t)layer_id];
+                    if (qidx < 0 || qidx >= (int)slab_qsa_layers_.size() ||
+                        slab_ev_req_.size() != slab_qsa_layers_.size() ||
+                        slab_ev_ready_.size() != slab_qsa_layers_.size()) {
+                        throw std::runtime_error("Fail-closed: KV slab event state missing during graph recording");
                     }
-                }
-                std::vector<int> sel_slots = slab_map_selected_and_copy(layer_id, h_slab_sel_groups_, slab_tail_slot);
-                std::memcpy(h_slab_sel_slots_, sel_slots.data(), (size_t)kQ4SlabSelSlots * sizeof(int));
-                l0_.h2d(d_slab_sel_slots_, h_slab_sel_slots_, (size_t)kQ4SlabSelSlots * sizeof(int));
-                for (int hb = 0; hb < gqa; hb += 8) {
-                    l0_.launch(k_qsa_sparse_s1_i8_slab_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M, 128, 1, 1,
-                               d_q_, slab_dev_[(size_t)layer_id], d_slab_sel_slots_, positions,
-                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                    // Event-gated recorded graph: selector D2H copy signals host-visible request event;
+                    // recorded wait on ready gates the slab attention until host BCS fetches + sel_slots upload.
+                    l0_.d2h_signal(h_slab_sel_groups_, d_idx_sel_, (size_t)kQ4SlabSelGroups * sizeof(int),
+                                   slab_ev_req_[(size_t)qidx]);
+                    l0_.ccs_wait(slab_ev_ready_[(size_t)qidx]);
+                    for (int hb = 0; hb < gqa; hb += 8) {
+                        l0_.launch(k_qsa_sparse_s1_i8_slab_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M, 128, 1, 1,
+                                   d_q_, slab_dev_[(size_t)layer_id], d_slab_sel_slots_, positions,
+                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                    }
+                } else {
+                    // Eager fallback (--no-graph / XE_SERVE_PROFILE=1): read the top-512 group selections
+                    // back after the selector kernel, map groups -> slab slots, fetch misses / flush dirty
+                    // victims once on BCS, upload sel_slots[513], then launch the slab attention kernel.
+                    l0_.drain_deferred();
+                    l0_.d2h(h_slab_sel_groups_, d_idx_sel_, (size_t)kQ4SlabSelGroups * sizeof(int));
+                    l0_.sync();
+                    const int complete_groups = (slab_step_pos_ + 1) >> 2;
+                    for (int i = 0; i < kQ4SlabSelGroups; ++i) {
+                        const int g = h_slab_sel_groups_[i];
+                        if (g != -1 && (g < 0 || g >= complete_groups || g >= slab_num_groups_)) {
+                            throw std::runtime_error("Fail-closed: KV slab sel_groups out of range at index " +
+                                                     std::to_string(i) + " (group " + std::to_string(g) +
+                                                     ", complete " + std::to_string(complete_groups) + ")");
+                        }
+                    }
+                    std::vector<int> sel_slots = slab_map_selected_and_copy(layer_id, h_slab_sel_groups_, slab_tail_slot);
+                    std::memcpy(h_slab_sel_slots_, sel_slots.data(), (size_t)kQ4SlabSelSlots * sizeof(int));
+                    l0_.h2d(d_slab_sel_slots_, h_slab_sel_slots_, (size_t)kQ4SlabSelSlots * sizeof(int));
+                    for (int hb = 0; hb < gqa; hb += 8) {
+                        l0_.launch(k_qsa_sparse_s1_i8_slab_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M, 128, 1, 1,
+                                   d_q_, slab_dev_[(size_t)layer_id], d_slab_sel_slots_, positions,
+                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                    }
                 }
             } else {
                 for (int hb = 0; hb < gqa; hb += 8) {
@@ -12573,6 +12884,13 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
         }
     }
 
+    if (slab_recording_ && slab_enabled_) {
+        if (slab_ev_tail_ready_ == nullptr)
+            throw std::runtime_error("Fail-closed: KV slab recorded graph recorded without tail-ready event");
+        // Host submits the per-layer tail-slot array (after any tail-prep BCS copies) signalling this event.
+        l0_.ccs_wait(slab_ev_tail_ready_);
+    }
+
     int commit_flag = is_verify ? 0 : 1;
     int save_flag   = is_verify ? 1 : 0;
     const bool exact_m1 = q4_verify_exact_m1(is_verify, M);
@@ -13048,6 +13366,28 @@ void Qwen4Engine::warmup_graphs(int max_verify_m, bool include_topk) {
     const bool replay_commit = commit_graph_replay_ok();
     if ((!replay_steps && !replay_commit) || l0_.ts_enabled_) return;
     if (env_flag_on("XE_NO_WARMUP_GRAPHS")) return;
+    if (slab_enabled_) {
+        // Event-gated slab M=1 decode graphs are generic (slab pointers, event handles and per-layer tail
+        // slot buffers are fixed), so pre-record the sparse bucket (2 covers max_seq <= 8192) once here.
+        if (!replay_steps) return;
+        auto ts0 = std::chrono::steady_clock::now();
+        int n_rec = 0;
+        if (max_seq_ > cfg_.qsa_index().first_sparse_pos()) {
+            get_or_record_slab_m1_graph(2, false);
+            ++n_rec;
+            if (include_topk) {
+                get_or_record_slab_m1_graph(2, true);
+                ++n_rec;
+            }
+        }
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+        if (tp_rank_ == 0) {
+            std::fprintf(stderr,
+                         "[kv-slab] Pre-recorded %d event-gated M=1 decode graph(s) (bucket=2, topk=%s) in %.1f ms\n",
+                         n_rec, include_topk ? "0+1" : "0", ms);
+        }
+        return;
+    }
     auto t0 = std::chrono::steady_clock::now();
     const bool topk_greedy = (tp_size_ > 1);
     const int max_m = std::clamp(max_verify_m, 1, std::min(max_decode_batch_, kMaxSingleVerifyM));
@@ -13191,6 +13531,26 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
     // TP ranks always compute their local top-64: the group merges them for the argmax.
     const bool topk = compute_topk || tp_size_ > 1;
 
+    if (slab_enabled_ && slab_decode_step_ && use_graph_replay_ && !mrope_step_active_ &&
+        !l0_.ts_enabled_ && compute_lm_head && M == 1 && !is_verify) {
+        try {
+            if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+            ze_command_list_handle_t slab_cl = get_or_record_slab_m1_graph(bucket, topk);
+            slab_run_recorded_m1_graph(slab_cl, pos0, topk);
+            ue_finish_forward(M, is_verify);
+            topk_ready_ = topk;
+            if (out_next_tokens) out_next_tokens[0] = h_out_tok_[0];
+            if (dump_last_logits != nullptr) {
+                l0_.d2h(ensure_logits_d2h_stage((size_t)cfg_.vocab_size), d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
+                l0_.sync();
+                std::memcpy(dump_last_logits, logits_d2h_stage_.get(), (size_t)cfg_.vocab_size * sizeof(float));
+            }
+            return;
+        } catch (...) {
+            recover_step_on_error(true);
+            throw;
+        }
+    }
     if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && compute_lm_head && M == 1 && !is_verify) {
         try {
             if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
