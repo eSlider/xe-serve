@@ -4903,7 +4903,8 @@ static int run_qwen4_session(EngineT& engine,
                              xe2::Q4LiveSlotState* live_state = nullptr,
                              Qwen4PromptVision* vision = nullptr,
                              int system_prefix_tokens = 0,
-                             int prefill_layer_slice = 0) {
+                             int prefill_layer_slice = 0,
+                             xe2::Q4SlabSnapshot* inprocess_snapshot = nullptr) {
     if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) mtp_k = 0;
     const bool use_mtp_early = (mtp_k > 0 && engine.cfg_.has_mtp);
     const std::span<const xe2::Qwen4ImageKey> image_keys = vision ? std::span<const xe2::Qwen4ImageKey>(vision->keys)
@@ -4917,14 +4918,15 @@ static int run_qwen4_session(EngineT& engine,
     const std::string slab_snap_load_path = slab_snap_load_env ? slab_snap_load_env : "";
     const bool slab_snap_export = !slab_snap_export_path.empty();
     const bool slab_snap_load = !slab_snap_load_path.empty();
-    if (slab_snap_export && slab_snap_load) {
-        throw std::runtime_error("Fail-closed: set only one of XE_KV_SLAB_SNAPSHOT_EXPORT / XE_KV_SLAB_SNAPSHOT_LOAD");
+    const bool slab_inprocess_load = (inprocess_snapshot != nullptr);
+    if ((int)slab_snap_export + (int)slab_snap_load + (int)slab_inprocess_load > 1) {
+        throw std::runtime_error("Fail-closed: snapshot export/load/in-process sources are mutually exclusive");
     }
-    if (slab_snap_export || slab_snap_load) {
+    if (slab_snap_export || slab_snap_load || slab_inprocess_load) {
         if constexpr (!std::is_same_v<EngineT, xe2::Qwen4Engine>) {
             throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff supports single-GPU Qwen4Engine only");
         }
-        if (pc_on) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff requires --no-prefix-cache (snapshot file is the prefix state)");
+        if (pc_on) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff requires --no-prefix-cache (snapshot state is the prefix state)");
         if (use_mtp_early || mtp_k > 0) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support MTP (pass --no-mtp)");
         if (io.structured != nullptr) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support structured output");
         if (io.thinking_budget) throw std::runtime_error("Fail-closed: Q4SL131K snapshot handoff does not support thinking budget");
@@ -5010,14 +5012,21 @@ static int run_qwen4_session(EngineT& engine,
     int pos = cached_tokens;
     int first_tok = 0;
     bool slab_snapshot_loaded = false;
-    if (slab_snap_load) {
+    if (slab_snap_load || slab_inprocess_load) {
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
             if (!engine.slab_enabled_ || !engine.slab_long_context_) {
-                throw std::runtime_error("Fail-closed: XE_KV_SLAB_SNAPSHOT_LOAD requires XE_KV_SLAB_TOKENS=32768 at --max-seq 131072");
+                throw std::runtime_error("Fail-closed: Q4SL131K snapshot decode requires XE_KV_SLAB_TOKENS=32768 at --max-seq 131072");
             }
             const auto t_load0 = std::chrono::steady_clock::now();
-            xe2::Q4SlabSnapshot snap = xe2::load_q4_slab_snapshot(slab_snap_load_path);
+            std::optional<xe2::Q4SlabSnapshot> file_snapshot;
+            const xe2::Q4SlabSnapshot* snap_ptr = inprocess_snapshot;
+            if (slab_snap_load) {
+                file_snapshot = xe2::load_q4_slab_snapshot(slab_snap_load_path);
+                snap_ptr = &*file_snapshot;
+            }
+            if (snap_ptr == nullptr) throw std::runtime_error("Fail-closed: Q4SL131K snapshot source is missing");
             const auto t_load1 = std::chrono::steady_clock::now();
+            const xe2::Q4SlabSnapshot& snap = *snap_ptr;
             if (snap.max_seq != engine.max_seq_ ||
                 snap.num_layers != engine.cfg_.num_layers ||
                 snap.state_layers != engine.total_state_layers() ||
@@ -5083,19 +5092,28 @@ static int run_qwen4_session(EngineT& engine,
                 first_tok = sampler.sample_one(snap.prefill_logits.data(), vocab_size, sp);
             }
             const auto t_sample1 = std::chrono::steady_clock::now();
-            // Release the multi-GiB host snapshot before decode starts.
-            snap.snap = xe2::Q4RankSnapshot{};
-            snap.prefill_logits.clear();
-            snap.prefill_logits.shrink_to_fit();
-            snap.tokens.clear();
-            snap.tokens.shrink_to_fit();
+            if (!slab_inprocess_load && file_snapshot) {
+                // Release the multi-GiB file-loaded snapshot before decode; the in-process manager
+                // keeps its cached snapshot in host RAM for repeated requests.
+                file_snapshot->snap = xe2::Q4RankSnapshot{};
+                file_snapshot->prefill_logits.clear();
+                file_snapshot->prefill_logits.shrink_to_fit();
+                file_snapshot->tokens.clear();
+                file_snapshot->tokens.shrink_to_fit();
+            }
             const double ms_read = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
             const double ms_restore = std::chrono::duration<double, std::milli>(t_restore1 - t_load1).count();
             const double ms_sample = std::chrono::duration<double, std::milli>(t_sample1 - t_restore1).count();
             const double ms_total = std::chrono::duration<double, std::milli>(t_sample1 - t_load0).count();
-            std::fprintf(stderr,
-                         "[kv-slab] snapshot loaded '%s': tokens=%d read=%.1f restore+pack/hotload=%.1f first-token-sample=%.1f total=%.1f ms\n",
-                         slab_snap_load_path.c_str(), n_prompt, ms_read, ms_restore, ms_sample, ms_total);
+            if (slab_inprocess_load) {
+                std::fprintf(stderr,
+                             "[kv-slab] in-process snapshot restored: tokens=%d restore+pack/hotload=%.1f first-token-sample=%.1f total=%.1f ms\n",
+                             n_prompt, ms_restore, ms_sample, ms_total);
+            } else {
+                std::fprintf(stderr,
+                             "[kv-slab] snapshot loaded '%s': tokens=%d read=%.1f restore+pack/hotload=%.1f first-token-sample=%.1f total=%.1f ms\n",
+                             slab_snap_load_path.c_str(), n_prompt, ms_read, ms_restore, ms_sample, ms_total);
+            }
             slab_snapshot_loaded = true;
             pos = n_prompt;
             cached_tokens = n_prompt;
@@ -6478,6 +6496,296 @@ static int run_qwen4_any(EngineT& engine, xe2::Qwen4DFlash2Drafter* dflash, int 
                              dump_logits_path, io, prefix_cache, live_state, vision, system_prefix_tokens,
                              prefill_layer_slice);
 }
+
+// ---------------------------------------------------------------------------
+// Prototype in-process 131K prefill -> slab decode handoff (XE_KV_SLAB_INPROCESS=1).
+// Baseline prefill engine (partial MoE + full linear KV) prefills and captures a
+// Q4RankSnapshot directly into host memory; that engine and its L0Runtime are then
+// destroyed (releasing all device/host allocations), and a fresh slab engine
+// (all256 resident + slab32K, no linear KV) is constructed, restores the in-memory
+// snapshot, and decodes with the event-gated recorded graph. No disk snapshot file
+// or pre-exported snapshot is required.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct Qwen4HandoffEnvGuard {
+    std::string name;
+    bool had = false;
+    std::string old_value;
+    Qwen4HandoffEnvGuard(const char* n, const char* value) : name(n) {
+        const char* cur = std::getenv(n);
+        had = cur != nullptr;
+        if (had) old_value = cur;
+        if (value == nullptr) ::unsetenv(n);
+        else ::setenv(n, value, 1);
+    }
+    ~Qwen4HandoffEnvGuard() {
+        if (had) ::setenv(name.c_str(), old_value.c_str(), 1);
+        else ::unsetenv(name.c_str());
+    }
+    Qwen4HandoffEnvGuard(const Qwen4HandoffEnvGuard&) = delete;
+    Qwen4HandoffEnvGuard& operator=(const Qwen4HandoffEnvGuard&) = delete;
+};
+
+static std::shared_ptr<xe2::Q4SlabSnapshot> qwen4_inprocess_prefill_capture(
+        xe2::Qwen4Engine& engine, const std::vector<int>& prompt, int prefill_chunk,
+        const SessionIO& io, double& prefill_ms_out, double& capture_ms_out) {
+    if (!xe2::structured_spec_allowed(io.structured)) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS does not support structured output");
+    }
+    if (engine.slab_enabled_) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prefill capture requires the baseline prefill engine");
+    }
+    if (engine.cfg_.has_mtp) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS requires --no-mtp (no MTP weights/state)");
+    }
+    const int n_prompt = (int)prompt.size();
+    const int first_sparse_pos = engine.cfg_.qsa_index().first_sparse_pos();
+    if (n_prompt <= 0 || n_prompt >= engine.max_seq_) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prompt length out of range (got " +
+                                 std::to_string(n_prompt) + ", max_seq " + std::to_string(engine.max_seq_) + ")");
+    }
+    if (n_prompt < first_sparse_pos) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prompt is too short for sparse slab decode (" +
+                                 std::to_string(n_prompt) + " < first sparse pos " + std::to_string(first_sparse_pos) + ")");
+    }
+    const int vocab_size = engine.cfg_.vocab_size;
+    if (prefill_chunk <= 0) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS requires prefill_chunk > 0");
+
+    engine.reset_state();
+    std::vector<float> logits_host((size_t)vocab_size, 0.0f);
+    std::vector<int> positions_buf(std::max(prefill_chunk, 16));
+    int pos = 0;
+    xe2::host_profile_reset();
+    const auto t_pre0 = std::chrono::steady_clock::now();
+
+    // Same prefill order as the baseline session (layer-major when available, chunked fallback).
+    while (pos < n_prompt) {
+        if (io.should_abort()) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prefill aborted by client");
+        if (engine.can_layer_major_prefill()) {
+            const int lm_n = n_prompt - pos;
+            int lm_out_tok = 0;
+            const int lm_done = engine.forward_prefill_layer_major(
+                &prompt[(size_t)pos], pos, lm_n, prefill_chunk, &lm_out_tok,
+                /*compute_lm_head=*/true, logits_host.data(), /*compute_topk=*/false,
+                io.abort_probe, /*feed_mtp=*/false);
+            if (lm_done > 0) {
+                pos += lm_done;
+                if (pos < n_prompt) continue;
+                break;
+            }
+        }
+        const int chunk = std::min(prefill_chunk, n_prompt - pos);
+        if (chunk <= 0) throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS invalid prefill chunk");
+        const bool is_last = (pos + chunk == n_prompt);
+        for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
+        if (!is_last) {
+            const int next_pos = pos + chunk;
+            const int next_chunk = std::min(prefill_chunk, n_prompt - next_pos);
+            if (next_chunk > 16) engine.set_next_prefill_hint(prompt.data(), n_prompt, next_pos, next_chunk);
+        }
+        int out_tok = 0;
+        engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk,
+                             is_last ? &out_tok : nullptr, /*compute_lm_head=*/is_last,
+                             is_last ? logits_host.data() : nullptr,
+                             /*is_verify=*/false, /*compute_topk=*/false);
+        pos += chunk;
+    }
+    const auto t_pre1 = std::chrono::steady_clock::now();
+    xe2::host_profile_report("prefill");
+    prefill_ms_out = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+
+    const auto t_cap0 = std::chrono::steady_clock::now();
+    auto out = std::make_shared<xe2::Q4SlabSnapshot>();
+    out->max_seq = engine.max_seq_;
+    out->num_layers = engine.cfg_.num_layers;
+    out->state_layers = engine.total_state_layers();
+    out->hidden_size = engine.cfg_.hidden_size;
+    out->head_dim = engine.cfg_.head_dim;
+    out->num_kv_heads = engine.cfg_.num_kv_heads;
+    out->vocab_size = vocab_size;
+    out->gdn_state_dtype = engine.gdn_state_dtype_;
+    out->kv_k_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.k_quant);
+    out->kv_v_quant_wire = xe2::q4_kv_quant_wire(engine.kv_layout_.v_quant);
+    out->has_mtp = false;
+    out->token_count = n_prompt;
+    out->tokens.assign(prompt.begin(), prompt.end());
+    out->prefill_logits = std::move(logits_host);
+    out->snap = engine.capture_rank_snapshot(n_prompt, /*include_mtp=*/false);
+    if (out->snap.len != n_prompt || out->snap.has_mtp) {
+        throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS captured snapshot length/MTP mismatch");
+    }
+    const auto t_cap1 = std::chrono::steady_clock::now();
+    capture_ms_out = std::chrono::duration<double, std::milli>(t_cap1 - t_cap0).count();
+    std::fprintf(stderr,
+                 "[kv-slab] in-process prefill captured snapshot in host memory: tokens=%d prefill_ms=%.1f capture_ms=%.1f snap_bytes=%zu logits=%d\n",
+                 n_prompt, prefill_ms_out, capture_ms_out, out->snap.bytes(), vocab_size);
+    return out;
+}
+
+class Qwen4InprocessHandoff {
+public:
+    struct Config {
+        int device_idx = 0;
+        bool force_spirv = false;
+        std::string kernel_dir;
+        std::string model_dir;
+        std::string ngram_table_path;
+        int max_seq = 131072;
+        int chunk = 2048;
+        int req_decode_batch = 8;
+        bool kv_unified = false;
+        size_t kv_pool_bytes = 0;
+        bool no_graph = false;
+        int slab_tokens = 32768;
+        xe2::MoeCacheOptions moe_cache;
+        xe2::Q4KvLayout kv_layout;
+        std::set<int> eos_ids;
+    };
+
+    explicit Qwen4InprocessHandoff(Config cfg) : cfg_(std::move(cfg)) {}
+    ~Qwen4InprocessHandoff() { destroy_engine(); }
+
+    void init() { ensure_baseline(); }
+    uint64_t vram_bytes() const { return vram_bytes_.load(std::memory_order_relaxed); }
+    double vram_gib() const { return (double)vram_bytes() / 1073741824.0; }
+    const std::string& device_name() const { return device_name_; }
+
+    void generate(const GenerateRequest& req, const SessionIO& io, GenerateStats* st_out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (req.structured != nullptr) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS does not support structured output");
+        }
+        if (!req.images.empty()) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS does not support images/mRoPE");
+        }
+        if (io.thinking_budget || req.thinking_budget.enabled()) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS does not support thinking budget");
+        }
+        if (io.structured != nullptr) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS does not support structured output");
+        }
+        const std::vector<int> prompt(req.prompt_ids.begin(), req.prompt_ids.end());
+        const int n_prompt = (int)prompt.size();
+        if (n_prompt <= 0 || n_prompt >= cfg_.max_seq) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prompt length out of range");
+        }
+        const int first_sparse_pos = (xe2::kQ4SlabSelGroups + 1) * 4 - 1; // 2051 for ratio=4/budget=2048
+        if (n_prompt < first_sparse_pos) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS prompt is too short for sparse slab decode");
+        }
+
+        bool cache_match = false;
+        if (cached_snapshot_ && cached_snapshot_->tokens.size() == req.prompt_ids.size() &&
+            std::equal(cached_snapshot_->tokens.begin(), cached_snapshot_->tokens.end(), req.prompt_ids.begin())) {
+            cache_match = true;
+        }
+
+        double prefill_ms = 0.0, capture_ms = 0.0, swap_ms = 0.0;
+        if (!cache_match) {
+            cached_snapshot_.reset(); // free the previous prompt's host snapshot before a new prefill
+            auto ts0 = std::chrono::steady_clock::now();
+            ensure_baseline();
+            auto ts1 = std::chrono::steady_clock::now();
+            auto snap = qwen4_inprocess_prefill_capture(*engine_, prompt, cfg_.chunk, io, prefill_ms, capture_ms);
+            auto ts2 = std::chrono::steady_clock::now();
+            destroy_engine();
+            ensure_slab();
+            auto ts3 = std::chrono::steady_clock::now();
+            swap_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count() +
+                      std::chrono::duration<double, std::milli>(ts3 - ts2).count();
+            cached_snapshot_ = std::move(snap);
+            std::fprintf(stderr,
+                         "[kv-slab] in-process handoff: fresh snapshot %d tokens (prefill=%.1f capture=%.1f engine_swap=%.1f ms)\n",
+                         n_prompt, prefill_ms, capture_ms, swap_ms);
+        } else {
+            ensure_slab();
+        }
+
+        GenerateStats st;
+        SessionIO io_local = io;
+        io_local.stats = &st;
+        const auto t_sess0 = std::chrono::steady_clock::now();
+        run_qwen4_session(*engine_, prompt, cfg_.chunk, req.max_tokens, 0, req.stop_on_eos, cfg_.eos_ids,
+                          req.sampling, "", io_local, nullptr, nullptr, nullptr, 0, 0, cached_snapshot_.get());
+        const double session_wall_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_sess0).count();
+        const double restore_ms = st.prefill_ms;
+        st.prompt_tokens = n_prompt;
+        st.cached_tokens = 0;
+        st.prefill_tokens = n_prompt;
+        st.prefix_result = PrefixCacheResult::Disabled;
+        st.prefill_ms = cache_match ? restore_ms : (prefill_ms + capture_ms + swap_ms + restore_ms);
+        std::fprintf(stderr,
+                     "[kv-slab] in-process handoff complete: prompt_tokens=%d cached_snapshot=%d prefill=%.1f capture=%.1f engine_swap=%.1f restore+hotload=%.1f total_prompt=%.1f decode=%.1f session_wall=%.1f ms completion=%d\n",
+                     n_prompt, cache_match ? 1 : 0, prefill_ms, capture_ms, swap_ms, restore_ms,
+                     st.prefill_ms, st.decode_ms, session_wall_ms, st.completion_tokens);
+        if (st_out) *st_out = st;
+    }
+
+private:
+    Config cfg_;
+    std::unique_ptr<xe2::L0Runtime> l0_;
+    std::unique_ptr<xe2::Qwen4Engine> engine_;
+    bool slab_engine_ = false;
+    std::string device_name_;
+    std::shared_ptr<xe2::Q4SlabSnapshot> cached_snapshot_;
+    std::mutex mu_;
+    std::atomic<uint64_t> vram_bytes_{0};
+
+    void destroy_engine() {
+        engine_.reset();
+        l0_.reset();
+        slab_engine_ = false;
+        vram_bytes_.store(0, std::memory_order_relaxed);
+    }
+
+    void construct_engine(bool slab) {
+        engine_.reset();
+        l0_.reset();
+        vram_bytes_.store(0, std::memory_order_relaxed);
+        const auto t0 = std::chrono::steady_clock::now();
+        l0_ = std::make_unique<xe2::L0Runtime>(cfg_.device_idx);
+        if (l0_->arch_tag_.empty() && !cfg_.force_spirv) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS device is not a supported discrete Intel Arc target");
+        }
+        l0_->force_spirv_ = cfg_.force_spirv;
+        device_name_ = l0_->device_name_;
+        const std::string slab_val = slab ? std::to_string(cfg_.slab_tokens) : "0";
+        {
+            Qwen4HandoffEnvGuard env_guard("XE_KV_SLAB_TOKENS", slab_val.c_str());
+            engine_ = std::make_unique<xe2::Qwen4Engine>(
+                *l0_, cfg_.kernel_dir, cfg_.model_dir, cfg_.ngram_table_path, cfg_.max_seq, cfg_.chunk,
+                0, 1, nullptr, cfg_.moe_cache, cfg_.kv_layout, 0, -1, cfg_.kv_unified, cfg_.kv_pool_bytes,
+                cfg_.req_decode_batch);
+        }
+        if (cfg_.no_graph) engine_->use_graph_replay_ = false;
+        if (slab) {
+            engine_->warmup_graphs(1, /*include_topk=*/true);
+        }
+        slab_engine_ = slab;
+        vram_bytes_.store(l0_->alloc_device_bytes_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr,
+                     "[kv-slab] in-process handoff: constructed %s engine in %.1f ms (vram=%.2f GiB, device='%s')\n",
+                     slab ? "slab-decode (all256 + slab32K, no linear KV)" : "baseline-prefill (partial MoE + full linear KV)",
+                     ms, vram_gib(), device_name_.c_str());
+    }
+
+    void ensure_baseline() {
+        if (engine_ && !slab_engine_) return;
+        destroy_engine();
+        construct_engine(false);
+    }
+
+    void ensure_slab() {
+        if (engine_ && slab_engine_) return;
+        destroy_engine();
+        construct_engine(true);
+    }
+};
+
+} // namespace
 
 
 static uint16_t eval_f32_to_f16(float x) {
@@ -8794,6 +9102,7 @@ static int run_main(int argc, char** original_argv) {
     }
     // Temporary decode-only cold-KV slab prototype guards (XE_KV_SLAB_TOKENS, default off): fail closed before loading
     // weights on anything outside the short-context plain Qwen4 single-slot INT8 path.
+    const bool slab_inprocess_handoff = xe2::env_flag_on("XE_KV_SLAB_INPROCESS");
     if (xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS")) > 0) {
         const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
         auto slab_fail = [&](const std::string& why) {
@@ -8812,6 +9121,25 @@ static int run_main(int argc, char** original_argv) {
         if (!no_vision || !vision_weights_path.empty() || !cli_image_paths.empty() || !verify_vision_png.empty())
             slab_fail("vision/mRoPE is not supported (pass --no-vision)");
         if (kv_unified_flag != 0) slab_fail("requires --no-kv-unified (static KV / 131K snapshot handoff prototype)");
+    }
+    if (slab_inprocess_handoff) {
+        auto inproc_fail = [&](const std::string& why) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_INPROCESS 131K in-process handoff: " + why);
+        };
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        if (slab_tok != 32768) inproc_fail("requires XE_KV_SLAB_TOKENS=32768 (got " + std::to_string(slab_tok) + ")");
+        if (max_seq != 131072) inproc_fail("requires --max-seq 131072 (got " + std::to_string(max_seq) + ")");
+        if (prefix_cache_enabled) inproc_fail("requires --no-prefix-cache (in-process handoff prototype)");
+        if (no_graph || xe2::env_flag_on("XE_SERVE_PROFILE"))
+            inproc_fail("requires graph replay ON (do not pass --no-graph or XE_SERVE_PROFILE=1)");
+        const char* exp_env = std::getenv("XE_KV_SLAB_SNAPSHOT_EXPORT");
+        const char* load_env = std::getenv("XE_KV_SLAB_SNAPSHOT_LOAD");
+        if ((exp_env && *exp_env) || (load_env && *load_env))
+            inproc_fail("cannot combine with XE_KV_SLAB_SNAPSHOT_EXPORT/LOAD (two-process snapshot mode)");
+        if (suffix_k != 0) inproc_fail("--suffix-draft is not supported");
+        if (!eval_seq_in.empty() || !eval_prefill_in.empty()) inproc_fail("eval modes are not supported");
+        if (prefill_layer_slice != 0) inproc_fail("--prefill-layer-slice is not supported");
+        if (thinking_token_budget >= 0) inproc_fail("--thinking-token-budget is not supported");
     }
     // Prototype 131K snapshot handoff (Q4SL131K v1): baseline prefill process exports a full rank snapshot,
     // slab decode process loads it. Both sides fail closed on unsupported configurations.
@@ -9305,6 +9633,56 @@ static int run_main(int argc, char** original_argv) {
             } catch (...) {}
         }
         req_decode_batch = std::clamp(req_decode_batch, 8, std::min(32, chunk));
+        if (slab_inprocess_handoff) {
+            Qwen4InprocessHandoff::Config hc;
+            hc.device_idx = device_idx;
+            hc.force_spirv = force_spirv;
+            hc.kernel_dir = kernel_dir;
+            hc.model_dir = model_dir;
+            hc.ngram_table_path = ngram_table_path;
+            hc.max_seq = max_seq;
+            hc.chunk = chunk;
+            hc.req_decode_batch = req_decode_batch;
+            hc.kv_unified = kv_unified;
+            hc.kv_pool_bytes = kv_pool_bytes;
+            hc.no_graph = no_graph;
+            hc.slab_tokens = 32768;
+            hc.moe_cache = moe_cache;
+            hc.kv_layout = kv_layout;
+            hc.eos_ids = eos_ids;
+            Qwen4InprocessHandoff handoff(std::move(hc));
+            handoff.init();
+            if (serve_mode) {
+                auto hcfg = make_http_cfg_for(handoff.device_name(), 0);
+                hcfg.vram_gib = handoff.vram_gib();
+                hcfg.vram_bytes = [&handoff] { return handoff.vram_bytes(); };
+                hcfg.kv_pool_vram_bytes = [] { return uint64_t{0}; };
+                hcfg.max_concurrent = 1;
+                hcfg.thinking_budget_enforced = true;
+                hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+                hcfg.prefix_cache = false;
+                std::fprintf(stderr,
+                             "[kv-slab] in-process handoff server enabled: baseline prefill engine ready; first long request transitions to slab decode\n");
+                return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                    GenerateStats st;
+                    SessionIO io = make_server_io(req, std::move(cb), st);
+                    handoff.generate(req, io, &st);
+                    return st;
+                });
+            }
+            GenerateRequest req;
+            req.prompt_ids.assign(prompt.begin(), prompt.end());
+            req.max_tokens = max_tokens;
+            req.sampling = sp;
+            req.stop_on_eos = stop_on_eos;
+            Tokenizer::StreamDecoder* dec = nullptr;
+            SessionIO io = make_cli_io(dec);
+            std::fprintf(stderr,
+                         "[kv-slab] in-process handoff CLI enabled: baseline prefill engine ready\n");
+            handoff.generate(req, io, nullptr);
+            finish_cli_io(dec);
+            return 0;
+        }
         xe2::Qwen4Engine engine(l0, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, 0, 1, nullptr, moe_cache, kv_layout,
                                 0, -1, kv_unified, kv_pool_bytes, req_decode_batch);
         if (no_graph) engine.use_graph_replay_ = false;
