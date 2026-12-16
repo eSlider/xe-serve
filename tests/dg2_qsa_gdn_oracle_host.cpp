@@ -289,6 +289,34 @@ void idx_ref(const std::vector<uint16_t>& iq, const std::vector<uint16_t>& kpool
     }
 }
 
+// Bit-exact FP32 FMA chain of qwen4_qsa_indexer_score_exact_bf16: per head dims 0..127 ascending,
+// then ReLU(a0)+ReLU(a1)+ReLU(a2)+ReLU(a3) in that order and the final scale. Real values only.
+void idx_exact_ref(const std::vector<uint16_t>& iq, const std::vector<uint16_t>& kpool,
+                   const std::vector<int>& positions, int M, int score_stride,
+                   std::vector<float>& out) {
+    out.assign((size_t)M * score_stride, 0.0f);
+    const float inv_s = 0.08838834764831845f;
+    for (int m = 0; m < M; ++m) {
+        const int comp = std::min((positions[m] + 1) >> 2, score_stride);
+        for (int g = 0; g < comp; ++g) {
+            float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const uint16_t* kp = kpool.data() + (size_t)g * 128;
+            for (int d = 0; d < 128; ++d) {
+                const float k = bf16_to_f32(kp[d]);
+                for (int h = 0; h < 4; ++h) {
+                    const uint16_t* qp = iq.data() + ((size_t)m * 4 + h) * 128;
+                    a[h] = std::fma(k, bf16_to_f32(qp[d]), a[h]);
+                }
+            }
+            float sum = std::fmax(a[0], 0.0f);
+            sum += std::fmax(a[1], 0.0f);
+            sum += std::fmax(a[2], 0.0f);
+            sum += std::fmax(a[3], 0.0f);
+            out[(size_t)m * score_stride + g] = sum * inv_s;
+        }
+    }
+}
+
 // ----------------------------- GDN WY prep ref -----------------------------
 void wy_prep_ref(const std::vector<uint16_t>& qkv_conv,
                  const std::vector<float>& q_norm, const std::vector<float>& k_norm,
@@ -745,6 +773,58 @@ int main(int argc, char** argv) {
         zeKernelDestroy(kscore);
         zeMemFree(L0.ctx, diq2); zeMemFree(L0.ctx, dksrc2); zeMemFree(L0.ctx, dpos2);
         zeMemFree(L0.ctx, dpk); zeMemFree(L0.ctx, ds2);
+    }
+
+    // ================= 2b. Indexer score exact decode path (SLM-staged Q) =================
+    {
+        struct ExactCase { int M, stride; std::vector<int> pos; };
+        const std::vector<ExactCase> cases = {
+            {1, 1024, {4095}},                                                // comp = stride, all active
+            {4, 2048, {8191, 1000, 4096, 8190}},                              // mixed partial / full rows
+            {8, 1025, {4099, 0, 4100, 4095, 1, 4101, 1234, 2}},               // stride not a multiple of 64
+        };
+        std::printf("[QSA indexer exact BF16 decode path]\n");
+        for (const auto& c : cases) {
+            const int M = c.M, stride = c.stride;
+            std::vector<uint16_t> iq((size_t)M * 4 * 128), kp((size_t)stride * 128);
+            for (auto& x : iq) x = f32_to_bf16(rnd_gauss() * 0.5f);
+            for (auto& x : kp) x = f32_to_bf16(rnd_gauss() * 0.5f);
+            std::vector<float> ref;
+            idx_exact_ref(iq, kp, c.pos, M, stride, ref);
+            const uint32_t sentinel = 0x7FC0DEADu;
+            std::vector<uint32_t> init((size_t)M * stride, sentinel);
+            void* diq = L0.alloc_dev(iq.size() * 2); L0.copy(diq, iq.data(), iq.size() * 2);
+            void* dkp = L0.alloc_dev(kp.size() * 2); L0.copy(dkp, kp.data(), kp.size() * 2);
+            void* dp  = L0.alloc_dev(c.pos.size() * 4); L0.copy(dp, c.pos.data(), c.pos.size() * 4);
+            void* ds  = L0.alloc_dev(init.size() * 4); L0.copy(ds, init.data(), init.size() * 4);
+            ze_kernel_handle_t k = create_kernel("qwen4_qsa_indexer_score_exact_bf16");
+            int mrun = M, st = stride;
+            set_args(k, {{&diq, 8}, {&dkp, 8}, {&dp, 8}, {&ds, 8}, {&mrun, 4}, {&st, 4}});
+            check(zeKernelSetGroupSize(k, 64, 1, 1), "grp idx exact");
+            ze_group_count_t gc{(uint32_t)((stride + 63) / 64), (uint32_t)M, 1};
+            check(zeCommandListAppendLaunchKernel(L0.list, k, &gc, nullptr, 0, nullptr), "launch idx exact");
+            L0.exec();
+            std::vector<uint32_t> got(init.size());
+            L0.copy(got.data(), ds, got.size() * 4);
+            int bitdiff = 0, sentdiff = 0;
+            for (int m = 0; m < M; ++m) {
+                const int comp = std::min((c.pos[m] + 1) >> 2, stride);
+                for (int g = 0; g < stride; ++g) {
+                    const size_t idx = (size_t)m * stride + g;
+                    if (g < comp) {
+                        uint32_t rb;
+                        std::memcpy(&rb, &ref[idx], 4);
+                        if (got[idx] != rb) ++bitdiff;
+                    } else if (got[idx] != sentinel) {
+                        ++sentdiff;
+                    }
+                }
+            }
+            std::printf("  exact M=%d stride=%d bit-diffs=%d sentinel-diffs=%d\n", M, stride, bitdiff, sentdiff);
+            failures += (bitdiff || sentdiff) ? 1 : 0;
+            zeKernelDestroy(k);
+            zeMemFree(L0.ctx, diq); zeMemFree(L0.ctx, dkp); zeMemFree(L0.ctx, dp); zeMemFree(L0.ctx, ds);
+        }
     }
 
     // ================= 3. GDN WY prep (M=96, partial last chunk) =================
