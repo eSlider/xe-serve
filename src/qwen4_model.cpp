@@ -8779,7 +8779,14 @@ void Qwen4Engine::init_moe_cache() {
     moe_rrip_ = rrip;
     moe_debug_ = std::getenv("XE_MOE_DEBUG") != nullptr && std::string(std::getenv("XE_MOE_DEBUG")) == "1";
     moe_build_classes(groups, S_cls, global, rrip);
-    use_graph_replay_ = false; // slot ids depend on this step's router output: every step runs on the immediate list
+    // Step graphs stay off: slot ids depend on this step's router output, so every step runs on the immediate list.
+    // Commit lists (PLE/GDN conv+state update) have no MoE routing and no host-dependent ids; allow their replay
+    // and deferred submission under a separate switch (default on in partial MoE; XE_PARTIAL_COMMIT_GRAPH=0 opts
+    // out), still fail-closed on any other graph-replay disable.
+    const bool partial_commit_graph =
+        use_graph_replay_ && !env_flag_on("XE_NO_GRAPH") && env_switch("XE_PARTIAL_COMMIT_GRAPH", true);
+    use_graph_replay_ = false;
+    partial_commit_graph_ = partial_commit_graph;
     // 2 * kMaxWaves events for prefill waves (load + done), plus one for the decode router readback (moe_ev_route).
     moe_route_ev_ok_ = l0_.init_copy_engine(2 * MoeResidency::kMaxWaves + 1);
     if (!moe_route_ev_ok_) {
@@ -12674,37 +12681,48 @@ ze_command_list_handle_t Qwen4Engine::get_or_record_verify_graph(int M, int buck
 }
 
 void Qwen4Engine::warmup_graphs(int max_verify_m, bool include_topk) {
-    if (!use_graph_replay_ || l0_.ts_enabled_) return;
+    const bool replay_steps = use_graph_replay_;
+    const bool replay_commit = commit_graph_replay_ok();
+    if ((!replay_steps && !replay_commit) || l0_.ts_enabled_) return;
     if (env_flag_on("XE_NO_WARMUP_GRAPHS")) return;
     auto t0 = std::chrono::steady_clock::now();
     const bool topk_greedy = (tp_size_ > 1);
     const int max_m = std::clamp(max_verify_m, 1, std::min(max_decode_batch_, kMaxSingleVerifyM));
     const int max_b = (max_seq_ > cfg_.qsa_index().first_sparse_pos()) ? 2 : ((max_seq_ > 512) ? 1 : 0);
     int n_rec = 0;
-    for (int b = 0; b <= max_b; ++b) {
-        get_or_record_m1_graph(b, topk_greedy);
-        ++n_rec;
-        if (include_topk && !topk_greedy) {
-            get_or_record_m1_graph(b, true);
-            ++n_rec;
-        }
-        for (int m = 2; m <= max_m; ++m) {
-            get_or_record_verify_graph(m, b, topk_greedy);
+    if (replay_steps) {
+        for (int b = 0; b <= max_b; ++b) {
+            get_or_record_m1_graph(b, topk_greedy);
             ++n_rec;
             if (include_topk && !topk_greedy) {
-                get_or_record_verify_graph(m, b, true);
+                get_or_record_m1_graph(b, true);
                 ++n_rec;
+            }
+            for (int m = 2; m <= max_m; ++m) {
+                get_or_record_verify_graph(m, b, topk_greedy);
+                ++n_rec;
+                if (include_topk && !topk_greedy) {
+                    get_or_record_verify_graph(m, b, true);
+                    ++n_rec;
+                }
             }
         }
     }
-    for (int n = 1; n <= max_m; ++n) {
-        get_or_record_commit_graph(n);
-        ++n_rec;
+    if (replay_commit) {
+        for (int n = 1; n <= max_m; ++n) {
+            get_or_record_commit_graph(n);
+            ++n_rec;
+        }
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (tp_rank_ == 0) {
-        std::fprintf(stderr, "[Qwen4] Pre-recorded %d replay graphs (M=1..%d, buckets=0..%d) in %.1f ms\n",
-                     n_rec, max_m, max_b, ms);
+        if (replay_steps) {
+            std::fprintf(stderr, "[Qwen4] Pre-recorded %d replay graphs (M=1..%d, buckets=0..%d) in %.1f ms\n",
+                         n_rec, max_m, max_b, ms);
+        } else {
+            std::fprintf(stderr, "[Qwen4] Pre-recorded %d partial-MoE commit replay graphs (n=1..%d) in %.1f ms\n",
+                         n_rec, max_m, ms);
+        }
     }
 }
 
@@ -13051,7 +13069,7 @@ void Qwen4Engine::commit_verify(const int* tok_ids, int pos0, int n_commit, bool
         throw std::runtime_error("commit_verify n_commit out of range");
     }
     stage_commit_positions(tok_ids, pos0, n_commit);
-    if (use_graph_replay_ && !l0_.ts_enabled_ && verify_row < 32 && n_commit <= max_c) {
+    if (commit_graph_replay_ok() && !l0_.ts_enabled_ && verify_row < 32 && n_commit <= max_c) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         ze_command_list_handle_t g = get_or_record_commit_graph(n_commit, verify_row);
         if (defer) {
@@ -13144,7 +13162,7 @@ void Qwen4Engine::commit_verify_batch(const CommitSlot* items, int n_slots, bool
         h_ms_commit_meta_[s * 4 + 2] = it.n_commit;
         h_ms_commit_meta_[s * 4 + 3] = it.verify_row;
     }
-    if (use_graph_replay_ && !l0_.ts_enabled_) {
+    if (commit_graph_replay_ok() && !l0_.ts_enabled_) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         ze_command_list_handle_t g = get_or_record_commit_batch_graph(n_slots);
         if (defer) {
@@ -14224,7 +14242,7 @@ void Qwen4Engine::finish_forward_batch_sync(int M, bool compute_lm_head, bool is
 void Qwen4Engine::submit_commit_async(int n_commit, int verify_row) {
     check_not_poisoned();
     const int max_c = std::min(max_decode_batch_, kMaxSingleVerifyM);
-    if (use_graph_replay_ && !l0_.ts_enabled_ &&
+    if (commit_graph_replay_ok() && !l0_.ts_enabled_ &&
         verify_row >= 0 && verify_row < 32 && n_commit >= 1 && n_commit <= max_c) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         l0_.submit_recorded(get_or_record_commit_graph(n_commit, verify_row));
@@ -14515,11 +14533,16 @@ void Qwen4TPGroup::set_tp_prefill_int8(bool on) {
 void Qwen4TPGroup::set_use_graph_replay(bool v) {
     use_graph_replay_ = v;
     if (!v) clear_overlap_graphs(true);
-    for (auto& rk : ranks_) rk->use_graph_replay_ = v;
+    for (auto& rk : ranks_) {
+        rk->use_graph_replay_ = v;
+        if (!v) rk->partial_commit_graph_ = false;
+    }
 }
 
 void Qwen4TPGroup::warmup_graphs(int max_verify_m, bool include_topk) {
-    if (!use_graph_replay_) return;
+    bool any_commit_graph = false;
+    for (auto& rk : ranks_) any_commit_graph = any_commit_graph || rk->commit_graph_replay_ok();
+    if (!use_graph_replay_ && !any_commit_graph) return;
     if (env_flag_on("XE_NO_WARMUP_GRAPHS")) return;
     std::vector<std::thread> threads;
     threads.reserve(ranks_.size());
@@ -16757,7 +16780,10 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
                                  ") does not match config num_hidden_layers (" + std::to_string(cfg_.num_layers) + ")");
     }
     cfg_.has_mtp = false;
-    for (auto& rk : ranks_) rk->use_graph_replay_ = false;
+    for (auto& rk : ranks_) {
+        rk->use_graph_replay_ = false;
+        rk->partial_commit_graph_ = false;
+    }
 
     // 4. Hop buffers: the source stage's hc_state must be resident on the next device for the peer copy.
     const size_t hop_max = (size_t)ranks_[0]->max_batch_ * (size_t)cfg_.hc_dim() * 2;

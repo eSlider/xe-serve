@@ -369,6 +369,12 @@ public:
     int step_decode_rows_ = 8;
     int max_splits_ = 128;
     bool use_graph_replay_ = true;
+    // Partial MoE-cache (moe_slots_ > 0) disables target step replay (host-dependent routing), but commit lists
+    // contain no MoE routing: commit_verify / commit_verify_batch may still replay/defer their recorded lists.
+    // Set only in init_moe_cache when XE_PARTIAL_COMMIT_GRAPH is on (default 1; 0 opts out) and no other
+    // feature disabled graph replay.
+    bool partial_commit_graph_ = false;
+    bool commit_graph_replay_ok() const { return use_graph_replay_ || partial_commit_graph_; }
     bool use_dpas_m1_ = false;
     bool has_shadow_lm_head_ = false;
     int tp_rank_ = 0;
@@ -1632,7 +1638,9 @@ public:
 
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
-    // queue completes it, and the next write to the host stage waits for it. Without graph replay it runs eagerly.
+    // queue completes it, and the next write to the host stage waits for it. Partial MoE-cache engines replay
+    // commit lists by default (XE_PARTIAL_COMMIT_GRAPH=0 opts out, commit_graph_replay_ok()); without graph replay
+    // it runs eagerly.
     struct CommitSlot {
         int slot_id = 0;
         const int* tok_ids = nullptr;
