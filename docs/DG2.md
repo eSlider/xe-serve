@@ -1681,3 +1681,61 @@ hashes stable across layouts and split/class changes (`a584...` plain, `9961...`
 Recommendations: on A770M use int8 static KV (auto), class split, full pinned host mirror, DFlash K7
 for long context (`--dflash-k 7`), and `--prefill-chunk 1024` at max_seq 65536 for non-draft long
 context; at 128K DFlash K7 gives ~79 tok/s fresh decode (~42-48s prefill per32K with static KV).
+
+## T21: opencode agent workload, 65K residency band and follow-ups
+
+Local A770M (`card1`/`renderD129`, pci 0x5690, `acm_g10`), Docker only, one GPU client, no
+remote hosts used. Kernel pack unchanged from T18.
+
+### Accepted change
+
+- **Keep plain Qwen4 auto prefill chunk 1024 at 64K max_seq:** on 15-20 GiB cards (15.11 GiB
+  visible), with no explicit `--prefill-chunk`, plain Qwen4 now keeps `chunk = 1024` in the band
+  `49152 < max_seq <= 65536` instead of raising it to 2048. `<= 49152` and `> 65536` still use
+  2048, an explicit `--prefill-chunk` and `XE_QWEN4_AUTO_CHUNK=0` are unchanged, and the DFlash
+  path is unchanged. At `max_seq = 65536` the 2048-row chunk needs ~120 MiB more scratch, which
+  evicts one expert slot per layer (K255/256, partial cache, graph replay off); 1024 keeps all
+  256 experts resident with graph replay on.
+
+| max_seq 65536, prompt 65K | old auto (2048) | new auto (1024) | delta |
+|---|---:|---:|---:|
+| MoE / graph | K255/256 partial, replay off | resident 256/256, replay on | - |
+| prefill tok/s | 1389.1 | 1294.0 | -6.8% |
+| TTFT s | 46.81 | 50.25 | +7.3% |
+| decode tok/s | 23.02 | 58.77 | +155% |
+| wall s (gen128) | ~52.33 | ~52.41 | parity |
+| VRAM GiB | 15.05 | 14.94 | -0.11 |
+
+Parity: greedy 65K hash `18d287a1cf7b` matches old vs new; all three sample gen128 `text_sha256`
+values are identical old vs new; parity 29/512/4096 hashes `7708ba08a67e` / `e30276de3d33` /
+`978c3bbfdc5e` are identical; 32K sample hash `039f0a60241d` and 131K sample hash `a584769efd46`
+are unchanged; T20 131K DFlash K7 startup is unchanged (K231/256).
+
+### opencode workload diagnostic (no code change)
+
+Exact opencode request shape was captured with a temporary proxy: `stream=true`,
+`stream_options.include_usage=true`, `max_completion_tokens=4096`, 12 tools, no sampling
+overrides (model-card `T=1.0, top_p=0.95, top_k=20`), and a message carrying
+`reasoning_content`/`tool_calls`. Reconstructed agentic turn context: 45,019 tokens.
+
+| arm | sampled decode tok/s | sampled accept / effK / step | greedy decode tok/s |
+|---|---:|---|---:|
+| DFlash adaptive K7 | 44.78 | 40.92% / effK 5.75 / 74.7 ms | 42.09 |
+| DFlash fixed K7 | 40.50 | 30.71% | 40.18 |
+| DFlash fixed K5 | 41.91 | 40.58% | 41.55 |
+| DFlash fixed K3 | 38.50 | 51.15% | 39.68 |
+| plain 131K | 23.01 | - | 23.13 |
+| plain 65K resident | 59.04 | - | 59.81 |
+
+Greedy output is token-identical across DFlash branches. Acceptance is domain-dependent (~53%
+for draft depths 1-3, ~19% for 4-5, ~6% for 6-7); adaptive K is near-optimal and the B70
+verify-cost priors are calibrated online by EMA, so no code change is justified. Recommend
+keeping 131K adaptive K7; optional plain resident 65K when sessions stay under 60K.
+
+### External scan / follow-up check
+
+- Ideas `#33879` (mixed stream) and `#34208` (device taps) are already implemented.
+- `#33836` sparse QSA prompt is already active above 2051 tokens.
+- `#33946` layer-major host MoE is already the plain path; still a candidate for DFlash host-MoE.
+- `#146` tree verify is too heavy for DG2.
+- IGC `#503` in-place DPAS audit is noted as a follow-up (no code change in this commit).
