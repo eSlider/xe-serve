@@ -893,9 +893,11 @@ T6O_SG8 kernel void NAME(                                                       
 // C u_pack nibbles with one 32-bit/64-bit load, and reuses each X_rot pair
 // across all C DPAS chains (the common b_m24 DPAS is identical for every
 // column and may be CSE'd). Row/U/X offsets are hoisted and incremented in
-// 32-bit elements per K block. Host dispatch requires N % 4 == 0 so every
-// lane column group is either fully in bounds or out, and shapes are bounded
-// so the 32-bit element offsets cannot overflow.
+// 32-bit elements per K block. All lanes of a partially active subgroup run
+// the loop (inactive lanes safely load column 0) because DPAS M=1 A is
+// distributed across all 8 lanes; only col < N outputs are written. Host
+// dispatch requires N % 4 == 0 and bounded shapes so 32-bit element offsets
+// cannot overflow and every active lane's C-column group is in bounds.
 #define DEFINE_T6O_X4_M1C2(NAME, KSPLIT, WGN)                                             \
 T6O_SG8 kernel void NAME(                                                                 \
     global const ushort* X_rot,                                                           \
@@ -918,11 +920,13 @@ T6O_SG8 kernel void NAME(                                                       
     const int8 b_m24 = (int8)(0xC1C0C1C0);                                                \
     float acc0 = 0.0f;                                                                    \
     float acc1 = 0.0f;                                                                    \
-    if (col < N) {                                                                        \
+    const bool lane_ok = (col < N);                                                       \
+    const int col_safe = lane_ok ? col : 0;                                               \
+    if (col_base < N) {                                                                   \
         const int w_row = N;                                                              \
-        int w_off = (ks * 8) * N + col;                                                   \
+        int w_off = (ks * 8) * N + col_safe;                                              \
         const int w_kb_step = 8 * (KSPLIT) * N;                                           \
-        int u_off = ks * N + col;                                                         \
+        int u_off = ks * N + col_safe;                                                    \
         const int u_kb_step = (KSPLIT) * N;                                               \
         global const uint* X32 = (global const uint*)X_rot;                               \
         int x_off = ks * 32 + lane;                                                       \
@@ -1001,11 +1005,13 @@ T6O_SG8 kernel void NAME(                                                       
     float acc1 = 0.0f;                                                                    \
     float acc2 = 0.0f;                                                                    \
     float acc3 = 0.0f;                                                                    \
-    if (col < N) {                                                                        \
+    const bool lane_ok = (col < N);                                                       \
+    const int col_safe = lane_ok ? col : 0;                                               \
+    if (col_base < N) {                                                                   \
         const int w_row = N;                                                              \
-        int w_off = (ks * 8) * N + col;                                                   \
+        int w_off = (ks * 8) * N + col_safe;                                              \
         const int w_kb_step = 8 * (KSPLIT) * N;                                           \
-        int u_off = ks * N + col;                                                         \
+        int u_off = ks * N + col_safe;                                                    \
         const int u_kb_step = (KSPLIT) * N;                                               \
         global const uint* X32 = (global const uint*)X_rot;                               \
         int x_off = ks * 32 + lane;                                                       \
