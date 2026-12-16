@@ -121,16 +121,17 @@ TARGETS = [
     ("qwen4_dg2_sg8", "qwen4_dg2_sg8.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      15, True, None),
-    # 150 = 148 + q4_lora_a_proj_m8_bf16_f32, q4_lora_b_add_bt_m8_f32_bf16.
-    # DG2 (acm_g10) adds 9 T6 SG8 kernels (bf16 pack/gemm t32/t64, bf16 lm_head,
-    # W8A8 lm_head, actq pack, dense x4 t8/t16/t32) -> 159; T14 adds 5
-    # (bf16 t8/m64n64, dense m32n128/m32n256/m64n128) -> 164, see DEV_EXPECTED_COUNTS.
+    # 152 = 148 + q4_lora_a_proj_m8_bf16_f32, q4_lora_b_add_bt_m8_f32_bf16
+    #       + decode-slab qwen4_qsa_sparse_attn_stage1_i8_slab,
+    #         qwen4_qkv_gate_norm_rope_store_i8_v2_slab.
+    # DG2 (acm_g10) also compiles the T6/T14 SG8 kernels; DEV_EXPECTED_COUNTS is 167
+    # (baseline 165 + the 2 slab kernels).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     150, True, None),
+     152, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     150, False, (
+     152, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -139,6 +140,7 @@ TARGETS = [
          "qwen4_qsa_topk512", "qwen4_qsa_sparse_attn_stage1", "qwen4_router_",
          "qwen4_qkv_gate_norm_rope_store_i8", "qwen4_qkv_gate_norm_mrope_store_i8",
          "qwen4_attn_gqa_i8_d256", "qwen4_qsa_sparse_attn_stage1_i8",
+         "qwen4_qsa_sparse_attn_stage1_i8_slab", "qwen4_qkv_gate_norm_rope_store_i8_v2_slab",
          "qwen4_moe_reduce", "qwen4_mtp_", "qwen4_bf16_to_f32", "qwen4_lm_head_i8_", "qwen4_tp_",
          "qwen4_topk64_", "qwen4_actq8_rows", "qwen4_i8_vnni_dpas_m8",
          "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
@@ -268,8 +270,8 @@ def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
 # Per-device kernel count overrides for modules whose DG2 build has a different count
 # (DG2-only headers replace some Xe2 kernels and add T6 SG8 prefill kernels).
 DEV_EXPECTED_COUNTS = {
-    ("qwen4_ops", "acm_g10"): 165,
-    ("qwen4_ops_decode128", "acm_g10"): 165,
+    ("qwen4_ops", "acm_g10"): 167,
+    ("qwen4_ops_decode128", "acm_g10"): 167,
     # T13/T15 DG2 W3A8 tile/pack variants (both GRF builds).
     ("qwen4_moe_kernels", "acm_g10"): 94,
     ("qwen4_moe_kernels_decode128", "acm_g10"): 94,

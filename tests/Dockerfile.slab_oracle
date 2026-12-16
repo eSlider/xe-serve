@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 xe-serve contributors
+#
+# Image for the DG2 Qwen4 decode cold-KV slab numeric oracle: ocloc compiles
+# kernels/qwen4_ops.cl for DG2 (0x5690, 128-GRF decode module) and a raw Level
+# Zero C++ host compares the baseline and *_slab kernels byte-exact. No SYCL,
+# no engine source dependency.
+#
+# Built CPU-only by tests/dg2_slab_oracle.sh, which stages this context.
+FROM ubuntu:26.04
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates intel-ocloc libigdfcl2 libze-dev libze1 \
+      libze-intel-gpu1 libigc2 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /oracle
+COPY kernels/ /oracle/kernels/
+COPY qwen4_slab_layout.hpp /oracle/
+COPY dg2_slab_oracle_host.cpp /oracle/
+RUN g++ -O2 -std=c++17 -Wall -Wextra -Werror -I/oracle -o /oracle/host \
+      /oracle/dg2_slab_oracle_host.cpp -lze_loader && \
+    ocloc compile -file /oracle/kernels/qwen4_ops.cl -device 0x5690 -64 \
+      --format zebin -output qwen4_ops_decode128_dg2 -output_no_suffix -out_dir /oracle \
+      -options "-I /oracle/kernels -cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE_TARGET_DG2"
+CMD set -eux; /oracle/host /oracle/qwen4_ops_decode128_dg2.bin
