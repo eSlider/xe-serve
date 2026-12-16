@@ -9,7 +9,9 @@
 // Every kernel is checked against a CPU model of the W8G32 INT8 group-32
 // weights, BF16 activations, down SiLU(x/4), up sigmoid 4-stream mix and
 // bf16 output rounding. M-invariance checks require bit-exact equality of
-// M=1 row 0 against M=8 / M=16 / M=29 row 0.
+// M=1 row 0 against M=8 / M=16 / M=29 row 0; the M=1 decode chain (scalar
+// dpas.8x1 + 2-deep weight double buffer) is therefore locked bit-exact to
+// row 0 of the unchanged M=8 dpas.8x8 chain.
 // Docker only, discrete Arc A770/A770M only.
 
 #include <level_zero/ze_api.h>
