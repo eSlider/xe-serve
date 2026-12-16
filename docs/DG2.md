@@ -596,12 +596,15 @@ names; Xe2 builds keep the original SG16 kernels (48-kernel gate unchanged).
   SG8 packed weights; K_lr 256/320.
 - Decode/verify `down_w8g32_dec_sk4` (+ `_m16`) and
   `up_w8g32_dec_fast_sk4_m1/m8/m16`: grid/local unchanged (`4*N/16`, local
-  128; `H/32`, local 128) with 16 SG8 per WG; M=1 uses the same M=8 chain with
-  zero rows 1..7 (bit-identical M=1/8/16 rows); FWHT-128 `rot_out` is done
-  in SG8.
+  128; `H/32`, local 128) with 16 SG8 per WG. M=1 (`down_w8g32_dec_sk4` M==1
+  branch and `up_w8g32_dec_fast_sk4_m1`) uses scalar `dpas.8x1` with no
+  zero-padded rows and a 2-deep W8 weight-tile double buffer; its per-lane
+  K16 accumulation chain matches row 0 of `dpas.8x8`, so M=1/8/16 rows remain
+  bit-identical. FWHT-128 `rot_out` is done in SG8.
 - On `acm_g10` all seven SG8 HC kernels report `spillMemSize=0
-  privateMemSize=0` and emit `dpas.8x8 (8|M0)`; Xe2 builds keep the SG16
-  kernels unchanged.
+  privateMemSize=0`; the M=1 decode paths emit `dpas.8x1 (8|M0)` and the
+  M>1 paths keep `dpas.8x8 (8|M0)` (the shared down kernel carries both
+  branches). Xe2 builds keep the SG16 kernels unchanged.
 
 Oracle: `tests/dg2_hc_dpas_oracle.sh` (`tests/dg2_hc_dpas_oracle_host.cpp`,
 `tests/Dockerfile.hc_dpas`) builds the 128-GRF `acm_g10` module and checks

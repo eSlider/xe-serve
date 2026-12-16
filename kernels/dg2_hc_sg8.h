@@ -18,8 +18,10 @@
 // host dispatch changes are minimal.
 //
 // Numeric contract: int8 weights are exact in BF16; group-32 scale is applied
-// after the two k16 DPAS steps per K=32 block; M=1 decode uses the same M=8
-// DPAS chain with rows 1..7 zeroed, so verify rows stay bit-identical to M=1.
+// after the two k16 DPAS steps per K=32 block; M=1 decode uses scalar
+// dpas.8x1 (one row, no zero-padded rows 1..7) with the same per-lane K16
+// accumulation chain as row 0 of dpas.8x8, so verify rows stay bit-identical
+// to M=1. Both M=1 decode kernels double-buffer the next W8 weight block.
 
 #if defined(XE_TARGET_DG2)
 
@@ -141,6 +143,7 @@ HC_DG2_SG8 kernel void qwen4_hc_down_w8g32_dec_sk4(
     const int lane = (int)get_sub_group_local_id();  // 0..7
     const int sn   = sg & 1;
     const int sgk  = sg >> 1;                        // 0..7
+    local float s_acc_m1[2][8][8] __attribute__((aligned(64)));
     if (tp_epoch_bump != 0 && gid == 0 && lid == 0) tp_epoch_bump[0] += 1u;
 
     if (has_inj && gid == 0 && sg == 0 && lane < 4) {
@@ -160,6 +163,44 @@ HC_DG2_SG8 kernel void qwen4_hc_down_w8g32_dec_sk4(
     const int kb_sg1  = kb_s0 + (((sgk + 1) * k32_str) >> 3);
     global const uint*   w_nb8 = W_vnni + (long)(nb * 2 + sn) * k32_tot * 64;
     global const ushort* s_nb  = S_g32  + (long)nb * k32_tot * 16;
+
+    if (M == 1) {
+        // Scalar dpas.8x1 M=1 path: lane l holds the BF16 pair {X[2l], X[2l+1]}
+        // of row 0 (same K-chain as row 0 of dpas.8x8); lane c holds output col c.
+        // Next W8 tile is issued before consuming the current one (2-deep).
+        float acc = 0.0f;
+        if (kb_sg0 < kb_sg1) {
+            uint8 wv = hc_dg2_load_w8_sg8(w_nb8, kb_sg0);
+            for (int kb = kb_sg0; kb < kb_sg1; ++kb) {
+                const int k0 = kb << 5;
+                const uint8 wn = hc_dg2_load_w8_sg8(w_nb8, min(kb + 1, kb_sg1 - 1));
+                const int a0 = as_int(intel_sub_group_block_read(
+                    (global const uint*)(X_bf16 + k0)));
+                const int a1 = as_int(intel_sub_group_block_read(
+                    (global const uint*)(X_bf16 + k0 + 16)));
+                const float sc = q4t_bf16_to_f32(hc_dg2_load_s_g32(s_nb, kb, sn));
+                const int8 b0 = q4t_i8x16_to_bf16(wv.lo);
+                const int8 b1 = q4t_i8x16_to_bf16(wv.hi);
+                float g = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, 0.0f);
+                g = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, g);
+                acc = fma(g, sc, acc);
+                wv = wn;
+            }
+        }
+        s_acc_m1[sn][sgk][lane] = acc;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if ((sg & 7) == 0) {
+            const int wr_sn = sg >> 3;
+            const int col = nb * 16 + wr_sn * 8 + lane;
+            if (col < N) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) sum += s_acc_m1[wr_sn][i][lane];
+                part_buf[(long)s * 8 * N + col] = sum;
+            }
+        }
+        return;
+    }
 
     float8 acc = (float8)(0.0f);
     for (int kb = kb_sg0; kb < kb_sg1; ++kb) {
@@ -339,22 +380,28 @@ HC_DG2_SG8 kernel void qwen4_hc_up_w8g32_dec_fast_sk4_m1(
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    float8 acc = (float8)(0.0f);
-    for (int kb = 0; kb < nkb; ++kb) {
-        const uint8 wv = hc_dg2_load_w8_sg8(w_nb8, kb);
-        const float sc = q4t_bf16_to_f32(hc_dg2_load_s_g32(s_nb, kb, sn));
-        const int8 b0 = q4t_i8x16_to_bf16(wv.lo);
-        const int8 b1 = q4t_i8x16_to_bf16(wv.hi);
-        int8 a0 = (int8)(0);
-        int8 a1 = (int8)(0);
-        a0[0] = (int)((const local uint*)A_slm)[kb * 16 + lane];
-        a1[0] = (int)((const local uint*)A_slm)[kb * 16 + 8 + lane];
-        float8 g = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, (float8)(0.0f));
-        g = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, g);
-        acc = fma(g, (float8)(sc), acc);
+    // M=1 scalar dpas.8x1: one row (lane l supplies the K pair, lane c the column),
+    // no zero-padded rows 1..7 and no float8 accumulator. The next W8 weight tile is
+    // issued before the current tile is converted/consumed (2-deep software pipeline).
+    float acc = 0.0f;
+    if (nkb > 0) {
+        uint8 wv = hc_dg2_load_w8_sg8(w_nb8, 0);
+        for (int kb = 0; kb < nkb; ++kb) {
+            const uint8 wn = hc_dg2_load_w8_sg8(w_nb8, min(kb + 1, nkb - 1));
+            const float sc = q4t_bf16_to_f32(hc_dg2_load_s_g32(s_nb, kb, sn));
+            const int8 b0 = q4t_i8x16_to_bf16(wv.lo);
+            const int8 b1 = q4t_i8x16_to_bf16(wv.hi);
+            const local uint* ap = (const local uint*)A_slm + kb * 16;
+            const int a0 = as_int(ap[lane]);
+            const int a1 = as_int(ap[8 + lane]);
+            float g = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, b0, 0.0f);
+            g = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, b1, g);
+            acc = fma(g, sc, acc);
+            wv = wn;
+        }
     }
 
-    const float g = 1.0f / (1.0f + exp(-acc[0]));
+    const float g = 1.0f / (1.0f + exp(-acc));
     mix_slm[hblk][s][lane] = g * q4t_bf16_to_f32(hv);
     barrier(CLK_LOCAL_MEM_FENCE);
 
