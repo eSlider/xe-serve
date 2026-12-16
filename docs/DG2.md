@@ -1687,9 +1687,9 @@ context; at 128K DFlash K7 gives ~79 tok/s fresh decode (~42-48s prefill per32K 
 Local A770M (`card1`/`renderD129`, pci 0x5690, `acm_g10`), Docker only, one GPU client, no
 remote hosts used. Kernel pack unchanged from T18.
 
-### Accepted change
+### Accepted changes
 
-- **Keep plain Qwen4 auto prefill chunk 1024 at 64K max_seq:** on 15-20 GiB cards (15.11 GiB
+- **T21-1: Keep plain Qwen4 auto prefill chunk 1024 at 64K max_seq:** on 15-20 GiB cards (15.11 GiB
   visible), with no explicit `--prefill-chunk`, plain Qwen4 now keeps `chunk = 1024` in the band
   `49152 < max_seq <= 65536` instead of raising it to 2048. `<= 49152` and `> 65536` still use
   2048, an explicit `--prefill-chunk` and `XE_QWEN4_AUTO_CHUNK=0` are unchanged, and the DFlash
@@ -1711,6 +1711,37 @@ values are identical old vs new; parity 29/512/4096 hashes `7708ba08a67e` / `e30
 `978c3bbfdc5e` are identical; 32K sample hash `039f0a60241d` and 131K sample hash `a584769efd46`
 are unchanged; T20 131K DFlash K7 startup is unchanged (K231/256).
 
+- **T21-6: Replay partial-MoE commit graphs on DG2:** decouple commit-list graph replay and deferred
+  submission from the partial MoE step-graph disable. In a partial MoE cache the target verify step
+  graph stays off because slot ids depend on the current router output, but commit lists (GDN conv
+  + state update, PLE ring/token history) carry no MoE routing and no host-dependent ids. New
+  `partial_commit_graph_` / `commit_graph_replay_ok()` (enabled by default in partial MoE through
+  strict `XE_PARTIAL_COMMIT_GRAPH`; `=0` opts out) gates `commit_verify`, `commit_verify_batch` and
+  `submit_commit_async`. It stays disabled whenever graph replay is disabled by `XE_NO_GRAPH`, a
+  profile, UE, TP or PP. `warmup_graphs` records only commit graphs `n=1..max_m` in partial MoE
+  (2-3 ms startup, separate startup line); the resident path and all kernels/math are unchanged.
+  Ordering: the commit body has no MoE routing; every commit / commit-batch list starts with a
+  barrier; the replay queue runs in order commit -> ingest -> propose; the next immediate verify
+  starts with a barrier/drain; existing staging guards/drains protect pinned buffers. No extra VRAM.
+
+  A/B at 131K DFlash adaptive K7, partial MoE K=231/256, opencode 45K workload (n=3 medians):
+
+  | arm | env0 opt-out | default on | delta |
+  |---|---:|---:|---:|
+  | sample tok/s | 42.85 | 43.65 | +1.87% |
+  | sample step ms | 74.31 | 72.91 | -1.88% |
+  | sample effK / accept / wall ms | 5.796 / 37.71% / 21241.9 | 5.767 / 37.85% / 20848.0 | - |
+  | greedy tok/s | 42.44 | 43.19 | +1.77% |
+  | greedy step ms | 73.56 | 72.21 | -1.84% |
+  | greedy accept / wall ms | 37.66% / 28382.3 | 37.92% / 27899.1 | - |
+
+  Parity: 29/512/4096 hashes `7708ba08a67e` / `e30276de3d33` / `978c3bbfdc5e` are identical;
+  opencode greedy full output is byte-identical default vs opt-out (3/3 runs, 1184 tokens, text
+  sha `fa5d9c87`, reasoning `b4657b13`, canonical tool call `0ba4bd03`); a multi-slot partial-MoE
+  `commit_verify_batch` test produces the same output SHA; 131K plain/DFlash startup is identical
+  except the partial commit warmup line (0.4 / 2.4-2.9 ms). `audit_static` PASS, 8/8 CPU suites
+  PASS, no OOM/DEVICE_LOST.
+
 ### opencode workload diagnostic (no code change)
 
 Exact opencode request shape was captured with a temporary proxy: `stream=true`,
@@ -1731,6 +1762,27 @@ Greedy output is token-identical across DFlash branches. Acceptance is domain-de
 for draft depths 1-3, ~19% for 4-5, ~6% for 6-7); adaptive K is near-optimal and the B70
 verify-cost priors are calibrated online by EMA, so no code change is justified. Recommend
 keeping 131K adaptive K7; optional plain resident 65K when sessions stay under 60K.
+
+
+### Probes and rejected changes
+
+- **T21-2 async cached prefill (rejected):** `XE_MOE_PREFILL_ROUTE_ASYNC=1` at 128K plain (n=2
+  medians) gave prefill `1286.16 -> 1274.57 tok/s` (-0.90%) and TTFT `101.887 -> 102.818 s`.
+  Only the shared expert (~1.34 ms/layer) can overlap; the rest is already BCS-pipelined.
+  Reverted, no option kept.
+- **T21-3 selective 256-GRF XeBit3 MoE probe (rejected):** on opencode 45K DFlash K7 (n=3),
+  sample step worsened `74.49 -> 76.87 ms` and greedy decode `42.37 -> 40.71 tok/s` (-3.9%),
+  with unchanged parity. 128-GRF is better.
+- **T21-4 partial-131K bottleneck analysis:** graph off + ~800 eager launches/step + 40 blocking
+  router readbacks/syncs. Hit-only step graph is not viable for DFlash K7 (0.49-0.60 misses/row);
+  see the T21-5 int4 recipe and the accepted T21-6 commit replay.
+- **T21-5 KV int4/k8v4 config probe @131K:** only plain `--kv-quant int4 --prefill-chunk 512`
+  fits all 256 experts resident with graph replay on (15.01/15.11 GiB). On opencode 45K it gives
+  sample decode `58.66 tok/s` (+37% vs DFlash int8 `42.75-44.78`, +155% vs plain int8 `23.01`),
+  but cold prefill is `551.7 tok/s` / TTFT `81.6 s` (~2.4x slower than int8 `1329 tok/s` /
+  `33.9 s`); warm TTFT `1.00 s`. Other arms: k8v4 `20.96`, DFlash K7 int4 `41.20` / k8v4 `37.63`.
+  29/512/4096 parity matches, but opencode greedy output differs because int4 KV is lossy.
+  Therefore opt-in recipe only for warm-prefix agentic sessions; default remains int8 DFlash K7.
 
 ### External scan / follow-up check
 
