@@ -8967,8 +8967,19 @@ static int run_main(int argc, char** original_argv) {
                     std::fprintf(stderr, "[Qwen4] Plain full-res: raising prefill chunk %d -> 1024 (phase scratch savings)\n",
                                  prefill_chunk > 0 ? prefill_chunk : 1024);
                 } else if (max_seq > 8192 && prefill_chunk == 0 && chunk == 1024) {
-                    chunk = 2048;
-                    std::fprintf(stderr, "[Qwen4] Partial/131K: raising default prefill chunk 1024 -> 2048 (phase scratch savings)\n");
+                    // The 2048-row chunk adds ~120 MiB of scratch over 1024. Around the 64K max_seq boundary that
+                    // pushes the full 12.30 GiB routed-expert set out of VRAM by one slot/layer (K=255/256), which
+                    // turns graph replay off and drops decode from ~59 to ~23 tok/s. Keep 1024 in the band where
+                    // it is still resident but 2048 is not; <=48K 2048 still fits, and above 64K the cache is
+                    // partial at either chunk so 2048 remains the faster prefill choice.
+                    const bool keep_resident_chunk = max_seq > 49152 && max_seq <= 65536;
+                    if (keep_resident_chunk) {
+                        std::fprintf(stderr, "[Qwen4] Plain long-context: keeping default prefill chunk 1024 at max_seq=%d (2048 would evict an expert slot and disable graph replay)\n",
+                                     max_seq);
+                    } else {
+                        chunk = 2048;
+                        std::fprintf(stderr, "[Qwen4] Partial/131K: raising default prefill chunk 1024 -> 2048 (phase scratch savings)\n");
+                    }
                 }
             }
         }
