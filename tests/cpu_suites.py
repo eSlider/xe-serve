@@ -117,6 +117,7 @@ SUITES = [
     cpp("test_qwen4_qsa_chunk_shape_cpu"),
     cpp("test_qwen4_qsa_score_stride_cpu"),
     cpp("test_qwen4_qsa_top512_cpu"),
+    cpp("test_qwen4_slab_engine_cpu", flags=["-ffp-contract=off"]),
     cpp("test_qwen4_slab_layout_cpu", flags=["-ffp-contract=off"]),
     cpp("test_qwen4_swarm_scheduler_cpu"),
     cpp("test_qwen4_tp_int8_ratio_cpu"),

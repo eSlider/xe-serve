@@ -40,6 +40,7 @@
 #include "qwen4_qsa_score_stride.hpp"
 #include "qwen4_verify_rows.hpp"
 #include "qwen4_qsa_topk.hpp"
+#include "qwen4_slab_engine.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -408,6 +409,47 @@ public:
     size_t kv_sink_bytes(bool side_has_sink, int kv_heads) const {
         return side_has_sink ? 4ULL * (size_t)kv_heads * (size_t)cfg_.head_dim * sizeof(uint16_t) : 0;
     }
+    // Decode-only cold-KV slab prototype (XE_KV_SLAB_TOKENS, default off). Temporary short-context guards
+    // keep the full linear KV allocated alongside the packed slab. Per-layer slab device storage uses the
+    // packed [layer][slot][2080*Hkv B] layout in qwen4_slab_layout.hpp; the pinned host cold store uses
+    // [layer][group][2080*Hkv B]. Recorded graph replay is disabled in this prototype (eager host readback).
+    bool slab_enabled_ = false;
+    int  slab_tokens_ = 0;             // parsed XE_KV_SLAB_TOKENS (0 = off)
+    int  slab_slots_ = 0;              // slab blocks per QSA layer = slab_tokens_ / 4
+    int  slab_num_groups_ = 0;         // cold-store blocks per layer = ceil(max_seq / 4)
+    int  slab_block_bytes_ = 0;        // q4_slab_block_bytes(Hkv) = 4160 for Hkv=2
+    std::vector<int> slab_qsa_layers_;
+    std::vector<void*> slab_dev_;      // [cfg_.num_layers] per-QSA-layer device slab, nullptr otherwise
+    std::vector<uint8_t*> slab_cold_;  // [cfg_.num_layers] per-QSA-layer pinned host cold store
+    Q4SlabBlockCache slab_cache_;
+    Q4SlabStats slab_stats_;
+    bool slab_active_ = false;         // slab owns decode KV for [0, slab_valid_tokens_)
+    int  slab_valid_tokens_ = 0;
+    bool slab_decode_step_ = false;    // current enqueued step is a slab decode step
+    int  slab_step_pos_ = -1;          // host position of the current slab decode step (M=1)
+    void* d_slab_tail_slot_ = nullptr; // [1] I32 device staging for the store kernel
+    void* d_slab_sel_slots_ = nullptr; // [1, 513] I32 device args for the slab attention kernel
+    int* h_slab_tail_slot_ = nullptr;
+    int* h_slab_sel_slots_ = nullptr;
+    int* h_slab_sel_groups_ = nullptr; // pinned readback of d_idx_sel_ (512 I32)
+    uint8_t* h_slab_lin_k_ = nullptr;  // pinned linear-KV staging for spill/export
+    uint8_t* h_slab_lin_v_ = nullptr;
+    float* h_slab_lin_ks_ = nullptr;
+    float* h_slab_lin_vs_ = nullptr;
+    uint8_t* h_slab_verify_ = nullptr; // pinned byte-exact fetch verification block
+    size_t slab_pinned_bytes_ = 0;
+    size_t slab_device_bytes_ = 0;
+    ze_kernel_handle_t k_qkv_gate_rope_i8_v2_slab_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_i8_slab_ = nullptr;
+    void slab_validate_config();
+    void slab_alloc();
+    void slab_reset_working_state();
+    void slab_ensure_copy_engine();
+    void slab_activate_from_full_kv(int valid_tokens);
+    void slab_export_to_linear();
+    int slab_prepare_tail(int layer_id);
+    void slab_enqueue_copy_ops(int layer_id, const std::vector<Q4SlabCopyOp>& ops);
+    std::vector<int> slab_map_selected_and_copy(int layer_id, const int* sel_groups, int tail_slot);
     size_t mid_slots_ = 0;             // capacity of d_mid_o_ / d_mid_ml_ in (row, head, split) slots
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
@@ -2020,7 +2062,7 @@ private:
     void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf, int row0 = 0);
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr,
                     const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false, int row0 = 0,
-                    bool cache_only = false);
+                    bool cache_only = false, int layer_id = -1);
     // Runtime PEFT LoRA (--lora): y += scale * B @ (A @ x), FP32 exact. x is always the un-rotated
     // BF16 activation of the projection; helpers no-op when their projection rank is 0.
     void launch_lora_apply(const Q4LoraDevProj& proj, const void* x, void* dst, int M,

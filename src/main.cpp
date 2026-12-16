@@ -8632,6 +8632,27 @@ static int run_main(int argc, char** original_argv) {
         xe2::q4_kv_layout_check_serve(kv_layout, {qwen4_moe_type, tp_size, pp_size, max_concurrent,
                                                   !no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()});
     }
+    // Temporary decode-only cold-KV slab prototype guards (XE_KV_SLAB_TOKENS, default off): fail closed before loading
+    // weights on anything outside the short-context plain Qwen4 single-slot INT8 path.
+    if (xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS")) > 0) {
+        const int slab_tok = xe2::q4_slab_parse_tokens_env(std::getenv("XE_KV_SLAB_TOKENS"));
+        auto slab_fail = [&](const std::string& why) {
+            throw std::runtime_error("Fail-closed: XE_KV_SLAB_TOKENS decode-only prototype: " + why);
+        };
+        const std::string cfg_why = xe2::q4_slab_validate_config(slab_tok, max_seq);
+        if (!cfg_why.empty()) slab_fail(cfg_why);
+        if (!qwen4_moe_type) slab_fail("supported on Qwen4 MoE models only (got model_type=" + model_type + ")");
+        if (!(kv_layout == xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Int8))) slab_fail("requires --kv-quant int8");
+        if (tp_size != 1 || pp_size != 1 || pp_auto) slab_fail("single-GPU single-stage only (no --tp / --pp / --pp auto)");
+        if (max_concurrent != 1) slab_fail("requires --max-concurrent 1 (multi-slot unsupported)");
+        if (!dflash_dir.empty() || !dflash2_dir.empty() || want_dflash) slab_fail("DFlash is not supported");
+        if (loop_dir != "" || want_loop || loop_depth > 1) slab_fail("--loop is not supported");
+        if (mtp_k != 0 || !mtp_model_dir.empty() || (mtp_weights_cli && mtp_weights_cli[0] != '\0'))
+            slab_fail("MTP is not supported (pass --no-mtp and no --mtp-k/--mtp-weights)");
+        if (!no_vision || !vision_weights_path.empty() || !cli_image_paths.empty() || !verify_vision_png.empty())
+            slab_fail("vision/mRoPE is not supported (pass --no-vision)");
+        if (kv_unified_flag != 0) slab_fail("requires --no-kv-unified (static linear full KV prototype)");
+    }
 
     auto make_http_cfg_for = [&](const std::string& device_name, uint64_t alloc_bytes) -> HttpServerConfig {
         HttpServerConfig hc;
