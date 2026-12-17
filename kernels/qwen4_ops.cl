@@ -10404,6 +10404,14 @@ kernel void qwen4_gdn_decode_core_m1(
     local float z_slm[128];
     local float o_slm[128];
 
+#if defined(XE_TARGET_DG2)
+    // DG2 128-GRF: hold only the four row pointers across phase 1. Each S row is read,
+    // updated and committed one at a time in phase 2+3 to stay inside 128 GRFs (0 spills).
+    global uint* sp0 = (global uint*)(S_state + ((long)hv * 128 + v0 + 0) * 128);
+    global uint* sp1 = (global uint*)(S_state + ((long)hv * 128 + v0 + 1) * 128);
+    global uint* sp2 = (global uint*)(S_state + ((long)hv * 128 + v0 + 2) * 128);
+    global uint* sp3 = (global uint*)(S_state + ((long)hv * 128 + v0 + 3) * 128);
+#else
     // Four 512B S rows in flight before any ALU. A_log/dt_bias ride along; exp waits until phase 2.
     global uint* sp0 = (global uint*)(S_state + ((long)hv * 128 + v0 + 0) * 128);
     global uint* sp1 = (global uint*)(S_state + ((long)hv * 128 + v0 + 1) * 128);
@@ -10415,6 +10423,7 @@ kernel void qwen4_gdn_decode_core_m1(
     float8 s3 = as_float8(intel_sub_group_block_read8(sp3));
     const float a_log_v = A_log[hv];
     const float dt_b    = dt_bias[hv];
+#endif
 
     // Phase 1a: in_proj_ab (sg 0..15 -> a[hv], sg 16..31 -> b[hv]), exact s16_m1 K-order.
     {
@@ -10490,6 +10499,10 @@ kernel void qwen4_gdn_decode_core_m1(
     // as the old SG0/SG1/SG2 path) and keeps them in registers. That drops the second
     // work-group barrier. Four row-dots are issued before the four reductions.
     {
+#if defined(XE_TARGET_DG2)
+        const float a_log_v = A_log[hv];
+        const float dt_b    = dt_bias[hv];
+#endif
         const float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
         float8 qv = (float8)(
             q_slm[0 * 16 + lane], q_slm[1 * 16 + lane], q_slm[2 * 16 + lane], q_slm[3 * 16 + lane],
@@ -10518,6 +10531,76 @@ kernel void qwen4_gdn_decode_core_m1(
         float dec = exp(-a_exp * sp);
         float bet = 1.0f / (1.0f + exp(-b_val));
 
+#if defined(XE_TARGET_DG2)
+        float vv0 = v_slm[v0 + 0];
+        float vv1 = v_slm[v0 + 1];
+        float vv2 = v_slm[v0 + 2];
+        float vv3 = v_slm[v0 + 3];
+        {
+            float8 s = as_float8(intel_sub_group_block_read8(sp0));
+            s *= dec;
+            float d = q4_dot8(s, kv);
+            float m = sub_group_reduce_add(d);
+            float del = (vv0 - m) * bet;
+            s = fma((float8)(del), kv, s);
+            float e = q4_dot8(s, qv);
+            float o = sub_group_reduce_add(e);
+            if (lane == 0) {
+                o_slm[v0 + 0] = bf16_to_f32(f32_to_bf16(o));
+            }
+            if (commit_state) {
+                intel_sub_group_block_write8(sp0, as_uint8(s));
+            }
+        }
+        {
+            float8 s = as_float8(intel_sub_group_block_read8(sp1));
+            s *= dec;
+            float d = q4_dot8(s, kv);
+            float m = sub_group_reduce_add(d);
+            float del = (vv1 - m) * bet;
+            s = fma((float8)(del), kv, s);
+            float e = q4_dot8(s, qv);
+            float o = sub_group_reduce_add(e);
+            if (lane == 0) {
+                o_slm[v0 + 1] = bf16_to_f32(f32_to_bf16(o));
+            }
+            if (commit_state) {
+                intel_sub_group_block_write8(sp1, as_uint8(s));
+            }
+        }
+        {
+            float8 s = as_float8(intel_sub_group_block_read8(sp2));
+            s *= dec;
+            float d = q4_dot8(s, kv);
+            float m = sub_group_reduce_add(d);
+            float del = (vv2 - m) * bet;
+            s = fma((float8)(del), kv, s);
+            float e = q4_dot8(s, qv);
+            float o = sub_group_reduce_add(e);
+            if (lane == 0) {
+                o_slm[v0 + 2] = bf16_to_f32(f32_to_bf16(o));
+            }
+            if (commit_state) {
+                intel_sub_group_block_write8(sp2, as_uint8(s));
+            }
+        }
+        {
+            float8 s = as_float8(intel_sub_group_block_read8(sp3));
+            s *= dec;
+            float d = q4_dot8(s, kv);
+            float m = sub_group_reduce_add(d);
+            float del = (vv3 - m) * bet;
+            s = fma((float8)(del), kv, s);
+            float e = q4_dot8(s, qv);
+            float o = sub_group_reduce_add(e);
+            if (lane == 0) {
+                o_slm[v0 + 3] = bf16_to_f32(f32_to_bf16(o));
+            }
+            if (commit_state) {
+                intel_sub_group_block_write8(sp3, as_uint8(s));
+            }
+        }
+#else
         float vv0 = v_slm[v0 + 0];
         float vv1 = v_slm[v0 + 1];
         float vv2 = v_slm[v0 + 2];
@@ -10562,6 +10645,7 @@ kernel void qwen4_gdn_decode_core_m1(
             intel_sub_group_block_write8(sp2, as_uint8(s2));
             intel_sub_group_block_write8(sp3, as_uint8(s3));
         }
+#endif
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
@@ -10580,6 +10664,29 @@ kernel void qwen4_gdn_decode_core_m1(
     float inv_r = sub_group_broadcast(rsqrt(t / 128.0f + eps), 0);
     global ushort* yr = y_out + hv * 128;
     ushort8 nw_u = intel_sub_group_block_read_us8(norm_w);
+#if defined(XE_TARGET_DG2)
+    // Gate once, then branch only on the sign multiply + FWHT: identical arithmetic to the
+    // duplicated branches with half the static exp/div code (calls 19 -> 11).
+    ushort8 yb;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float xn = bf16_to_f32(f32_to_bf16(o_v[j] * inv_r));
+        float nw = bf16_to_f32(nw_u[j]);
+        float gate = 1.0f / (1.0f + exp(-z_slm[j * 16 + lane]));
+        yb[j] = f32_to_bf16((xn * nw) * gate);
+    }
+    if (signs != 0) {
+        uchar8 sgn = intel_sub_group_block_read_uc8((global const uchar*)(signs + (long)hv * 128));
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            o_v[j] = bf16_to_f32(yb[j]) * (float)(char)sgn[j];
+        }
+        q4o_fwht128_sg16(o_v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) yb[j] = intel_convert_bfloat16_as_ushort(o_v[j]);
+    }
+    intel_sub_group_block_write_us8(yr, yb);
+#else
     if (signs != 0) {
         uchar8 sgn = intel_sub_group_block_read_uc8((global const uchar*)(signs + (long)hv * 128));
         #pragma unroll
@@ -10606,6 +10713,7 @@ kernel void qwen4_gdn_decode_core_m1(
         }
         intel_sub_group_block_write_us8(yr, yb);
     }
+#endif
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))

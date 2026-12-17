@@ -70,6 +70,7 @@ SUITES = [
     cpp("test_exl3_dec_sk_cpu"),
     cpp("test_ts_mbu_cpu"),
     cpp("test_gdn_bf16_sstate_cpu"),
+    cpp("test_gdn_decode_core_m1_cpu", flags=["-ffp-contract=off"]),
     cpp("test_gdn_wy_recur_slm_cpu"),
     cpp("test_gemma4_exl3_cpu", flags=PTHREAD),
     cpp("test_gemma4_moe_cache_cpu", flags=PTHREAD),
