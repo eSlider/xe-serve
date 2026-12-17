@@ -369,18 +369,16 @@ measure the harness, not a working port.
 1. IGC bug: minimal reproducer is `tests/dg2_dpas_m1_oracle.sh`; the missing
    piece is `GenXDPAS` lowering for float DPAS on XeHPG, and the SIMD16 int8
    `dpas.8x8` needs to be split into two SIMD8 instructions. Until a fixed IGC
-   ships, SG16 DPAS is covered by the FMA shim below and native kernels use
-   sub-group 8.
-2. Port-side alternative (implemented): emulate the six
+   ships, no DPAS kernel can run on DG2.
+2. Port-side alternative if IGC is not fixed: emulate the six
    `intel_sub_group_*_matrix_mad_*` builtins with FMA for `XE_TARGET_DG2`
-   (`kernels/dg2_dpas.h`, same shape as `kernels/dg2_block_io.h`), and/or move
-   the hot linears to sub-group-8 kernels (the int8 DPAS *is* correct at
-   sub-group 8, measured above; native SG8 Qwen4 kernels follow in stacked
-   PRs), or route XeBit3/XeBit4 linears to the existing non-DPAS `_prerot`
+   (same shape as `kernels/dg2_block_io.h`), or move the hot linears to
+   sub-group-8 kernels (the int8 DPAS *is* correct at sub-group 8, measured
+   above), or route XeBit3/XeBit4 linears to the existing non-DPAS `_prerot`
    family and keep DPAS out of the DG2 pack entirely.
-3. The 2-D block-IO shim, module loading, 27/27 kernels (pre-rebase), the HTTP
-   server and the MoE slot cache are all fine; the native DPAS gap is closed
-   for SG16 by the shim.
+3. The 2-D block-IO shim, module loading, 27/27 kernels, the HTTP server and the
+   MoE slot cache are all fine; the DPAS gap is the only remaining blocker for
+   correct output.
 
 ## Xe2 LSC 2-D block I/O (how the kernels compile at all)
 
@@ -458,9 +456,9 @@ docker run -d --name xe --network host --device /dev/dri \
 `[L0] Device 0: ... (pci=0x5690, ... arch=acm_g10 ...)` confirms it. Do not run
 another GPU client (llama.cpp/ollama) at the same time.
 
-The FMA DPAS shim is active by default for `acm_g10`. Add
-`-e XE_QWEN4_XMX_DENSE=0 -e XE_NO_MOE_DEC_FAST=1` only to reproduce the
-pre-shim fallback measurements above.
+Add `-e XE_QWEN4_XMX_DENSE=0 -e XE_NO_MOE_DEC_FAST=1` to keep the DPAS kernels
+out of the graph (see the fallback section above); the server then returns finite
+tokens, but the text is garbage until the DPAS gap is closed.
 
 ## DPAS oracle
 

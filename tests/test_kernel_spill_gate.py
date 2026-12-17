@@ -59,7 +59,8 @@ check(parse_stats("kernels:\n  - name: k\n    grf_count: 128\n") == {"k": (128, 
 
 # 3. A block without grf_count is dropped entirely from the gate. Same story, so the exact kernel
 # count is the guard that keeps the gate honest. It must stay in the script and it must be an equality.
-check('if len(stats) != expected_n:' in SCRIPT, "kernel-count gate compares with != (not a lower bound)")
+check('if len(stats) != exp_n:' in SCRIPT and 'DEV_EXPECTED_COUNTS.get((stem, dev), expected_n)' in SCRIPT,
+      "kernel-count gate compares with != (not a lower bound)")
 check("KERNEL COUNT GATE FAILED" in SCRIPT, "kernel-count gate raises instead of warning")
 check("DISPATCHED KERNEL FILTER EMPTY" in SCRIPT,
       "a prefix filter that matches nothing raises instead of gating zero kernels")

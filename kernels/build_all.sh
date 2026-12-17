@@ -125,9 +125,7 @@ TARGETS = [
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      15, True, None),
     # 142 = 150 - 8 dead pre-W8G32 HC/router/LM-head prototypes.
-    # DG2 (acm_g10) adds 9 T6 SG8 kernels (bf16 pack/gemm t32/t64, bf16 lm_head,
-    # W8A8 lm_head, actq pack, dense x4 t8/t16/t32); T14 adds 5
-    # (bf16 t8/m64n64, dense m32n128/m32n256/m64n128), see DEV_EXPECTED_COUNTS.
+    # DG2 (acm_g10) adds 18 SG8 kernels -> 160 (decode128 136), see DEV_EXPECTED_COUNTS.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      142, True, None),
@@ -173,6 +171,7 @@ TARGETS = [
          "qwen4_qkv_gate_rope_ki8_vmf4", "qwen4_attn_gqa_ki8_vmf4_d256", "qwen4_qsa_sparse_s1_ki8_vmf4",
      )),
     # 86 = 89 - 3 dead kernels (qwen4_moe_bucket_scan32, qwen4_moe_w4a8_dpas_tile_bf16, qwen4_moe_w3a8_dpas_tile_bf16).
+    # DG2 (acm_g10) SG8 replacements/tiles -> 91 (decode128 80), see DEV_EXPECTED_COUNTS.
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      86, True, None),
@@ -210,6 +209,7 @@ TARGETS = [
      59, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
+    # DG2 (acm_g10) SG8 replacements/tiles -> 49 (decode128 39), see DEV_EXPECTED_COUNTS.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
      48, True, None),
@@ -292,17 +292,19 @@ def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
 import concurrent.futures
 
 # Per-device kernel count overrides for modules whose DG2 build has a different count
-# (DG2-only headers replace some Xe2 kernels and add T6 SG8 prefill kernels).
+# (DG2-only headers replace some Xe2 kernels and add T6/T13/T14/T15/T18 SG8 kernels).
 DEV_EXPECTED_COUNTS = {
-    ("qwen4_ops", "acm_g10"): 168,
-    ("qwen4_ops_decode128", "acm_g10"): 168,
-    # T13/T15 DG2 W3A8 tile/pack variants (both GRF builds).
-    ("qwen4_moe_kernels", "acm_g10"): 94,
-    ("qwen4_moe_kernels_decode128", "acm_g10"): 94,
-    # T13 opt-in DG2 HC traffic kernels (+3 in both i8_tiers GRF builds);
-    # T14 adds HC down m32n32 and HC up v3_m64 (+2) -> 47.
+    ("xe2_ops", "acm_g10"): 71,                    # 75 - 4 Gemma-4 D=512 96 KiB SLM kernels
+    ("xebit3_kernels_decode128", "acm_g10"): 12,   # DG2 SG8 replacements of the 256-GRF set
+    ("hf_int4_kernels", "acm_g10"): 39,            # 40 - 1 Xe2 flat block-read tile
+    ("qwen4_ops", "acm_g10"): 160,                 # 142 + 18 DG2 SG8 kernels
+    ("qwen4_ops_decode128", "acm_g10"): 136,       # 118 + 18 DG2 SG8 kernels
+    ("qwen4_kv_manifold", "acm_g10"): 25,          # 26 - 1 g12 72 KiB SLM kernel
+    ("qwen4_moe_kernels", "acm_g10"): 91,          # 86 + 5 DG2 SG8 tiles/pack kernels
+    ("qwen4_moe_kernels_decode128", "acm_g10"): 80,
     ("qwen4_i8_tiers", "acm_g10"): 49,
-    ("qwen4_i8_tiers_decode128", "acm_g10"): 49,
+    ("qwen4_i8_tiers_decode128", "acm_g10"): 39,
+    ("qwen4_exl3", "acm_g10"): 144,                # 150 - 6 t512 65 KiB SLM kernels
 }
 
 ocloc_bin = os.environ.get("OCLOC", "ocloc")
@@ -342,11 +344,12 @@ def compile_one(task):
     bin_path = task_dir / f"{out_name}.bin"
     spv_path = task_dir / f"{out_name}.spv"
     stats = parse_stats(ze_info_text(bin_path.read_bytes()))
-    if len(stats) != expected_n:
+    exp_n = DEV_EXPECTED_COUNTS.get((stem, dev), expected_n)
+    if len(stats) != exp_n:
         if ALLOW_MISSING and dev in GATE_FREE:
-            print(f"  [WARN] {stem:26s} | {dev} | kernel count {len(stats)} != {expected_n} (gate relaxed)")
+            print(f"  [WARN] {stem:26s} | {dev} | kernel count {len(stats)} != {exp_n} (gate relaxed)")
         else:
-            raise RuntimeError(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {expected_n}")
+            raise RuntimeError(f"KERNEL COUNT GATE FAILED on {stem} ({dev}): got {len(stats)}, expected {exp_n}")
     if check_all:
         checked = len(stats)
         spills = {k: sp for k, (_, sp) in stats.items() if sp != 0}
