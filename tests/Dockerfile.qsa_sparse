@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Image for the DG2 QSA decode bit-exact parity oracle: loads old and new
+# acm_g10 modules on pci 0x5690 and compares QSA sparse-attention Mid_o/Mid_ml
+# plus QSA top-512 select outputs (and ghist re-zeroing).
+FROM ubuntu:26.04
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates intel-ocloc libigdfcl2 libze-dev libze1 \
+      libze-intel-gpu1 libigc2 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /oracle
+COPY dg2_qsa_sparse_oracle_host.cpp /oracle/
+RUN g++ -O2 -std=c++17 -o /oracle/host /oracle/dg2_qsa_sparse_oracle_host.cpp -lze_loader
+ENTRYPOINT ["/oracle/host"]

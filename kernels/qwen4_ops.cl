@@ -10210,11 +10210,26 @@ kernel void qwen4_attn_gqa_i8_d256(
     }
 }
 
+#if defined(XE_TARGET_DG2)
+// DG2 128-GRF: the next-batch K/V loads used to stay in registers across the token
+// loop (and spilled 768 B of scalar state). Prefetch the next token's K/V rows into
+// L2 with the null-destination UGM prefetch (16B/lane = one 256B row per SG) and issue
+// the real block reads after the token loop; scale loads stay in ISSUE. Original SLM,
+// barriers, dataflow, FMA/reduce/softmax order and outputs are unchanged. The typedef
+// asserts the 16-byte alignment of the K/V cache pointers (L0 device allocations are
+// 64-byte aligned) so IGC emits one aligned prefetch per row instead of fix-up paths.
+typedef const __global char* q4_sp_kv_align16_ptr __attribute__((align_value(16)));
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_qsa_sparse_attn_stage1_i8(
     global const ushort* restrict Q,          // [M, Hq, 256]
+#if defined(XE_TARGET_DG2)
+    q4_sp_kv_align16_ptr restrict K_cache,    // [max_seq, Hkv, 256] INT8
+    q4_sp_kv_align16_ptr restrict V_cache,    // [max_seq, Hkv, 256] INT8
+#else
     global const char*   restrict K_cache,    // [max_seq, Hkv, 256] INT8
     global const char*   restrict V_cache,    // [max_seq, Hkv, 256] INT8
+#endif
     global const float*  restrict K_scale,    // [max_seq, Hkv] FP32
     global const float*  restrict V_scale,    // [max_seq, Hkv] FP32
     global const int*    restrict sel_groups, // [M, 512]
@@ -10298,12 +10313,23 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
         } \
         (OUT_NTOK) = _nt; \
     }
+#if defined(XE_TARGET_DG2)
+    #define Q4_SP_ISSUE_SO(SO_) \
+        const uint4 k_in = intel_sub_group_block_read4((global const uint*)(K_cache + (SO_) * 256)); \
+        const uint4 v_in = intel_sub_group_block_read4((global const uint*)(V_cache + (SO_) * 256)); \
+        const float ks_in = K_scale[SO_]; \
+        const float vs_in = V_scale[SO_];
+    #define Q4_SP_ISSUE(MY_TP) \
+        const long so_ = (long)max(MY_TP, 0) * Hkv + hkv; \
+        Q4_SP_ISSUE_SO(so_)
+#else
     #define Q4_SP_ISSUE(MY_TP) \
         const long so_ = (long)max(MY_TP, 0) * Hkv + hkv; \
         const uint4 k_in = intel_sub_group_block_read4((global const uint*)(K_cache + so_ * 256)); \
         const uint4 v_in = intel_sub_group_block_read4((global const uint*)(V_cache + so_ * 256)); \
         const float ks_in = K_scale[so_]; \
         const float vs_in = V_scale[so_];
+#endif
     #define Q4_SP_STAGE(BUF, MY_TP) \
         if (MY_TP >= 0) { \
             k_slm[(BUF)][sg][ 0 + lane] = k_in.s0; \
@@ -10336,7 +10362,15 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
         int nxt_ntok = 0;
         int nxt_tp = -1;
         Q4_SP_FIND(nxt_ntok, nxt_tp)
+#if defined(XE_TARGET_DG2)
+        const long nxt_so_ = (long)max(nxt_tp, 0) * Hkv + hkv;
+        if (nxt_tp >= 0) {
+            prefetch((global const uint4*)(K_cache + nxt_so_ * 256 + lane * 16), 1);
+            prefetch((global const uint4*)(V_cache + nxt_so_ * 256 + lane * 16), 1);
+        }
+#else
         Q4_SP_ISSUE(nxt_tp)
+#endif
 
         for (int t = 0; t < cur_ntok; ++t) {
             local const char8* kt8 = (local const char8*)k_slm[cur_buf][t];
@@ -10368,12 +10402,18 @@ kernel void qwen4_qsa_sparse_attn_stage1_i8(
                 l_sum += p_val;
             }
         }
+#if defined(XE_TARGET_DG2)
+        Q4_SP_ISSUE_SO(nxt_so_)
+#endif
         Q4_SP_STAGE(nxt_buf, nxt_tp)
         cur_buf = nxt_buf;
         cur_ntok = nxt_ntok;
     }
     #undef Q4_SP_FIND
     #undef Q4_SP_ISSUE
+#if defined(XE_TARGET_DG2)
+    #undef Q4_SP_ISSUE_SO
+#endif
     #undef Q4_SP_STAGE
 
     const long mo = (((long)m * Hq + hq) * num_splits + sid) * 256;
