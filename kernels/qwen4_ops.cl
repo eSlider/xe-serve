@@ -2507,6 +2507,102 @@ inline uint4 q4_hc_pack8(const float* v) {
 // token rows, so the norm weights and the 4 inject rows are loaded once for all NT tokens. Lane order and the FP32
 // reduction tree per token do not depend on NT, hence bit-identical outputs. Every load is issued before the first
 // barrier, so one memory latency covers all of them. NT is a literal at each call site.
+#if defined(XE_TARGET_DG2)
+// DG2 128-GRF: stream one token at a time so no per-token hv/pv uint4 arrays are live across
+// the two barriers; only token 0's post-combine state is kept in one uint4 for the decode path,
+// and later tokens re-read their own state row for normalization. The norm/inject weight rows
+// are still loaded once before the first barrier. Arithmetic, FMA order, sub-group reductions,
+// SLM layout and barrier order are identical to the generic path.
+__attribute__((always_inline))
+inline void q4_hc_comb_inj_slots(
+    global ushort* hr, global const ushort* pb, global const ushort* wr, global const ushort* wj,
+    global ushort* orow, global float* part, global const float* pinj, local float* sg_sq, local float* sg_inj,
+    const int NT, const int H, const int has_prev, const int has_inj, const float eps
+) {
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    const int nblk = (int)get_local_size(0) >> 4;
+    const int hs_stride = H >> 1;
+    const int pb_stride = H >> 3;
+
+    const uint4 wv = ((global const uint4*)wr)[lid];
+    uint4 iv[4];
+    if (has_inj) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) iv[k] = ((global const uint4*)(wj + (long)k * (4L * H)))[lid];
+    }
+    uint4 hv0 = (uint4)(0u);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        uint4 hv = ((global const uint4*)hr)[(long)t * hs_stride + lid];
+        float x[8];
+        q4_hc_unpack8(hv, x);
+        if (has_prev) {
+            const uint4 pv = ((global const uint4*)pb)[(long)t * pb_stride + lid];
+            const float inj = pinj[t * 4];
+            float p[8];
+            q4_hc_unpack8(pv, p);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) x[j] = fma(p[j], inj, x[j]);
+            hv = q4_hc_pack8(x);
+            ((global uint4*)hr)[(long)t * hs_stride + lid] = hv;
+            q4_hc_unpack8(hv, x);
+        }
+        if (t == 0) hv0 = hv;
+        float sum_sq = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sum_sq = fma(x[j], x[j], sum_sq);
+        sum_sq = sub_group_reduce_add(sum_sq);
+        if (lane == 0) sg_sq[t * 32 + sg] = sum_sq;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (sg == t) {
+            float s = sub_group_reduce_add((lane < nblk) ? sg_sq[t * 32 + lane] : 0.0f);
+            if (nblk > 16) s += sub_group_reduce_add((16 + lane < nblk) ? sg_sq[t * 32 + 16 + lane] : 0.0f);
+            if (lane == 0) sg_sq[t * 32] = rsqrt(s / (float)H + eps);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const float inv_r = sg_sq[t * 32];
+        const uint4 hv = (t == 0) ? hv0 : ((global const uint4*)hr)[(long)t * hs_stride + lid];
+        float x[8], w[8], nv[8];
+        q4_hc_unpack8(hv, x);
+        q4_hc_unpack8(wv, w);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) nv[j] = x[j] * inv_r * (1.0f + w[j]);
+        ((global uint4*)orow)[(long)t * hs_stride + lid] = q4_hc_pack8(nv);
+        if (has_inj) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float q[8];
+                q4_hc_unpack8(iv[k], q);
+                float a = fma(nv[0], q[0], 0.0f);
+                #pragma unroll
+                for (int j = 1; j < 8; ++j) a = fma(nv[j], q[j], a);
+                a = sub_group_reduce_add(a);
+                if (lane == 0) sg_inj[(t * 4 + k) * 32 + sg] = a;
+            }
+        }
+    }
+    if (has_inj) {
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (sg < 4) {
+                float s = sub_group_reduce_add((lane < nblk) ? sg_inj[(t * 4 + sg) * 32 + lane] : 0.0f);
+                if (nblk > 16) s += sub_group_reduce_add((16 + lane < nblk) ? sg_inj[(t * 4 + sg) * 32 + 16 + lane] : 0.0f);
+                if (lane == 0) part[t * 16 + sg] = s;
+            }
+        }
+    }
+}
+#else
 __attribute__((always_inline))
 inline void q4_hc_comb_inj_slots(
     global ushort* hr, global const ushort* pb, global const ushort* wr, global const ushort* wj,
@@ -2603,6 +2699,7 @@ inline void q4_hc_comb_inj_slots(
         }
     }
 }
+#endif
 
 // 2c. Fused HC Part 1: delayed residual combine + per-stream GemmaRMSNorm + partial block_inject dot
 //     Grid: (4, ceil(M / T), 1) with T tokens per WG, T = 1 or 4; n_tok = M. The kernel reads T back from the grid

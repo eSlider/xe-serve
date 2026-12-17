@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# Image for the DG2 qwen4_hc_comb_norm_inj_bf16 numeric oracle: ocloc compiles
+# kernels/qwen4_ops.cl for acm_g10 / pci 0x5690 in both the 256-GRF and 128-GRF
+# configurations, then a C++ host compiler and Level Zero runtime run the
+# bit-exact parity and invariant checks.
+FROM ubuntu:26.04
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates intel-ocloc libigdfcl2 libze-dev libze1 \
+      libze-intel-gpu1 libigc2 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /oracle
+COPY kernels/dg2_block_io.h /oracle/kernels/
+COPY kernels/dg2_dpas.h /oracle/kernels/
+COPY kernels/dg2_sg8_ops.h /oracle/kernels/
+COPY kernels/qwen4_ops.cl /oracle/kernels/
+COPY dg2_hc_comb_norm_inj_oracle_host.cpp /oracle/
+RUN g++ -O2 -std=c++20 -ffp-contract=off -o /oracle/host \
+      /oracle/dg2_hc_comb_norm_inj_oracle_host.cpp -lze_loader
+CMD set -eux; \
+    B="-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE_TARGET_DG2 -I/oracle/kernels"; \
+    ocloc compile -file /oracle/kernels/qwen4_ops.cl -device 0x5690 -64 \
+      --format zebin -output ops256 -output_no_suffix -out_dir /tmp \
+      -options "$B -cl-intel-256-GRF-per-thread"; \
+    ocloc compile -file /oracle/kernels/qwen4_ops.cl -device 0x5690 -64 \
+      --format zebin -output ops128 -output_no_suffix -out_dir /tmp \
+      -options "$B"; \
+    if [ -f /baseline/qwen4_ops_acm_g10.bin ] && [ -f /baseline/qwen4_ops_decode128_acm_g10.bin ]; then \
+      /oracle/host /baseline/qwen4_ops_acm_g10.bin /baseline/qwen4_ops_decode128_acm_g10.bin \
+                    /tmp/ops256.bin /tmp/ops128.bin; \
+    else \
+      /oracle/host /tmp/ops256.bin /tmp/ops128.bin; \
+    fi
