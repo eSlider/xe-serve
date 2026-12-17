@@ -97,7 +97,13 @@ inline void fwht64_sg16(float v[4], const int lane) {
 // Rotated blocks stay in registers across the max reduction (up to FWHT_ACTQ_CACHED per sub-group, so K <= 10240
 // reads and rotates each block once). Signs and the INT8 output move as one sub-group block message per block:
 // lane l, element j of a uchar block message is byte j * 16 + l, the layout of the FWHT registers.
+#if defined(XE_TARGET_DG2)
+// DG2 128-GRF: 2 cached blocks cover Qwen4 dense K <= 4096 with no recompute and no
+// scratch spill; larger K recomputes the tail identically (same per-block FWHT/max).
+#define FWHT_ACTQ_CACHED 2
+#else
 #define FWHT_ACTQ_CACHED 5
+#endif
 #define FWHT_VLOAD4 vload4
 #define FWHT_VLOAD8 vload8
 #define FWHT_ACTQ_BLOCK(NJ, VEC_T, BLOCK_READ, SVEC_T, SIGN_READ, FWHT, BASE, V) {                    \

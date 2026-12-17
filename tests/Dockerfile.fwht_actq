@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Image for the DG2 fused_fwht128_actq spill-removal oracle: compiles
+# hf_int4_kernels.cl for acm_g10 / pci 0x5690 in both 128- and 256-GRF builds,
+# then runs the Level Zero host for cross-module bit-exact parity and spill=0.
+FROM ubuntu:26.04
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates intel-ocloc libigdfcl2 libze-dev libze1 \
+      libze-intel-gpu1 libigc2 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /oracle
+COPY kernels/dg2_block_io.h /oracle/kernels/
+COPY kernels/dg2_dpas.h /oracle/kernels/
+COPY kernels/hf_int4_kernels.cl /oracle/kernels/
+COPY dg2_fwht_actq_oracle_host.cpp /oracle/
+RUN g++ -O2 -std=c++17 -Wall -Wextra -Werror -o /oracle/host \
+      /oracle/dg2_fwht_actq_oracle_host.cpp -lze_loader
+CMD set -eux; \
+    mkdir -p /cand; \
+    H="-cl-std=CL3.0 -cl-mad-enable -DXE_TARGET_DG2 -I/oracle/kernels"; \
+    ocloc compile -file /oracle/kernels/hf_int4_kernels.cl -device acm_g10 -64 \
+      --format zebin -output hf_int4_dec128 -output_no_suffix -out_dir /cand -options "$H"; \
+    ocloc compile -file /oracle/kernels/hf_int4_kernels.cl -device acm_g10 -64 \
+      --format zebin -output hf_int4_256 -output_no_suffix -out_dir /cand \
+      -options "$H -cl-intel-256-GRF-per-thread"; \
+    args="/cand/hf_int4_dec128.bin /cand/hf_int4_256.bin"; \
+    for f in /baseline/hf_int4_kernels_decode128_acm_g10.bin /baseline/hf_int4_kernels_acm_g10.bin; do \
+      if [ -f "$f" ]; then args="$args $f"; fi; \
+    done; \
+    /oracle/host $args
