@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# Image for the DG2 SG8 XeBit3 dense DPAS numeric oracle: ocloc compiled
+# kernels/xebit3_kernels.cl for acm_g10 / pci 0x5690, a C++ host compiler and
+# the Level Zero runtime.
+#
+# Built by tests/dg2_xebit3_dpas_oracle.sh.
+FROM ubuntu:26.04
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates intel-ocloc libigdfcl2 libze-dev libze1 \
+      libze-intel-gpu1 libigc2 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /oracle
+COPY kernels/dg2_block_io.h /oracle/kernels/
+COPY kernels/dg2_dpas.h /oracle/kernels/
+COPY kernels/xebit3_kernels.cl /oracle/
+COPY dg2_xebit3_dpas_oracle_host.cpp /oracle/
+RUN g++ -O2 -o /oracle/host /oracle/dg2_xebit3_dpas_oracle_host.cpp -lze_loader
+CMD set -eux; \
+    ocloc compile -file /oracle/xebit3_kernels.cl -device 0x5690 -64 \
+      --format zebin -output xebit3 -output_no_suffix -out_dir /tmp \
+      -options "-I /oracle/kernels -cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread -DXE_TARGET_DG2"; \
+    /oracle/host /tmp/xebit3.spv
